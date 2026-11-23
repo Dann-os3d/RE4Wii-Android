@@ -379,6 +379,48 @@ void RefreshDisplayLockLocked(Clock::time_point now) {
     }
     d.lastQuery = now;
 #if defined(_WIN32)
+    // Test-only override (RE4_TEST_LATE_PICTURE_SLACK, unset in normal runs): sets AURORA_PICTURE_SLACK
+    // after static init (like Android env.txt in SDL_main) to test lazy env reading.
+    static const bool s_lateSlackApplied = [] {
+        const char* v = std::getenv("RE4_TEST_LATE_PICTURE_SLACK");
+        if (v != nullptr && v[0] != '\0') {
+            _putenv_s("AURORA_PICTURE_SLACK", v);
+        }
+        return true;
+    }();
+    (void)s_lateSlackApplied;
+    // Test-only override (RE4_TEST_VSYNC_HZ, unset in normal runs): synthetic display refresh grid
+    // so 60 Hz V-Sync pacing can be tested on high-refresh desktop monitors.
+    static const double s_testVsyncHz = [] {
+        const char* v = std::getenv("RE4_TEST_VSYNC_HZ");
+        if (v == nullptr || v[0] == '\0') return 0.0;
+        const double hz = std::atof(v);
+        return (hz >= 24.0 && hz <= 240.0) ? hz : 0.0;
+    }();
+    if (s_testVsyncHz > 0.0) {
+        static const Clock::time_point s_testAnchor = Clock::now();
+        const auto steadyNow = Clock::now();
+        const auto period = std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9 / s_testVsyncHz)));
+        const int64_t elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(steadyNow - s_testAnchor).count();
+        const int64_t steps = elapsedNs >= 0 ? (elapsedNs / period.count()) : 0;
+        const auto vblank = s_testAnchor + std::chrono::nanoseconds(steps * period.count());
+        const double hz = 1e9 / static_cast<double>(period.count());
+        const int k = static_cast<int>(std::lround(hz / 60.0));
+        d.valid = k >= 1 && k <= 8 && std::fabs(hz / k - 60.0) < 60.0 * 0.02;
+        d.k = k;
+        d.period = period;
+        d.vblank = vblank;
+        aurora_note_display_vsync(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(d.vblank.time_since_epoch()).count(),
+            d.period.count());
+        if (!d.logged) {
+            d.logged = true;
+            RT_LOGF(RT_TAG_VI, "V-Sync: display %.3f Hz (test), %s\n", hz,
+                    d.valid ? (std::string("game clock locked at ") + std::to_string(k) + " refresh(es) per frame").c_str()
+                            : "no whole fraction near 60 Hz; the game keeps its own clock");
+        }
+        return;
+    }
     using GetTimingFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
     static const GetTimingFn getTiming = [] {
         HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
@@ -410,6 +452,9 @@ void RefreshDisplayLockLocked(Clock::time_point now) {
     d.period = period;
     d.vblank = steadyNow - std::chrono::nanoseconds(static_cast<int64_t>(
                                static_cast<double>(qpcNow.QuadPart - static_cast<LONGLONG>(info.qpcVBlank)) * nsPerTick));
+    aurora_note_display_vsync(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(d.vblank.time_since_epoch()).count(),
+        d.period.count());
     if (!d.logged) {
         d.logged = true;
         RT_LOGF(RT_TAG_VI, "V-Sync: display %.3f Hz, %s\n", hz,
@@ -1321,6 +1366,23 @@ uint32_t DvdReadCount();
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     if (s_presentSequenceActive.exchange(true, std::memory_order_acq_rel)) {
         return;
+    }
+    // Test-only jitter (RE4_TEST_FRAME_JITTER=<max ms>, unset in normal runs): sleep a random
+    // 0..max ms on the game thread before handing off and waiting for retrace, to test presenter pacing.
+    static const int s_testFrameJitterMs = [] {
+        const char* v = std::getenv("RE4_TEST_FRAME_JITTER");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int ms = std::atoi(v);
+        return ms > 0 ? ms : 0;
+    }();
+    if (s_testFrameJitterMs > 0 && presentedXfb && paceToRetrace && !DetClock::Enabled()) {
+        static uint32_t s_jitterRng = 0x51A7F3C1u;
+        s_jitterRng = s_jitterRng * 1664525u + 1013904223u;
+        const uint32_t maxUs = static_cast<uint32_t>(s_testFrameJitterMs) * 1000u;
+        const uint32_t sleepUs = static_cast<uint32_t>((static_cast<uint64_t>(s_jitterRng) * (maxUs + 1u)) >> 32);
+        if (sleepUs > 0) {
+            SleepPreciselyUntil(Clock::now() + std::chrono::microseconds(sleepUs), false);
+        }
     }
     GuestProfiler::OnFramePresented();
     static FrameTimes times;

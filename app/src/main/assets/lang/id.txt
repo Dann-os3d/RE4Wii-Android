@@ -225,7 +225,7 @@ Leave LAN Game	Keluar Game LAN
 Layout	Tata Letak
 Leave LAN	Keluar LAN
 Quit	Keluar
-On: the right touch stick is reversed both ways. Off: the game's own directions. Touch camera always turns the way the finger is held.	On: stik sentuh kanan dibalik dua arah. Off: arah bawaan game. Kamera sentuh selalu berputar ke arah jari ditahan.
+On: the right touch stick turns the camera the other way left and right. Off: the game's own directions. Up always looks up. Touch camera always turns the way the finger is held.	On: stik sentuh kanan memutar kamera berlawanan arah kiri dan kanan. Off: arah bawaan game. Atas selalu melihat ke atas. Kamera sentuh selalu berputar ke arah jari ditahan.
 Developer	Developer
 Textures	Tekstur
 Makes the game's textures twice as sharp: each one is upscaled in the background the first time it appears (blurry, then sharp) and kept for next time. Uses more RAM and storage.	Membuat tekstur game dua kali lebih tajam: tiap tekstur di-upscale di latar saat pertama muncul (buram, lalu tajam) dan disimpan untuk berikutnya. Memakai lebih banyak RAM dan penyimpanan.

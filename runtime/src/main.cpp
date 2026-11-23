@@ -1524,21 +1524,23 @@ std::atomic<uint32_t> g_remaining{0};
 
 static void Run() {
     // PowerVR BXM keeps no driver pipeline cache (vk_webgpu.cpp), so there the wait compiled all ~14K
-    // pipelines on every start (~15 a second on a BXM-8-256).
-    // PowerVR: no wait at all (1.2). BXM kept the player 15 minutes on every start, a Rogue without its
-    // driver cache yet 50 minutes on the first one. The game starts at once; the shaders a room draws go to
-    // the front of the queue (the pipeline cache's room record, aurora_set_pipeline_room) and the rest
-    // build in the background, so a new room can miss some objects for a moment. RE4_PVR_SHADER_WAIT=1
-    // keeps the wait.
-    if (RuntimeConfigFile::WaitForShaders() && aurora_gpu_is_powervr()) {
+    // pipelines on every start (~15 a second on a BXM-8-256): BXM skips the wait. The game starts at
+    // once; the shaders a room draws go to the front of the queue (the pipeline cache's room record,
+    // aurora_set_pipeline_room) and the rest build in the background, so a new room can miss some objects
+    // for a moment. 1.2 skipped it on every PowerVR, and a Rogue (driver cache saved) then drew the case
+    // and the rooms with holes while ~14K pipelines compiled one at a time (1.2 report, GM9446: brown
+    // blocks in the case, more of them on picking ammo). A Rogue waits again, as every other GPU: the
+    // first start builds the cache, the next ones load it (GE8320 1.0: 13866 in 97 s).
+    // RE4_PVR_SHADER_WAIT=1 keeps the wait on BXM too.
+    if (RuntimeConfigFile::WaitForShaders() && aurora_gpu_is_powervr() && !aurora_pipeline_cache_saved()) {
         static const bool s_keepWait = [] {
             const char* v = std::getenv("RE4_PVR_SHADER_WAIT");
             return v != nullptr && v[0] == '1';
         }();
         if (!s_keepWait) {
-            RT_LOG(RT_TAG_RUNTIME) << "shader wait: skipped on PowerVR, shaders compile while playing ("
-                                   << aurora_get_queued_pipeline_count() << " queued, driver cache "
-                                   << (aurora_pipeline_cache_saved() ? "saved" : "not saved") << ")" << std::endl;
+            RT_LOG(RT_TAG_RUNTIME) << "shader wait: skipped on PowerVR without a saved driver cache, shaders "
+                                   << "compile while playing (" << aurora_get_queued_pipeline_count() << " queued)"
+                                   << std::endl;
             g_state.store(2, std::memory_order_release);
             return;
         }

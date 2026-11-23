@@ -258,11 +258,15 @@ inline float PpcForceSingleValueInline(double value)
 
 inline float PpcFlushSingleForNiInline(float value)
 {
-    if (!MkwHostNiActiveInline())
-        return value;
+    // Test for a single-precision subnormal before reading thread_local g_mkwHostNiActive:
+    // on dlopen'd libmain.so (Android), touching a thread_local calls tlsdesc_resolver_dynamic,
+    // while ±0, normals, Inf and NaN are always unchanged regardless of FPSCR[NI].
     const uint32_t bits = PpcBitCastToU32Inline(value);
-    if ((bits & 0x7FFFFFFFu) < 0x00800000u) [[unlikely]]
-        return PpcBitCastToFloatInline(bits & 0x80000000u);
+    if ((bits & 0x7FFFFFFFu) - 1u < 0x007FFFFFu) [[unlikely]]
+    {
+        if (MkwHostNiActiveInline())
+            return PpcBitCastToFloatInline(bits & 0x80000000u);
+    }
     return value;
 }
 

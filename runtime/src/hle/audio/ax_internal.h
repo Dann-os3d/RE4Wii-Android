@@ -3,6 +3,7 @@
 // AX/DSP HLE internals shared within this directory; ax_dsp.h is the public surface.
 // Hot accessors stay header-inline because the shipped build links runtime shards without LTO.
 
+#include "ax_mix_kernels.h"
 #include "isa/big_endian.h"
 #include "memory.h"
 
@@ -618,11 +619,302 @@ public:
         return value;
     }
 
+    void SetupFast(AXPBWii* pb) {
+        Setup(pb);
+        m_dirty = false;
+        UpdateAdpcmCoefs();
+        const AramWindow& w = g_aramWindow;
+        if (w.host != nullptr &&
+            w.generation == g_aramWindowGeneration.load(std::memory_order_relaxed)) {
+            m_winBegin = w.begin;
+            m_winEnd = w.end;
+            m_winHost = w.host;
+        } else {
+            m_winBegin = 0;
+            m_winEnd = 0;
+            m_winHost = nullptr;
+        }
+    }
+
+    void Flush() {
+        if (!m_pb || !m_dirty) {
+            return;
+        }
+        m_pb->audio_addr.cur_addr_hi = static_cast<uint16_t>(m_current >> 16);
+        m_pb->audio_addr.cur_addr_lo = static_cast<uint16_t>(m_current);
+        m_pb->adpcm.yn1 = m_yn1;
+        m_pb->adpcm.yn2 = m_yn2;
+        m_pb->adpcm.pred_scale = m_pred_scale;
+        m_dirty = false;
+    }
+
+    int16_t ReadSampleFastOne() {
+        if (!m_pb || m_reads_stopped) {
+            return 0;
+        }
+        m_dirty = true;
+        if (m_format == 0) {
+            return ReadSampleAdpcmSlow();
+        }
+        uint16_t raw = CurrentRawSampleFast();
+        const uint16_t decode = (m_format >> 2) & 3u;
+        int16_t value = 0;
+        uint8_t step = 2;
+
+        if (decode == 0) {
+            raw &= 0xf;
+            const int32_t nibble = static_cast<int32_t>(raw) - static_cast<int32_t>((raw & 8u) << 1);
+            const int32_t decoded = m_scale * nibble + ((0x400 + m_coef1 * m_yn1 + m_coef2 * m_yn2) >> 11);
+            value = ClampAdpcmS16(decoded);
+            m_yn2 = m_yn1;
+            m_yn1 = value;
+            ++m_current;
+            if ((m_end & 0xf) == 0 && m_current == m_end) {
+                m_current = m_start + 1;
+            } else if ((m_end & 0xf) == 1 && m_current == m_end - 1) {
+                m_current = m_start;
+            } else if ((m_current & 15) == 0) {
+                m_pred_scale = ReadByteFast((m_current & ~15u) >> 1) & 0x7f;
+                UpdateAdpcmCoefs();
+                m_current += 2;
+                step += 2;
+            }
+        } else {
+            const int16_t pcm = static_cast<int16_t>(raw);
+            const uint16_t gain_scale = (m_format >> 4) & 3u;
+            const uint8_t gain_shift = gain_scale == 1 ? 0 : (gain_scale == 2 ? 16 : 11);
+            value = static_cast<int16_t>(((static_cast<int32_t>(m_gain) * pcm) >> gain_shift) +
+                                         ((m_coef1 * m_yn1) >> gain_shift) +
+                                         ((m_coef2 * m_yn2) >> gain_shift));
+            m_yn2 = m_yn1;
+            m_yn1 = value;
+            if (decode != 1) {
+                ++m_current;
+            }
+        }
+
+        if (m_current == m_end + step - 1) {
+            m_current = m_start;
+            m_reads_stopped = true;
+            if (m_pb->audio_addr.looping) {
+                m_pred_scale = m_pb->adpcm_loop_info.pred_scale & 0x7f;
+                UpdateAdpcmCoefs();
+                if (m_pb->is_stream != 1) {
+                    m_yn1 = static_cast<int16_t>(m_pb->adpcm_loop_info.yn1);
+                    SetYn2(static_cast<int16_t>(m_pb->adpcm_loop_info.yn2));
+                } else {
+                    SetYn2(m_yn2);
+                }
+            } else {
+                m_pb->running = 0;
+            }
+        }
+
+        m_current &= 0xbfffffffu;
+        return value;
+    }
+
+    void ReadSamplesFast(int16_t* dst, uint32_t count) {
+        if (!m_pb || count == 0) {
+            return;
+        }
+        if (m_reads_stopped) {
+            std::memset(dst, 0, count * sizeof(int16_t));
+            return;
+        }
+        m_dirty = true;
+
+        // Fast path 1: standard Wii DSP ADPCM (sample_format == 0).
+        if (m_format == 0) {
+            uint32_t i = 0;
+            while (i < count) {
+                if (m_reads_stopped) {
+                    std::memset(dst + i, 0, (count - i) * sizeof(int16_t));
+                    return;
+                }
+                const uint32_t nib = m_current & 15u;
+                const uint32_t byteAddr = m_current >> 1;
+                if (nib >= 2u && m_end >= 2u && m_current < m_end - 1u) {
+                    if (byteAddr < m_winBegin || byteAddr >= m_winEnd) {
+                        EnsureLocalWindow(byteAddr);
+                    }
+                    if (byteAddr >= m_winBegin && byteAddr < m_winEnd) {
+                        const uint32_t beforeFrameEnd = 15u - nib;
+                        const uint32_t beforeEnd = (m_end - 2u) - m_current;
+                        const uint32_t run = std::min(count - i, std::min(beforeFrameEnd, beforeEnd));
+                        if (run > 0) {
+                            const uint8_t* const winHost = m_winHost;
+                            const uint32_t winBegin = m_winBegin;
+                            const int32_t coef1 = m_coef1;
+                            const int32_t coef2 = m_coef2;
+                            const int32_t scale = m_scale;
+                            int32_t yn1 = m_yn1;
+                            int32_t yn2 = m_yn2;
+                            uint32_t cur = m_current;
+                            for (uint32_t k = 0; k < run; ++k) {
+                                const uint8_t b = winHost[(cur >> 1) - winBegin];
+                                const uint32_t raw = (cur & 1u) ? (b & 0xfu) : (b >> 4);
+                                const int32_t nibble =
+                                    static_cast<int32_t>(raw) - static_cast<int32_t>((raw & 8u) << 1);
+                                const int32_t decoded =
+                                    scale * nibble + ((0x400 + coef1 * yn1 + coef2 * yn2) >> 11);
+                                const int16_t val = ClampAdpcmS16(decoded);
+                                yn2 = yn1;
+                                yn1 = val;
+                                dst[i + k] = val;
+                                ++cur;
+                            }
+                            m_current = cur;
+                            m_yn1 = static_cast<int16_t>(yn1);
+                            m_yn2 = static_cast<int16_t>(yn2);
+                            i += run;
+                            continue;
+                        }
+                    }
+                }
+                dst[i++] = ReadSampleAdpcmSlow();
+            }
+            return;
+        }
+
+        // Fast path 2: standard PCM16 (sample_format == 0x0a, unity gain 0x0800, zero filter coefs).
+        if (m_format == 0x0au && m_gain == 0x0800 && m_coef1 == 0 && m_coef2 == 0) {
+            uint32_t i = 0;
+            while (i < count) {
+                if (m_reads_stopped) {
+                    std::memset(dst + i, 0, (count - i) * sizeof(int16_t));
+                    return;
+                }
+                if (m_current < m_end) {
+                    const uint32_t byteAddr = m_current * 2u;
+                    if (byteAddr < m_winBegin || byteAddr >= m_winEnd) {
+                        EnsureLocalWindow(byteAddr);
+                    }
+                    if (byteAddr >= m_winBegin && byteAddr < m_winEnd) {
+                        const uint32_t beforeEnd = m_end - m_current;
+                        const uint32_t beforeWinEnd = (m_winEnd - byteAddr) >> 1;
+                        const uint32_t run = std::min(count - i, std::min(beforeEnd, beforeWinEnd));
+                        if (run > 0) {
+                            AxMixKernels::SwapBytes16Bulk(dst + i, m_winHost + (byteAddr - m_winBegin),
+                                                          static_cast<size_t>(run) * sizeof(int16_t));
+                            if (run >= 2) {
+                                m_yn2 = dst[i + run - 2];
+                                m_yn1 = dst[i + run - 1];
+                            } else {
+                                m_yn2 = m_yn1;
+                                m_yn1 = dst[i];
+                            }
+                            m_current += run;
+                            i += run;
+                            continue;
+                        }
+                    }
+                }
+                dst[i++] = ReadSampleFastOne();
+            }
+            return;
+        }
+
+        for (uint32_t i = 0; i < count; ++i) {
+            dst[i] = ReadSampleFastOne();
+        }
+    }
+
     static uint8_t ReadAram8(uint32_t addr) {
         return ReadAramByte(addr);
     }
 
 private:
+    void UpdateAdpcmCoefs() {
+        const int coef_idx = (m_pred_scale >> 4) & 0x7;
+        m_coef1 = m_pb->adpcm.coefs[coef_idx * 2 + 0];
+        m_coef2 = m_pb->adpcm.coefs[coef_idx * 2 + 1];
+        m_scale = 1 << (m_pred_scale & 0xf);
+    }
+
+    void EnsureLocalWindow(uint32_t addr) {
+        if (ResolveAramWindow(addr, g_aramWindow)) {
+            m_winBegin = g_aramWindow.begin;
+            m_winEnd = g_aramWindow.end;
+            m_winHost = g_aramWindow.host;
+        } else {
+            m_winBegin = 0;
+            m_winEnd = 0;
+            m_winHost = nullptr;
+        }
+    }
+
+    uint8_t ReadByteFast(uint32_t addr) {
+        if (addr >= m_winBegin && addr < m_winEnd) {
+            return m_winHost[addr - m_winBegin];
+        }
+        EnsureLocalWindow(addr);
+        if (addr >= m_winBegin && addr < m_winEnd) {
+            return m_winHost[addr - m_winBegin];
+        }
+        return ReadAramByteSlow(addr);
+    }
+
+    uint16_t CurrentRawSampleFast() {
+        const uint16_t size = m_format & 3u;
+        if (size == 0) {
+            const uint8_t byte = ReadByteFast(m_current >> 1);
+            return (m_current & 1) ? (byte & 0xf) : (byte >> 4);
+        }
+        if (size == 1) {
+            return ReadByteFast(m_current);
+        }
+        if (size == 2) {
+            const uint32_t byteAddr = m_current * 2u;
+            if (byteAddr >= m_winBegin && byteAddr + 1u < m_winEnd) {
+                const uint8_t* p = m_winHost + (byteAddr - m_winBegin);
+                return static_cast<uint16_t>((p[0] << 8) | p[1]);
+            }
+            return static_cast<uint16_t>((ReadByteFast(byteAddr) << 8) | ReadByteFast(byteAddr + 1u));
+        }
+        return 0;
+    }
+
+    int16_t ReadSampleAdpcmSlow() {
+        const uint8_t byte = ReadByteFast(m_current >> 1);
+        const uint32_t raw = (m_current & 1u) ? (byte & 0xfu) : (byte >> 4);
+        const int32_t nibble = static_cast<int32_t>(raw) - static_cast<int32_t>((raw & 8u) << 1);
+        const int32_t decoded = m_scale * nibble + ((0x400 + m_coef1 * m_yn1 + m_coef2 * m_yn2) >> 11);
+        const int16_t value = ClampAdpcmS16(decoded);
+        m_yn2 = m_yn1;
+        m_yn1 = value;
+        ++m_current;
+        uint8_t step = 2;
+        if ((m_end & 0xf) == 0 && m_current == m_end) {
+            m_current = m_start + 1;
+        } else if ((m_end & 0xf) == 1 && m_current == m_end - 1) {
+            m_current = m_start;
+        } else if ((m_current & 15) == 0) {
+            m_pred_scale = ReadByteFast((m_current & ~15u) >> 1) & 0x7f;
+            UpdateAdpcmCoefs();
+            m_current += 2;
+            step += 2;
+        }
+        if (m_current == m_end + step - 1) {
+            m_current = m_start;
+            m_reads_stopped = true;
+            if (m_pb->audio_addr.looping) {
+                m_pred_scale = m_pb->adpcm_loop_info.pred_scale & 0x7f;
+                UpdateAdpcmCoefs();
+                if (m_pb->is_stream != 1) {
+                    m_yn1 = static_cast<int16_t>(m_pb->adpcm_loop_info.yn1);
+                    SetYn2(static_cast<int16_t>(m_pb->adpcm_loop_info.yn2));
+                } else {
+                    SetYn2(m_yn2);
+                }
+            } else {
+                m_pb->running = 0;
+            }
+        }
+        m_current &= 0xbfffffffu;
+        return value;
+    }
+
     void SetYn2(int16_t yn2) {
         m_yn2 = yn2;
         m_reads_stopped = false;
@@ -653,6 +945,13 @@ private:
     int16_t m_yn2 = 0;
     uint16_t m_pred_scale = 0;
     bool m_reads_stopped = false;
+    bool m_dirty = false;
+    int32_t m_coef1 = 0;
+    int32_t m_coef2 = 0;
+    int32_t m_scale = 1;
+    uint32_t m_winBegin = 0;
+    uint32_t m_winEnd = 0;
+    const uint8_t* m_winHost = nullptr;
 };
 
 }

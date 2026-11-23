@@ -112,10 +112,32 @@ std::atomic<int64_t> g_displayVsyncNs{0};
 std::atomic<int64_t> g_displayPeriodNs{0};
 // aurora_set_picture_hold (Settings > Performance > Even Frame Pacing). Off by default: the hold adds
 // up to one vsync of latency to the pictures it holds, and 1.1 testers felt the game heavier.
-std::atomic<bool> g_pictureHold{[] {
-  const char* v = std::getenv("AURORA_PICTURE_HOLD");
-  return v != nullptr && v[0] == '1';
-}()};
+// -1: not set via API yet (lazily reads AURORA_PICTURE_HOLD after main.cpp applies env.txt).
+std::atomic<int> g_pictureHold{-1};
+bool picture_hold_enabled() noexcept {
+  const int state = g_pictureHold.load(std::memory_order_relaxed);
+  if (state >= 0) return state != 0;
+  static const bool envOn = [] {
+    const char* v = std::getenv("AURORA_PICTURE_HOLD");
+    return v != nullptr && v[0] == '1';
+  }();
+  return envOn;
+}
+// 30 FPS picture slack (AURORA_PICTURE_SLACK: 1 = on, 0 = off, default on in 30 FPS mode).
+// When explicitly set to 0, still runs measure-only pacing telemetry for phone/Windows A/B.
+// Read lazily on first use: runtime/src/main.cpp applies env.txt with setenv() in SDL_main,
+// after C++ static initialization has already run.
+enum class PictureSlackMode { DefaultOn, ForcedOn, ForcedOff };
+PictureSlackMode picture_slack_mode() noexcept {
+  static const PictureSlackMode mode = [] {
+    const char* v = std::getenv("AURORA_PICTURE_SLACK");
+    if (v == nullptr || v[0] == '\0') return PictureSlackMode::DefaultOn;
+    return v[0] == '0' ? PictureSlackMode::ForcedOff : PictureSlackMode::ForcedOn;
+  }();
+  return mode;
+}
+
+void wait_until_precise(PresentClock::time_point deadline) noexcept;
 
 // The pictures' rhythm on the screen, after CubeEvil4 1.0's PictureCadence / PictureHold
 // (picture_cadence.h, GPL-3.0-or-later). With V-Sync a present shows at the first vsync after it, so a
@@ -131,6 +153,7 @@ struct PictureRhythm {
   uint8_t recent[16] = {};  // vsyncs between arrivals
   int recentCount = 0;
   int recentNext = 0;
+  bool slackPrimed = false; // 30 fps slack: one vsync of initial slack already established
   int64_t windowStart = 0;
   std::vector<double> intervalsMs;
   int vsyncs[6] = {};  // [1..4] vsyncs apart, [5] 5 or more
@@ -157,38 +180,111 @@ int picture_rhythm_target(int64_t period) {
   return thirty || sixty ? target : 0;
 }
 
-// Right before a present: the vsync it will show at (0: not known), after holding it one vsync when it
-// came early against the rhythm.
-int64_t picture_rhythm_before_present(bool vsync, bool hold) {
+// 30 FPS picture slack beat in vsyncs (2 at 60 Hz, 3 at 90 Hz, 4 at 120 Hz), or 0 when the display
+// is not a 2..4x multiple of 30 Hz or the producer is not running near 30 fps (e.g. 60 fps menus or
+// a slow device). Uses the mean of recent arrival gaps so alternating 1/3 vsync jitter still detects
+// 30 fps cleanly.
+int picture_rhythm_slack_beat(int64_t period) {
+  const PictureRhythm& r = g_pictureRhythm;
+  if (r.recentCount < 8) return 0;
+  const double periodMs = static_cast<double>(period) / 1e6;
+  const int beat = static_cast<int>(std::lround((1000.0 / 30.0) / periodMs));
+  if (beat < 2 || beat > 4) return 0;
+  const double beatMs = periodMs * beat;
+  if (std::abs(beatMs - 1000.0 / 30.0) >= 1000.0 / 30.0 * 0.08) return 0;
+  int sum = 0;
+  for (int i = 0; i < r.recentCount; ++i) sum += r.recent[i];
+  const double meanMs = (static_cast<double>(sum) / static_cast<double>(r.recentCount)) * periodMs;
+  return std::abs(meanMs - 1000.0 / 30.0) < 1000.0 / 30.0 * 0.08 ? beat : 0;
+}
+
+// Right before a present: the vsync it will show at (0: not known), after holding it when slack or
+// picture hold asks to wait for the beat.
+int64_t picture_rhythm_before_present(bool vsync, bool hold, bool slack,
+                                      PresentClock::time_point readyAt) {
   const int64_t period = g_displayPeriodNs.load(std::memory_order_acquire);
   const int64_t at = g_displayVsyncNs.load(std::memory_order_acquire);
   if (!vsync || at == 0 || period < 4'000'000 || period > 50'000'000) return 0;
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           PresentClock::now().time_since_epoch()).count();
   if (now - at > kRhythmGapNs) return 0;  // no vsync lately (paused)
-  int64_t v = now <= at ? at : at + ((now - at + period - 1) / period) * period;
+  const auto next_vsync = [at, period](int64_t t) -> int64_t {
+    return t <= at ? at : at + ((t - at + period - 1) / period) * period;
+  };
+  int64_t v = next_vsync(now);
+  const int64_t arrivalNow =
+      readyAt != PresentClock::time_point{}
+          ? std::chrono::duration_cast<std::chrono::nanoseconds>(readyAt.time_since_epoch()).count()
+          : now;
+  const int64_t arrivalV = next_vsync(arrivalNow);
   PictureRhythm& r = g_pictureRhythm;
   // The rhythm is the one pictures arrive in, before any hold. Taken from the vsyncs they are shown
   // at, it locked itself: the title's 30 FPS made 2 vsyncs the beat, so every 60 FPS Full picture
   // was held onto the next one's vsync and the screen showed 30.
-  if (r.lastArrival == 0 || v - r.lastArrival >= kRhythmGapNs || r.lastArrival - v >= kRhythmGapNs) {
-    r.lastArrival = v;
+  if (r.lastArrival == 0 || arrivalV - r.lastArrival >= kRhythmGapNs ||
+      r.lastArrival - arrivalV >= kRhythmGapNs) {
+    r.lastArrival = arrivalV;
     r.recentCount = 0;
     r.recentNext = 0;
-  } else if (v - r.lastArrival >= period / 2) {
-    const int n = static_cast<int>(std::clamp<int64_t>((v - r.lastArrival + period / 2) / period, 1, 5));
-    r.lastArrival = v;
+    r.slackPrimed = false;
+  } else if (arrivalV - r.lastArrival >= period / 2) {
+    const int n = static_cast<int>(std::clamp<int64_t>((arrivalV - r.lastArrival + period / 2) / period, 1, 8));
+    r.lastArrival = arrivalV;
     r.recent[r.recentNext] = static_cast<uint8_t>(n);
     r.recentNext = (r.recentNext + 1) % 16;
     r.recentCount = std::min(r.recentCount + 1, 16);
   }
+  if (slack) {
+    const int beat = picture_rhythm_slack_beat(period);
+    if (beat != 0) {
+      const bool hasLastShown =
+          r.lastShown > 0 && v - r.lastShown < kRhythmGapNs && r.lastShown - v < kRhythmGapNs;
+      const int64_t n = hasLastShown
+                            ? std::llround(static_cast<double>(v - r.lastShown) / static_cast<double>(period))
+                            : beat;
+      int64_t holdVsyncs = 0;
+      if (!r.slackPrimed) {
+        holdVsyncs = 1;
+        r.slackPrimed = true;
+      } else if (hasLastShown && n < beat) {
+        holdVsyncs = beat - n;
+      }
+      // Never hold more than one vsync past ready: keeps slack bounded to 1 vsync (~16.7 ms at
+      // 60 Hz) and prevents a transition or hitch from trapping the queue at 2 vsyncs of latency.
+      holdVsyncs = std::clamp<int64_t>(holdVsyncs, 0, 1);
+      if (holdVsyncs > 0) {
+        const int64_t targetVsync = v + holdVsyncs * period;
+        // Present just after (targetVsync - period), so V-Sync shows the picture at targetVsync.
+        const int64_t until = (targetVsync - period) + std::min<int64_t>(1'000'000, period / 8);
+        const auto deadline = PresentClock::time_point{std::chrono::nanoseconds{until}};
+#if defined(_WIN32)
+        wait_until_precise(deadline);
+#else
+        std::this_thread::sleep_until(deadline);
+#endif
+        const int64_t after = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  PresentClock::now().time_since_epoch()).count();
+        v = std::max(targetVsync, next_vsync(after));
+        ++r.held;
+      }
+    } else {
+      r.slackPrimed = false;
+    }
+    return v;
+  }
+  r.slackPrimed = false;
   const int target = picture_rhythm_target(period);
   if (hold && target != 0 && r.lastShown > 0 && v > r.lastShown && v - r.lastShown < kRhythmGapNs) {
     const int64_t n = (v - r.lastShown + period / 2) / period;
     if (n == target - 1) {
       // Present just after vsync v, so the picture shows at the one after.
       const int64_t until = v + std::min<int64_t>(1'000'000, period / 8);
-      std::this_thread::sleep_until(PresentClock::time_point{std::chrono::nanoseconds{until}});
+      const auto deadline = PresentClock::time_point{std::chrono::nanoseconds{until}};
+#if defined(_WIN32)
+      wait_until_precise(deadline);
+#else
+      std::this_thread::sleep_until(deadline);
+#endif
       v += period;
       ++r.held;
     }
@@ -1125,6 +1221,8 @@ struct PresentationJob {
   // than at 30, where a frame presents at its retrace + 6.5 ms. presentAt itself stays the deadline
   // the slide and the backlog drop measure against.
   std::chrono::nanoseconds presentLead{};
+  // Time the job was handed to the presenter, so arrival cadence stays independent of presenter holds.
+  PresentClock::time_point readyAt{};
 };
 
 std::array<std::vector<std::shared_ptr<PresentationImage>>, gx::MaxInterpolatedFrames + 1>
@@ -1175,6 +1273,7 @@ bool present_presentation_job(const PresentationJob& job) {
   std::chrono::nanoseconds finishDuration{};
   std::chrono::nanoseconds submitDuration{};
   std::chrono::nanoseconds scheduleWaitDuration{};
+  std::chrono::nanoseconds holdWaitDuration{};
   std::chrono::nanoseconds presentDuration{};
   bool presented = false;
   if (g_surfaceReconfigurePending.load(std::memory_order_acquire) ||
@@ -1289,10 +1388,18 @@ bool present_presentation_job(const PresentationJob& job) {
             window::native_window_size_matches(
                 webgpu::g_graphicsConfig.surfaceConfiguration.width,
                 webgpu::g_graphicsConfig.surfaceConfiguration.height)) {
-          // Without the hold the present goes out as in 1.0: no rhythm, no pacing line.
+          // 30 FPS picture slack (default on in 30 FPS mode with V-Sync) or Even Frame Pacing hold.
           g_presenterStep.store(kPresenterHold, std::memory_order_relaxed);
-          const bool hold = g_pictureHold.load(std::memory_order_relaxed);
-          const int64_t shownVsync = hold ? picture_rhythm_before_present(webgpu::vsync_enabled(), true) : 0;
+          const bool vsync = webgpu::vsync_enabled();
+          const bool mode30 = !job.interpolated && !aurora_frame_generation_active();
+          const PictureSlackMode slackMode = picture_slack_mode();
+          const bool slack = vsync && mode30 && slackMode != PictureSlackMode::ForcedOff;
+          const bool hold = picture_hold_enabled();
+          const bool measureOnly = vsync && mode30 && slackMode == PictureSlackMode::ForcedOff;
+          const auto holdStarted = PresentClock::now();
+          const int64_t shownVsync =
+              (slack || hold || measureOnly) ? picture_rhythm_before_present(vsync, hold, slack, job.readyAt) : 0;
+          holdWaitDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(PresentClock::now() - holdStarted);
           g_presenterStep.store(kPresenterPresent, std::memory_order_relaxed);
           const auto presentStarted = PresentClock::now();
           wgpu::Status presentStatus;
@@ -1386,8 +1493,8 @@ bool present_presentation_job(const PresentationJob& job) {
       s_hitchWindow = hitchNow;
       s_hitchesLogged = 0;
     }
-    // The schedule wait is the pacing itself, not lost time.
-    const auto workDuration = totalDuration - scheduleWaitDuration;
+    // The schedule wait and picture slack/hold are the pacing itself, not lost time.
+    const auto workDuration = totalDuration - scheduleWaitDuration - holdWaitDuration;
     if ((workDuration >= std::chrono::milliseconds(12) || lateBy >= std::chrono::milliseconds(8) || !presented) &&
         s_hitchesLogged++ < 30) {
       Log.info("Presentation hitch: {:.1f} ms{} (late at dequeue {:.1f}, acquire {:.1f}, encode {:.1f}, submit "
@@ -1513,7 +1620,11 @@ void enqueue_presentations(std::vector<PresentationJob>&& jobs) {
       }
     }
   }
+  const auto readyAt = PresentClock::now();
   for (auto& job : jobs) {
+    if (job.readyAt == PresentClock::time_point{}) {
+      job.readyAt = readyAt;
+    }
     g_presenter.jobs.emplace_back(std::move(job));
   }
   lock.unlock();
@@ -2720,11 +2831,13 @@ void aurora_note_display_vsync(int64_t vsyncNanos, int64_t periodNanos) {
   aurora::g_displayVsyncNs.store(vsyncNanos, std::memory_order_release);
 }
 void aurora_set_picture_hold(bool on) {
-  if (aurora::g_pictureHold.exchange(on, std::memory_order_relaxed) != on) {
+  const bool prev = aurora::picture_hold_enabled();
+  aurora::g_pictureHold.store(on ? 1 : 0, std::memory_order_relaxed);
+  if (prev != on) {
     aurora::Log.info("even frame pacing (picture hold): {}", on ? "on" : "off");
   }
 }
-bool aurora_get_picture_hold() { return aurora::g_pictureHold.load(std::memory_order_relaxed); }
+bool aurora_get_picture_hold() { return aurora::picture_hold_enabled(); }
 extern "C" int AuroraFrameWorkerTid() { return aurora::g_workerTid.load(std::memory_order_relaxed); }
 extern "C" int AuroraPresenterTid() { return aurora::g_presenterTid.load(std::memory_order_relaxed); }
 // One line for the stall watchdog: the frame worker's and the presenter's steps and flags, and how far

@@ -18,7 +18,8 @@ public static class GuestAbiInterproceduralAnalyzer
 {
     public static GuestAbiInterproceduralResult Analyze(
         IReadOnlyDictionary<uint, IrFunction> functions,
-        IReadOnlyDictionary<uint, GuestAbiContract>? externalContracts = null)
+        IReadOnlyDictionary<uint, GuestAbiContract>? externalContracts = null,
+        bool omitXerSoInCompare = false)
     {
         externalContracts ??= new Dictionary<uint, GuestAbiContract>();
         var addresses = functions.Keys.OrderBy(static address => address).ToArray();
@@ -40,7 +41,7 @@ public static class GuestAbiInterproceduralAnalyzer
             0,
             addresses.Length,
             parallelOptions,
-            index => current[index] = GuestAbiContractAnalyzer.Analyze(bodies[index]));
+            index => current[index] = GuestAbiContractAnalyzer.Analyze(bodies[index], omitXerSoInCompare: omitXerSoInCompare));
 
         var contracts = new Dictionary<uint, GuestAbiContract>(addresses.Length);
         for (var index = 0; index < addresses.Length; ++index) contracts.Add(addresses[index], current[index]);
@@ -74,8 +75,12 @@ public static class GuestAbiInterproceduralAnalyzer
             foreach (var callee in directCallees[index]) (callers[callee] ??= new List<int>()).Add(index);
         }
 
-        var visible = new Dictionary<uint, GuestAbiContract>(externalContracts);
-        foreach (var (address, contract) in contracts) visible[address] = contract;
+        // External (native override) contracts take precedence over any translated PPC body
+        // sharing the same address: callers invoke the native override at runtime, not the
+        // excluded PPC implementation, so its boundary flags and CR/GPR/FPR masks must
+        // propagate up the call graph.
+        var visible = new Dictionary<uint, GuestAbiContract>(contracts);
+        foreach (var (address, contract) in externalContracts) visible[address] = contract;
 
         var pending = new bool[addresses.Length];
         var nextRound = new bool[addresses.Length];
@@ -95,7 +100,7 @@ public static class GuestAbiInterproceduralAnalyzer
             Parallel.For(0, worklistCount, parallelOptions, position =>
             {
                 var ordinal = worklist[position];
-                var next = GuestAbiContractAnalyzer.Analyze(bodies[ordinal], visible);
+                var next = GuestAbiContractAnalyzer.Analyze(bodies[ordinal], visible, omitXerSoInCompare);
                 roundResults[position] = Equivalent(current[ordinal], next) ? null : next;
             });
 
@@ -110,6 +115,7 @@ public static class GuestAbiInterproceduralAnalyzer
                 var address = addresses[ordinal];
                 current[ordinal] = contract;
                 contracts[address] = contract;
+                if (externalContracts.ContainsKey(address)) continue;
                 visible[address] = contract;
                 var callerList = callers[ordinal];
                 if (callerList is null) continue;

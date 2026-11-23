@@ -26,9 +26,11 @@ public sealed partial class CxxLinearCodeGenerator
         if (string.IsNullOrWhiteSpace(target))
             return false;
 
-        // Get destination if any
+        // Get destination if any (defer whole-CR destination when split-CR residency is active
+        // so per-field helpers only localize the specific CR fields they touch).
         var hasDest = !string.IsNullOrWhiteSpace(call.Destination);
-        var dest = hasDest ? ToDestination(call.Destination!, types) : null;
+        var isSplitCrDest = hasDest && _activeResidency is { SplitCr: true } && IsWholeCrRegister(call.Destination);
+        var dest = hasDest && !isSplitCrDest ? ToDestination(call.Destination!, types) : null;
 
         void EmitPairedResult(string expression)
         {
@@ -194,24 +196,93 @@ public sealed partial class CxxLinearCodeGenerator
             case "PPC_FCMP":
                 if (_activeResidency is null || !TryGetConstArg(0, out var fcmpField))
                     return false;
-                sb.AppendLine($"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {fcmpField & 7}, {WrapForScalar(1)}, {WrapForScalar(2)});");
+                if (_activeResidency.SplitCr)
+                    sb.AppendLine($"{pad}{_activeResidency.CrField((int)(fcmpField & 7), written: true)} = SetCRFloatField({WrapForScalar(1)}, {WrapForScalar(2)});");
+                else
+                    sb.AppendLine($"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {fcmpField & 7}, {WrapForScalar(1)}, {WrapForScalar(2)});");
                 return true;
 
             case "PPC_CRSETBIT":
                 if (!hasDest)
                     return false;
+                if (isSplitCrDest && _activeResidency is { SplitCr: true } splitSetBit)
+                {
+                    if (TryGetConstArg(0, out var bitIndex) && TryGetConstArg(1, out var bitValue))
+                    {
+                        var field = (int)((bitIndex >> 2) & 7);
+                        var bitMask = 1u << (3 - (int)(bitIndex & 3));
+                        splitSetBit.CrField(field, written: false);
+                        var dstLocal = splitSetBit.CrField(field, written: true);
+                        sb.AppendLine((bitValue & 1) != 0
+                            ? $"{pad}{dstLocal} |= 0x{bitMask:X}u;"
+                            : $"{pad}{dstLocal} &= 0x{(0xFu & ~bitMask):X}u;");
+                    }
+                    else
+                    {
+                        var packed = splitSetBit.CrPackedExpression(byte.MaxValue);
+                        splitSetBit.AppendSplitCrUnpackFromExpr(
+                            sb, pad,
+                            $"PpcCrSetBitResident({packed}, static_cast<uint32_t>({GetArg(0)}), static_cast<uint32_t>({GetArg(1)}))",
+                            byte.MaxValue);
+                    }
+                    return true;
+                }
                 sb.AppendLine($"{pad}{dest} = PpcCrSetBitResident({dest}, static_cast<uint32_t>({GetArg(0)}), static_cast<uint32_t>({GetArg(1)}));");
                 return true;
 
             case "PPC_CRLOGICAL":
                 if (!hasDest)
                     return false;
+                if (isSplitCrDest && _activeResidency is { SplitCr: true } splitCrLog)
+                {
+                    if (TryGetConstArg(0, out var crOp) &&
+                        TryGetConstArg(1, out var crBt) &&
+                        TryGetConstArg(2, out var crBa) &&
+                        TryGetConstArg(3, out var crBb))
+                    {
+                        var ft = (int)((crBt >> 2) & 7);
+                        var fa = (int)((crBa >> 2) & 7);
+                        var fb = (int)((crBb >> 2) & 7);
+                        splitCrLog.CrField(ft, written: false);
+                        var dstLocal = splitCrLog.CrField(ft, written: true);
+                        var aLocal = splitCrLog.CrField(fa, written: false);
+                        var bLocal = splitCrLog.CrField(fb, written: false);
+                        sb.AppendLine($"{pad}{dstLocal} = PpcCrLogicalField({dstLocal}, {crOp & 7}u, {crBt & 3}u, {aLocal}, {crBa & 3}u, {bLocal}, {crBb & 3}u);");
+                    }
+                    else
+                    {
+                        var packed = splitCrLog.CrPackedExpression(byte.MaxValue);
+                        splitCrLog.AppendSplitCrUnpackFromExpr(
+                            sb, pad,
+                            $"PpcCrLogicalResident({packed}, static_cast<uint32_t>({GetArg(0)}), static_cast<uint32_t>({GetArg(1)}), static_cast<uint32_t>({GetArg(2)}), static_cast<uint32_t>({GetArg(3)}))",
+                            byte.MaxValue);
+                    }
+                    return true;
+                }
                 sb.AppendLine($"{pad}{dest} = PpcCrLogicalResident({dest}, static_cast<uint32_t>({GetArg(0)}), static_cast<uint32_t>({GetArg(1)}), static_cast<uint32_t>({GetArg(2)}), static_cast<uint32_t>({GetArg(3)}));");
                 return true;
 
             case "PPC_MCRF":
                 if (!hasDest)
                     return false;
+                if (isSplitCrDest && _activeResidency is { SplitCr: true } splitMcrf)
+                {
+                    if (TryGetConstArg(0, out var dstField) && TryGetConstArg(1, out var srcField))
+                    {
+                        var srcLocal = splitMcrf.CrField((int)(srcField & 7), written: false);
+                        var dstLocal = splitMcrf.CrField((int)(dstField & 7), written: true);
+                        sb.AppendLine($"{pad}{dstLocal} = {srcLocal};");
+                    }
+                    else
+                    {
+                        var packed = splitMcrf.CrPackedExpression(byte.MaxValue);
+                        splitMcrf.AppendSplitCrUnpackFromExpr(
+                            sb, pad,
+                            $"PpcMcrfResident({packed}, static_cast<uint32_t>({GetArg(0)}), static_cast<uint32_t>({GetArg(1)}))",
+                            byte.MaxValue);
+                    }
+                    return true;
+                }
                 sb.AppendLine($"{pad}{dest} = PpcMcrfResident({dest}, static_cast<uint32_t>({GetArg(0)}), static_cast<uint32_t>({GetArg(1)}));");
                 return true;
 
@@ -303,6 +374,15 @@ public sealed partial class CxxLinearCodeGenerator
                     var laneHelper = lane == 0 ? "PpcGetPs0Inline" : "PpcGetPs1Inline";
                     var left = WrapForPaired(1);
                     var right = WrapForPaired(2);
+                    if (_activeResidency is { SplitCr: true } splitPsCmp && (!hasDest || isSplitCrDest))
+                    {
+                        if (TryGetConstArg(0, out var psField))
+                        {
+                            sb.AppendLine($"{pad}{splitPsCmp.CrField((int)(psField & 7), written: true)} = SetCRFloatField({laneHelper}({left}), {laneHelper}({right}));");
+                            return true;
+                        }
+                        return false;
+                    }
                     var crDestination = hasDest
                         ? dest
                         : _activeResidency?.Cr(written: true);

@@ -40,9 +40,17 @@ public sealed partial class CxxLinearCodeGenerator
         {
             case IrAssign assign:
                 {
-                    var dest = ToDestination(assign.Destination, types);
                     var src = ToRegisterAssignmentExpression(assign.Destination, assign.Value, types);
-                    sb.AppendLine($"{pad}{dest} = {src};");
+                    if (_activeResidency is { SplitCr: true } splitAssignResidency &&
+                        IsWholeCrRegister(assign.Destination))
+                    {
+                        splitAssignResidency.AppendSplitCrUnpackFromExpr(sb, pad, src, byte.MaxValue);
+                    }
+                    else
+                    {
+                        var dest = ToDestination(assign.Destination, types);
+                        sb.AppendLine($"{pad}{dest} = {src};");
+                    }
                     if (IsFloatRegister(assign.Destination))
                     {
                         var paired = false;
@@ -59,7 +67,6 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrBinary bin:
                 {
-                    var dest = ToDestination(bin.Destination, types);
                     var scalarFloatOperation = IsFloatRegister(bin.Destination);
                     var left = scalarFloatOperation
                         ? ToScalarFloatExpression(bin.Left, types, localPaired)
@@ -68,7 +75,16 @@ public sealed partial class CxxLinearCodeGenerator
                         ? ToScalarFloatExpression(bin.Right, types, localPaired)
                         : ToExpression(bin.Right, types);
                     var expr = BinaryExpressionWithOperands(bin, left, right);
-                    sb.AppendLine($"{pad}{dest} = {expr};");
+                    if (_activeResidency is { SplitCr: true } splitBinResidency &&
+                        IsWholeCrRegister(bin.Destination))
+                    {
+                        splitBinResidency.AppendSplitCrUnpackFromExpr(sb, pad, expr, byte.MaxValue);
+                    }
+                    else
+                    {
+                        var dest = ToDestination(bin.Destination, types);
+                        sb.AppendLine($"{pad}{dest} = {expr};");
+                    }
                     if (IsFloatRegister(bin.Destination))
                     {
                         localPaired[GetRegisterBaseName(bin.Destination)] = false;
@@ -493,9 +509,17 @@ public sealed partial class CxxLinearCodeGenerator
                     var callExpr = $"{FormatSymbol(call.Target)}({string.Join(", ", args)})";
                     if (!string.IsNullOrWhiteSpace(call.Destination))
                     {
-                        sb.AppendLine(IsPairedProducerTarget(call.Target)
-                            ? $"{pad}{PairedAssignment(call.Destination, callExpr, types)}"
-                            : $"{pad}{ToDestination(call.Destination, types)} = {callExpr};");
+                        if (_activeResidency is { SplitCr: true } splitCallResidency &&
+                            IsWholeCrRegister(call.Destination))
+                        {
+                            splitCallResidency.AppendSplitCrUnpackFromExpr(sb, pad, callExpr, byte.MaxValue);
+                        }
+                        else
+                        {
+                            sb.AppendLine(IsPairedProducerTarget(call.Target)
+                                ? $"{pad}{PairedAssignment(call.Destination, callExpr, types)}"
+                                : $"{pad}{ToDestination(call.Destination, types)} = {callExpr};");
+                        }
                     }
                     else
                     {
@@ -569,9 +593,16 @@ public sealed partial class CxxLinearCodeGenerator
                     {
                         leftExpr = ToScalarFloatExpression(setCr.Left, types, localPaired);
                         rightExpr = ToScalarFloatExpression(setCr.Right, types, localPaired);
-                        sb.AppendLine(_activeResidency is null
-                            ? $"{pad}SetCRFloat(ctx, {setCr.FieldIndex}, {leftExpr}, {rightExpr});"
-                            : $"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {setCr.FieldIndex}, {leftExpr}, {rightExpr});");
+                        if (_activeResidency is { SplitCr: true } splitFloatResidency)
+                        {
+                            sb.AppendLine($"{pad}{splitFloatResidency.CrField(setCr.FieldIndex, written: true)} = SetCRFloatField({leftExpr}, {rightExpr});");
+                        }
+                        else
+                        {
+                            sb.AppendLine(_activeResidency is null
+                                ? $"{pad}SetCRFloat(ctx, {setCr.FieldIndex}, {leftExpr}, {rightExpr});"
+                                : $"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {setCr.FieldIndex}, {leftExpr}, {rightExpr});");
+                        }
                     }
                     else
                     {
@@ -581,9 +612,24 @@ public sealed partial class CxxLinearCodeGenerator
                         var rightCast = setCr.IsUnsigned
                             ? $"static_cast<uint32_t>({rightExpr})"
                             : $"static_cast<int32_t>({rightExpr})";
-                        sb.AppendLine(_activeResidency is null
-                            ? $"{pad}SetCR(ctx, {setCr.FieldIndex}, {leftCast}, {rightCast});"
-                            : $"{pad}SetCRResident({_activeResidency.Cr(written: true)}, {_activeResidency.Xer(written: false)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
+                        if (_activeResidency is { SplitCr: true } splitIntResidency)
+                        {
+                            sb.AppendLine(_omitXerSoInCompare
+                                ? $"{pad}{splitIntResidency.CrField(setCr.FieldIndex, written: true)} = SetCRFieldNoSo({leftCast}, {rightCast});"
+                                : $"{pad}{splitIntResidency.CrField(setCr.FieldIndex, written: true)} = SetCRField({splitIntResidency.Xer(written: false)}, {leftCast}, {rightCast});");
+                        }
+                        else if (_omitXerSoInCompare)
+                        {
+                            sb.AppendLine(_activeResidency is null
+                                ? $"{pad}SetCRNoSo(ctx, {setCr.FieldIndex}, {leftCast}, {rightCast});"
+                                : $"{pad}SetCRResidentNoSo({_activeResidency.Cr(written: true)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
+                        }
+                        else
+                        {
+                            sb.AppendLine(_activeResidency is null
+                                ? $"{pad}SetCR(ctx, {setCr.FieldIndex}, {leftCast}, {rightCast});"
+                                : $"{pad}SetCRResident({_activeResidency.Cr(written: true)}, {_activeResidency.Xer(written: false)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
+                        }
                     }
                 }
                 break;

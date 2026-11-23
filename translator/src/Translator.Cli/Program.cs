@@ -416,6 +416,12 @@ int RunTranslateRecursive(string[] argsTail)
         }
     }
     var pruneStale = HasFlag(argsTail, "--prune-stale");
+    var omitXerSo = HasFlag(argsTail, "--omit-xer-so");
+    if (omitXerSo)
+        Console.WriteLine("[translator] XER[SO] elision enabled for integer compares (--omit-xer-so).");
+    var splitCr = HasFlag(argsTail, "--split-cr");
+    if (splitCr)
+        Console.WriteLine("[translator] Per-field split CR residency enabled (--split-cr).");
     var threadsOption = OptionValue(argsTail, "--threads");
     var maxThreads = threadsOption != null ? Math.Max(1, ParseInt(threadsOption)) : Math.Max(1, Environment.ProcessorCount);
     // Discovery batches: cheap front-end-only work items, so the batch is sized
@@ -890,7 +896,7 @@ int RunTranslateRecursive(string[] argsTail)
                 if (!canonicalIrStore.TryGet(address, out var canonicalSsa))
                     throw new InvalidOperationException($"Missing canonical SSA while building ABI contract for 0x{address:X8}.");
                 canonicalByIndex[i] = canonicalSsa;
-                localContractByIndex[i] = GuestAbiContractAnalyzer.Analyze(canonicalSsa);
+                localContractByIndex[i] = GuestAbiContractAnalyzer.Analyze(canonicalSsa, omitXerSoInCompare: omitXerSo);
                 irInstructionCountByIndex[i] = canonicalSsa.Blocks.Sum(block => block.Instructions.Count);
             });
             for (var i = 0; i < emissionAddresses.Length; i++)
@@ -908,7 +914,8 @@ int RunTranslateRecursive(string[] argsTail)
             // rather than retaining every descendant dependency forever.
             var interproceduralGuestAbi = GuestAbiInterproceduralAnalyzer.Analyze(
                 canonicalGuestFunctions,
-                nativeGuestEffects.Contracts);
+                nativeGuestEffects.Contracts,
+                omitXerSoInCompare: omitXerSo);
             var guestAbiContracts = interproceduralGuestAbi.Contracts
                 .ToDictionary(static pair => pair.Key, static pair => pair.Value);
             var recursiveComponents = interproceduralGuestAbi.StronglyConnectedComponents
@@ -945,7 +952,7 @@ int RunTranslateRecursive(string[] argsTail)
                 // through 0x8022F80C -> 0x80085040) that aren't source-language return values.
                 var exitLive = GuestStateLivenessAnalyzer.MaterializedContextExit(contract);
                 livenessByIndex[i] = GuestStateLivenessAnalyzer.Analyze(
-                    canonicalGuestFunctions[address], guestAbiContracts, exitLive);
+                    canonicalGuestFunctions[address], guestAbiContracts, exitLive, omitXerSoInCompare: omitXerSo);
             });
             for (var i = 0; i < emissionAddresses.Length; i++)
             {
@@ -1121,7 +1128,9 @@ int RunTranslateRecursive(string[] argsTail)
                         StateFreeCallSymbols: stateFreeCallSymbols,
                         StateFreeCallSiteVariants: stateFreeCallSiteVariantsByCaller.GetValueOrDefault(address),
                          StateFreeEntryVariants: stateFreeEntryVariantsByTarget.GetValueOrDefault(address),
-                         ModOverridableCallTargets: modOverridableCallTargets),
+                         ModOverridableCallTargets: modOverridableCallTargets,
+                         OmitXerSoInCompare: omitXerSo,
+                         SplitCr: splitCr),
                     residentPolicy,
                     address);
             }
@@ -1266,7 +1275,7 @@ int RunTranslateRecursive(string[] argsTail)
                     var output = outputGroup.Key;
                     var targetFunction = canonicalGuestFunctions[target];
                     var entryLive = GuestStateLivenessAnalyzer.Analyze(
-                        targetFunction, stateFreeLivenessContracts, output).BlockLiveIn[targetFunction.EntryLabel];
+                        targetFunction, stateFreeLivenessContracts, output, omitXerSoInCompare: omitXerSo).BlockLiveIn[targetFunction.EntryLabel];
                     var publicContract = guestAbiContracts[target];
                     var specializedContract = publicContract with
                     {
@@ -3615,7 +3624,9 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--production-source-bundle", "path"),
         new("--threads", "N"),
         new("--no-function-files"),
-        new("--prune-stale")
+        new("--prune-stale"),
+        new("--omit-xer-so"),
+        new("--split-cr")
     }),
     "translate-mod" => (null, new CommandOption[]
     {

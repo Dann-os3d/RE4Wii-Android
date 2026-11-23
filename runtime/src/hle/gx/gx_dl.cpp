@@ -1608,11 +1608,12 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         if (VPosDiagEnabled() && g_hleGxState.vtxDesc[GX_VA_POS] == GX_INDEX16) {
             LogDlWalkOnce(listAddr, list, nbytes);
         }
-        if (static bool s_softLogged = false; !s_softLogged && std::getenv("RE4_DL_SOFT")) {
-            s_softLogged = true;
-            RT_LOGF(RT_TAG_GX, "RE4_DL_SOFT on: display lists decoded per vertex\n");
-        }
-        if (static const bool soft = std::getenv("RE4_DL_SOFT") != nullptr; soft) {
+        static const bool soft = std::getenv("RE4_DL_SOFT") != nullptr;
+        if (soft) {
+            if (static bool s_softLogged = false; !s_softLogged) {
+                s_softLogged = true;
+                RT_LOGF(RT_TAG_GX, "RE4_DL_SOFT on: display lists decoded per vertex\n");
+            }
             EnsureAuroraFrameActive();
             GXMarkFrameWork();
             InvalidateAppliedAuroraState();

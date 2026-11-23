@@ -301,23 +301,67 @@ struct KnownTypedNativeCpuCall {
 // power of two, the index masks with (size - 1).
 inline constexpr size_t kIndirectDispatchCacheEntries = 512;
 
-// Namespace-scope `inline thread_local`, not function-local `static thread_local`, to avoid a
-// thread-static init epoch check on every bctrl (same as g_currentCpuContext in ppc_runtime.h).
+// On Android (dlopen'd libmain.so) every thread_local access calls tlsdesc_resolver_dynamic,
+// which showed up hot on every bctrl. The first thread to probe (the game thread) claims a
+// plain static table by comparing HostThreadPointer(); any other thread keeps its own
+// thread_local fallback so per-thread semantics stay exact. Off aarch64: thread_local only.
 struct IndirectResolvedDispatchMemoEntry {
     bool valid;
     uint32_t address;
     const TranslatedFunctionInfo* info;
 };
-inline thread_local IndirectResolvedDispatchMemoEntry
-    g_indirectResolvedDispatchMemo[kIndirectDispatchCacheEntries]{};
+struct IndirectResolvedDispatchMemoTable {
+    IndirectResolvedDispatchMemoEntry entries[kIndirectDispatchCacheEntries]{};
+};
+inline std::atomic<uintptr_t> g_indirectResolvedDispatchOwner{0};
+inline IndirectResolvedDispatchMemoTable g_indirectResolvedDispatchOwned{};
+inline thread_local IndirectResolvedDispatchMemoTable g_indirectResolvedDispatchFallback{};
+
+inline IndirectResolvedDispatchMemoEntry* IndirectResolvedDispatchMemo() noexcept {
+#if defined(__aarch64__)
+    const uintptr_t tp = HostThreadPointer();
+    if (tp != 0) {
+        uintptr_t owner = g_indirectResolvedDispatchOwner.load(std::memory_order_relaxed);
+        if (owner == tp) {
+            return g_indirectResolvedDispatchOwned.entries;
+        }
+        if (owner == 0 &&
+            g_indirectResolvedDispatchOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
+            return g_indirectResolvedDispatchOwned.entries;
+        }
+    }
+#endif
+    return g_indirectResolvedDispatchFallback.entries;
+}
 
 struct IndirectRawDispatchMemoEntry {
     bool valid;
     uint32_t address;
     const RawDispatchRecord* record;
 };
-inline thread_local IndirectRawDispatchMemoEntry
-    g_indirectRawDispatchMemo[kIndirectDispatchCacheEntries]{};
+struct IndirectRawDispatchMemoTable {
+    IndirectRawDispatchMemoEntry entries[kIndirectDispatchCacheEntries]{};
+};
+inline std::atomic<uintptr_t> g_indirectRawDispatchOwner{0};
+inline IndirectRawDispatchMemoTable g_indirectRawDispatchOwned{};
+inline thread_local IndirectRawDispatchMemoTable g_indirectRawDispatchFallback{};
+
+inline IndirectRawDispatchMemoEntry* IndirectRawDispatchMemo() noexcept {
+#if defined(__aarch64__)
+    const uintptr_t tp = HostThreadPointer();
+    if (tp != 0) {
+        uintptr_t owner = g_indirectRawDispatchOwner.load(std::memory_order_relaxed);
+        if (owner == tp) {
+            return g_indirectRawDispatchOwned.entries;
+        }
+        if (owner == 0 &&
+            g_indirectRawDispatchOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
+            return g_indirectRawDispatchOwned.entries;
+        }
+    }
+#endif
+    return g_indirectRawDispatchFallback.entries;
+}
 
 class TranslatedFunctionRegistry {
 public:
@@ -332,7 +376,7 @@ public:
             return FindByAddressPtrSlow(address);
         }
 
-        auto& cached = g_indirectResolvedDispatchMemo[
+        auto& cached = IndirectResolvedDispatchMemo()[
             ((address >> 2) * 2654435761u) & (kIndirectDispatchCacheEntries - 1)];
         if (cached.valid && cached.address == address) {
             return cached.info;
@@ -352,7 +396,7 @@ public:
             return nullptr;
         }
 
-        auto& cached = g_indirectRawDispatchMemo[
+        auto& cached = IndirectRawDispatchMemo()[
             ((address >> 2) * 2654435761u) & (kIndirectDispatchCacheEntries - 1)];
         if (cached.valid && cached.address == address) {
             return cached.record;

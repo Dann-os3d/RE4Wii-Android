@@ -15,42 +15,57 @@ public sealed partial class CxxLinearCodeGenerator
     private sealed class RegisterResidency
     {
         private readonly bool _recording;
+        private readonly bool _splitCr;
+        private readonly byte _crEntryNoUnpackMask;
         private readonly SortedSet<int> _gprs = new();
         private readonly SortedSet<int> _fprs = new();
         private readonly SortedSet<int> _writtenGprs = new();
         private readonly SortedSet<int> _writtenFprs = new();
         private bool _cr;
+        private byte _crFields;
         private bool _ctr;
         private bool _xer;
         private bool _writesCr;
+        private byte _writtenCrFields;
         private bool _writesCtr;
         private bool _writesXer;
 
-        private RegisterResidency(bool recording) => _recording = recording;
+        private RegisterResidency(bool recording, bool splitCr, byte crEntryNoUnpackMask)
+        {
+            _recording = recording;
+            _splitCr = splitCr;
+            _crEntryNoUnpackMask = crEntryNoUnpackMask;
+        }
 
-        public static RegisterResidency CreateRecorder() => new(true);
+        public static RegisterResidency CreateRecorder(bool splitCr = false, byte crEntryNoUnpackMask = 0) =>
+            new(true, splitCr, crEntryNoUnpackMask);
 
         public RegisterResidency Snapshot()
         {
-            var snapshot = new RegisterResidency(false);
+            var snapshot = new RegisterResidency(false, _splitCr, _crEntryNoUnpackMask);
             snapshot._gprs.UnionWith(_gprs);
             snapshot._fprs.UnionWith(_fprs);
             snapshot._writtenGprs.UnionWith(_writtenGprs);
             snapshot._writtenFprs.UnionWith(_writtenFprs);
             snapshot._cr = _cr;
+            snapshot._crFields = _crFields;
             snapshot._ctr = _ctr;
             snapshot._xer = _xer;
             snapshot._writesCr = _writesCr;
+            snapshot._writtenCrFields = _writtenCrFields;
             snapshot._writesCtr = _writesCtr;
             snapshot._writesXer = _writesXer;
             return snapshot;
         }
 
-        public bool IsEmpty => _gprs.Count == 0 && _fprs.Count == 0 && !_cr && !_ctr && !_xer;
+        public bool SplitCr => _splitCr;
+
+        public bool IsEmpty => _gprs.Count == 0 && _fprs.Count == 0 && !_cr && _crFields == 0 && !_ctr && !_xer;
 
         public static string GprLocal(int index) => GprRegisterName(index);
         public static string FprLocal(int index) => FprRegisterName(index);
         public const string CrLocal = "cr";
+        public static string CrFieldLocal(int field) => $"cr{field & 7}";
         public const string CtrLocal = "ctr";
         public const string XerLocal = "xer";
 
@@ -60,7 +75,17 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 foreach (var gpr in _gprs) yield return GprLocal(gpr);
                 foreach (var fpr in _fprs) yield return FprLocal(fpr);
-                if (_cr) yield return CrLocal;
+                if (_splitCr)
+                {
+                    for (var field = 0; field < 8; ++field)
+                    {
+                        if ((_crFields & (1 << field)) != 0) yield return CrFieldLocal(field);
+                    }
+                }
+                else if (_cr)
+                {
+                    yield return CrLocal;
+                }
                 if (_ctr) yield return CtrLocal;
                 if (_xer) yield return XerLocal;
             }
@@ -88,6 +113,11 @@ public sealed partial class CxxLinearCodeGenerator
 
         public string Cr(bool written)
         {
+            if (_splitCr)
+            {
+                throw new InvalidOperationException(
+                    "Split-CR residency requires per-field CrField/CrPackedExpression helpers instead of Cr().");
+            }
             if (_recording)
             {
                 _cr = true;
@@ -100,6 +130,76 @@ public sealed partial class CxxLinearCodeGenerator
             }
 
             return CrLocal;
+        }
+
+        public string CrField(int field, bool written)
+        {
+            var idx = field & 7;
+            var bit = (byte)(1 << idx);
+            if (_recording)
+            {
+                _crFields |= bit;
+                if (written) _writtenCrFields |= bit;
+            }
+            else if ((_crFields & bit) == 0 || (written && (_writtenCrFields & bit) == 0))
+            {
+                throw new InvalidOperationException(
+                    $"Register residency did not localize cr{idx} for this function body.");
+            }
+
+            return CrFieldLocal(idx);
+        }
+
+        public string CrPackedExpression(byte fieldMask)
+        {
+            if (fieldMask == 0) return "0u";
+            var parts = new List<string>(8);
+            for (var field = 0; field < 8; ++field)
+            {
+                if ((fieldMask & (1 << field)) == 0) continue;
+                var local = CrField(field, written: false);
+                var shift = (7 - field) * 4;
+                parts.Add(shift == 0 ? local : $"({local} << {shift})");
+            }
+
+            return parts.Count == 1 ? parts[0] : $"({string.Join(" | ", parts)})";
+        }
+
+        public void AppendSplitCrUnpackFromExpr(StringBuilder sb, string pad, string valueExpr, byte fieldMask)
+        {
+            var count = 0;
+            var singleField = 0;
+            for (var field = 0; field < 8; ++field)
+            {
+                if ((fieldMask & (1 << field)) == 0) continue;
+                CrField(field, written: true);
+                singleField = field;
+                ++count;
+            }
+
+            if (_recording || count == 0) return;
+
+            if (count == 1)
+            {
+                var shift = (7 - singleField) * 4;
+                var local = CrFieldLocal(singleField);
+                sb.AppendLine(shift == 0
+                    ? $"{pad}{local} = static_cast<uint32_t>({valueExpr}) & 0xFu;"
+                    : $"{pad}{local} = (static_cast<uint32_t>({valueExpr}) >> {shift}) & 0xFu;");
+                return;
+            }
+
+            sb.AppendLine($"{pad}{{ const uint32_t cr_w = static_cast<uint32_t>({valueExpr});");
+            for (var field = 0; field < 8; ++field)
+            {
+                if ((fieldMask & (1 << field)) == 0) continue;
+                var shift = (7 - field) * 4;
+                var local = CrFieldLocal(field);
+                sb.AppendLine(shift == 0
+                    ? $"{pad}    {local} = cr_w & 0xFu;"
+                    : $"{pad}    {local} = (cr_w >> {shift}) & 0xFu;");
+            }
+            sb.AppendLine($"{pad}}}");
         }
 
         public string Ctr(bool written)
@@ -166,7 +266,37 @@ public sealed partial class CxxLinearCodeGenerator
                 sb.Append("    uint32_t ").Append(GprLocal(gpr)).Append(" = ctx->gpr[").Append(gpr).AppendLine("];");
             foreach (var fpr in _fprs)
                 sb.Append("    PPC_FPR ").Append(FprLocal(fpr)).Append(" = ctx->fpr[").Append(fpr).AppendLine("];");
-            if (_cr) sb.AppendLine($"    uint32_t {CrLocal} = ctx->cr;");
+            if (_splitCr && _crFields != 0)
+            {
+                var unpackMask = (byte)(_crFields & ~_crEntryNoUnpackMask);
+                var unpackCount = 0;
+                for (var field = 0; field < 8; ++field)
+                    if ((unpackMask & (1 << field)) != 0) ++unpackCount;
+                if (unpackCount > 1)
+                    sb.AppendLine("    const uint32_t cr_in = ctx->cr;");
+                for (var field = 0; field < 8; ++field)
+                {
+                    var bit = (byte)(1 << field);
+                    if ((_crFields & bit) == 0) continue;
+                    var local = CrFieldLocal(field);
+                    if ((unpackMask & bit) == 0)
+                    {
+                        sb.AppendLine($"    uint32_t {local} = 0u;");
+                    }
+                    else
+                    {
+                        var src = unpackCount > 1 ? "cr_in" : "ctx->cr";
+                        var shift = (7 - field) * 4;
+                        sb.AppendLine(shift == 0
+                            ? $"    uint32_t {local} = {src} & 0xFu;"
+                            : $"    uint32_t {local} = ({src} >> {shift}) & 0xFu;");
+                    }
+                }
+            }
+            else if (_cr)
+            {
+                sb.AppendLine($"    uint32_t {CrLocal} = ctx->cr;");
+            }
             if (_ctr) sb.AppendLine($"    uint32_t {CtrLocal} = ctx->ctr;");
             if (_xer) sb.AppendLine($"    uint32_t {XerLocal} = ctx->xer;");
         }
@@ -192,7 +322,33 @@ public sealed partial class CxxLinearCodeGenerator
             foreach (var fpr in _writtenFprs)
                 if (sync.FlushesFpr(fpr))
                     sb.Append(pad).Append("ctx->fpr[").Append(fpr).Append("] = ").Append(FprLocal(fpr)).AppendLine(";");
-            if (_writesCr && sync.FlushesCr) sb.Append(pad).AppendLine($"ctx->cr = {CrLocal};");
+            if (_splitCr)
+            {
+                var flushMask = (byte)(_writtenCrFields & sync.FlushCrMask);
+                if (flushMask != 0)
+                {
+                    uint clearMask = 0;
+                    var parts = new List<string>(8);
+                    for (var field = 0; field < 8; ++field)
+                    {
+                        if ((flushMask & (1 << field)) == 0) continue;
+                        var shift = (7 - field) * 4;
+                        clearMask |= 0xFu << shift;
+                        var local = CrFieldLocal(field);
+                        parts.Add(shift == 0 ? local : $"({local} << {shift})");
+                    }
+                    var keepMask = ~clearMask;
+                    var packed = string.Join(" | ", parts);
+                    if (keepMask == 0u)
+                        sb.Append(pad).Append("ctx->cr = ").Append(packed).AppendLine(";");
+                    else
+                        sb.Append(pad).Append($"ctx->cr = (ctx->cr & 0x{keepMask:X8}u) | ").Append(packed).AppendLine(";");
+                }
+            }
+            else if (_writesCr && sync.FlushesCr)
+            {
+                sb.Append(pad).AppendLine($"ctx->cr = {CrLocal};");
+            }
             if (_writesCtr && sync.FlushesCtr) sb.Append(pad).AppendLine($"ctx->ctr = {CtrLocal};");
             if (_writesXer && sync.FlushesXer) sb.Append(pad).AppendLine($"ctx->xer = {XerLocal};");
         }
@@ -213,7 +369,47 @@ public sealed partial class CxxLinearCodeGenerator
             foreach (var fpr in _fprs)
                 if (sync.ReloadsFpr(fpr))
                     sb.Append(pad).Append(FprLocal(fpr)).Append(" = ctx->fpr[").Append(fpr).AppendLine("];");
-            if (_cr && sync.ReloadsCr) sb.Append(pad).AppendLine($"{CrLocal} = ctx->cr;");
+            if (_splitCr)
+            {
+                var reloadMask = (byte)(_crFields & sync.ReloadCrMask);
+                if (reloadMask != 0)
+                {
+                    var count = 0;
+                    var singleField = 0;
+                    for (var field = 0; field < 8; ++field)
+                    {
+                        if ((reloadMask & (1 << field)) == 0) continue;
+                        singleField = field;
+                        ++count;
+                    }
+                    if (count == 1)
+                    {
+                        var shift = (7 - singleField) * 4;
+                        var local = CrFieldLocal(singleField);
+                        sb.Append(pad).AppendLine(shift == 0
+                            ? $"{local} = ctx->cr & 0xFu;"
+                            : $"{local} = (ctx->cr >> {shift}) & 0xFu;");
+                    }
+                    else
+                    {
+                        sb.Append(pad).AppendLine("{ const uint32_t cr_r = ctx->cr;");
+                        for (var field = 0; field < 8; ++field)
+                        {
+                            if ((reloadMask & (1 << field)) == 0) continue;
+                            var shift = (7 - field) * 4;
+                            var local = CrFieldLocal(field);
+                            sb.Append(pad).AppendLine(shift == 0
+                                ? $"    {local} = cr_r & 0xFu;"
+                                : $"    {local} = (cr_r >> {shift}) & 0xFu;");
+                        }
+                        sb.Append(pad).AppendLine("}");
+                    }
+                }
+            }
+            else if (_cr && sync.ReloadsCr)
+            {
+                sb.Append(pad).AppendLine($"{CrLocal} = ctx->cr;");
+            }
             if (_ctr && sync.ReloadsCtr) sb.Append(pad).AppendLine($"{CtrLocal} = ctx->ctr;");
             if (_xer && sync.ReloadsXer) sb.Append(pad).AppendLine($"{XerLocal} = ctx->xer;");
         }
@@ -227,18 +423,21 @@ public sealed partial class CxxLinearCodeGenerator
     internal sealed record ResidencyBoundarySync(
         uint FlushGprMask,
         uint FlushFprMask,
-        bool FlushesCr,
+        byte FlushCrMask,
         bool FlushesCtr,
         uint ReloadGprMask,
         uint ReloadFprMask,
-        bool ReloadsCr,
+        byte ReloadCrMask,
         bool ReloadsCtr,
         bool FlushesXer = false,
         bool ReloadsXer = false)
     {
+        public bool FlushesCr => FlushCrMask != 0;
+        public bool ReloadsCr => ReloadCrMask != 0;
+
         public static ResidencyBoundarySync Full { get; } = new(
-            uint.MaxValue, uint.MaxValue, true, true,
-            uint.MaxValue, uint.MaxValue, true, true,
+            uint.MaxValue, uint.MaxValue, byte.MaxValue, true,
+            uint.MaxValue, uint.MaxValue, byte.MaxValue, true,
             FlushesXer: true, ReloadsXer: true);
 
         /// <summary>
@@ -248,11 +447,11 @@ public sealed partial class CxxLinearCodeGenerator
         public static ResidencyBoundarySync StateFreeResidentOuter { get; } = new(
             FlushGprMask: 1u << 1,
             FlushFprMask: 0u,
-            FlushesCr: false,
+            FlushCrMask: 0,
             FlushesCtr: false,
             ReloadGprMask: 0u,
             ReloadFprMask: 0u,
-            ReloadsCr: false,
+            ReloadCrMask: 0,
             ReloadsCtr: false,
             FlushesXer: true,
             ReloadsXer: false);
@@ -263,8 +462,8 @@ public sealed partial class CxxLinearCodeGenerator
         public bool ReloadsFpr(int index) => (ReloadFprMask & (1u << index)) != 0;
 
         public bool IsFull =>
-            FlushGprMask == uint.MaxValue && FlushFprMask == uint.MaxValue && FlushesCr && FlushesCtr &&
-            ReloadGprMask == uint.MaxValue && ReloadFprMask == uint.MaxValue && ReloadsCr && ReloadsCtr &&
+            FlushGprMask == uint.MaxValue && FlushFprMask == uint.MaxValue && FlushCrMask == byte.MaxValue && FlushesCtr &&
+            ReloadGprMask == uint.MaxValue && ReloadFprMask == uint.MaxValue && ReloadCrMask == byte.MaxValue && ReloadsCtr &&
             FlushesXer && ReloadsXer;
 
         /// <summary>
@@ -278,8 +477,8 @@ public sealed partial class CxxLinearCodeGenerator
         };
 
         public bool IsEmpty =>
-            FlushGprMask == 0 && FlushFprMask == 0 && !FlushesCr && !FlushesCtr &&
-            ReloadGprMask == 0 && ReloadFprMask == 0 && !ReloadsCr && !ReloadsCtr &&
+            FlushGprMask == 0 && FlushFprMask == 0 && FlushCrMask == 0 && !FlushesCtr &&
+            ReloadGprMask == 0 && ReloadFprMask == 0 && ReloadCrMask == 0 && !ReloadsCtr &&
             !FlushesXer && !ReloadsXer;
 
         /// <summary>
@@ -290,11 +489,11 @@ public sealed partial class CxxLinearCodeGenerator
         public static ResidencyBoundarySync FromHelperEffect(Translator.Core.Analysis.GuestHelperEffect effect) => new(
             FlushGprMask: effect.GprReadMask | effect.GprWriteMask,
             FlushFprMask: effect.FprReadMask | effect.FprWriteMask,
-            FlushesCr: (effect.CrReadMask | effect.CrWriteMask) != 0,
+            FlushCrMask: (byte)(effect.CrReadMask | effect.CrWriteMask),
             FlushesCtr: effect.ReadsCtr || effect.WritesCtr,
             ReloadGprMask: effect.GprWriteMask,
             ReloadFprMask: effect.FprWriteMask,
-            ReloadsCr: effect.CrWriteMask != 0,
+            ReloadCrMask: effect.CrWriteMask,
             ReloadsCtr: effect.WritesCtr,
             FlushesXer: effect.ReadsXer || effect.WritesXer,
             ReloadsXer: effect.WritesXer);
@@ -312,13 +511,11 @@ public sealed partial class CxxLinearCodeGenerator
                 FlushGprMask: contract.GprReadBeforeWriteMask | contract.GprPossibleWriteMask |
                               StackPointerFlushMask,
                 FlushFprMask: contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask,
-                // The contract tracks CR per field while the local is the whole
-                // packed register, so any intersecting field forces the sync.
-                FlushesCr: (contract.CrReadBeforeWriteMask | contract.CrPossibleWriteMask) != 0,
+                FlushCrMask: (byte)(contract.CrReadBeforeWriteMask | contract.CrPossibleWriteMask),
                 FlushesCtr: contract.ReadsCtrBeforeWrite || contract.MayWriteCtr,
                 ReloadGprMask: contract.GprPossibleWriteMask,
                 ReloadFprMask: contract.FprPossibleWriteMask,
-                ReloadsCr: contract.CrPossibleWriteMask != 0,
+                ReloadCrMask: contract.CrPossibleWriteMask,
                 ReloadsCtr: contract.MayWriteCtr,
                 // Flushed unconditionally for the same reason as r1: interrupt handlers read XER.SO out
                 // of the architectural copy. Reload stays contract-driven so a handler can't clobber it.
@@ -400,7 +597,7 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (baseName.Equals("cr", StringComparison.OrdinalIgnoreCase))
         {
-            return sync with { ReloadsCr = false };
+            return sync with { ReloadCrMask = 0 };
         }
 
         if (baseName.Equals("ctr", StringComparison.OrdinalIgnoreCase))

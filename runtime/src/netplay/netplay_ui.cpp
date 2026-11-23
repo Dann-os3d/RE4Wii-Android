@@ -2022,11 +2022,14 @@ void Warp() {}
 // where the game's own buttons are).
 void DumpLayouts() {
     static bool done = false;
-    const char* value = std::getenv("RE4_DUMP_LAYOUT");
-    if (done || value == nullptr) {
+    if (done) {
         return;
     }
     done = true;
+    const char* value = std::getenv("RE4_DUMP_LAYOUT");
+    if (value == nullptr) {
+        return;
+    }
     std::string all = value;
     for (size_t pos = 0; pos < all.size();) {
         const size_t end = std::min(all.find(';', pos), all.size());
@@ -2084,7 +2087,8 @@ void ScriptedTaps() {
 void Draw() {
     DumpProfiles();
     Warp();
-    if (std::getenv("RE4_DUMP_STATES") != nullptr) {
+    static const bool dumpStates = std::getenv("RE4_DUMP_STATES") != nullptr;
+    if (dumpStates) {
         static std::string lastStates;
         std::string states = GameMenus::DumpStates();
         if (states != lastStates) {

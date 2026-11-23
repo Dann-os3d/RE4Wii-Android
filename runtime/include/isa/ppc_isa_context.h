@@ -214,6 +214,19 @@ inline void SetCR(CpuContext* cpu, int field, uint32_t a, uint32_t b) {
     cpu->cr = (cpu->cr & ~mask) | (crField << shift);
 }
 
+// Helper to set CR bits when XER[SO] is proven permanently zero (Signed / Unsigned)
+inline void SetCRNoSo(CpuContext* cpu, int field, int32_t a, int32_t b) {
+    uint32_t crField = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u);
+    int shift = (7 - field) * 4;
+    cpu->cr = (cpu->cr & ~(0xFu << shift)) | (crField << shift);
+}
+
+inline void SetCRNoSo(CpuContext* cpu, int field, uint32_t a, uint32_t b) {
+    uint32_t crField = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u);
+    int shift = (7 - field) * 4;
+    cpu->cr = (cpu->cr & ~(0xFu << shift)) | (crField << shift);
+}
+
 // Helper to set CR bits (Floating-point)
 inline void SetCRFloat(CpuContext* cpu, int field, double a, double b) {
     uint32_t crField = 0;

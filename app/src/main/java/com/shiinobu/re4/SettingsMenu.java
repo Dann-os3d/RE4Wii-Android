@@ -1173,8 +1173,8 @@ final class SettingsMenu {
                         + "aside, then swings back."),
                 new String[] {Tr.t("Locked"), Tr.t("Default")}, settings.swipeCamera() ? 0 : 1, settings.touchCamera(),
                 which -> settings.setSwipeCamera(which == 0));
-        toggleRow(Tr.t("Invert Camera"), Tr.t("On: the right touch stick is reversed both ways. Off: the game's own directions. "
-                        + "Touch camera always turns the way the finger is held."),
+        toggleRow(Tr.t("Invert Camera"), Tr.t("On: the right touch stick turns the camera the other way left and right. "
+                        + "Off: the game's own directions. Up always looks up. Touch camera always turns the way the finger is held."),
                 settings.invertCamera(), on -> settings.setInvertCamera(on));
         sensitivityRow(Tr.t("Camera Sensitivity"), settings.cameraSensitivity(), true,
                 s -> settings.setCameraSensitivity(s));

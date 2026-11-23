@@ -1171,8 +1171,10 @@ final class TouchControlsView extends View {
 
     private void sendSticks() {
         if (listener != null) {
-            // Invert Camera reverses the right stick on both axes while it is held (a camera drag
-            // already applies it to the values it sets).
+            // Invert Camera reverses the right stick left/right while it is held. Up and down stay the
+            // game's: RE4 looks up with the sub stick up (Windows, Aim option Normal or Reverse, the
+            // free camera never reads it), and the old flip of both axes made the default (On) look
+            // down on a push up (1.2 report: "up looks down, left and right are right").
             final float flip = invertCamera && rightStick.finger >= 0 ? -1f : 1f;
             if (aiming()) {
                 // RE4 aims with the left stick and Leon cannot walk while aiming: the left stick, the
@@ -1187,7 +1189,7 @@ final class TouchControlsView extends View {
                 return;
             }
             listener.onTouchSticks(leftStick.valueX, -leftStick.valueY, flip * rightStick.valueX,
-                    -flip * rightStick.valueY);
+                    -rightStick.valueY);
         }
     }
 

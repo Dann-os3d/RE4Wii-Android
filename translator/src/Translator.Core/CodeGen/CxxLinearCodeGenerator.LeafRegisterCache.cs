@@ -838,6 +838,7 @@ public sealed partial class CxxLinearCodeGenerator
             cacheCr = code.Contains("cached_cr", StringComparison.Ordinal) ||
                       code.Contains("ctx->cr", StringComparison.Ordinal) ||
                       code.Contains("SetCR(ctx,", StringComparison.Ordinal) ||
+                      code.Contains("SetCRNoSo(ctx,", StringComparison.Ordinal) ||
                       code.Contains("SetCRFloat(ctx,", StringComparison.Ordinal) ||
                       code.Contains("GetCRBit(ctx,", StringComparison.Ordinal);
             cacheXer = code.Contains("cached_xer", StringComparison.Ordinal) ||
@@ -846,6 +847,7 @@ public sealed partial class CxxLinearCodeGenerator
             cacheCtr = code.Contains("cached_ctr", StringComparison.Ordinal) ||
                        code.Contains("ctx->ctr", StringComparison.Ordinal);
             writeCr = code.Contains("SetCR(ctx,", StringComparison.Ordinal) ||
+                      code.Contains("SetCRNoSo(ctx,", StringComparison.Ordinal) ||
                       code.Contains("SetCRFloat(ctx,", StringComparison.Ordinal) ||
                       code.Contains("ctx->cr =", StringComparison.Ordinal) ||
                       code.Contains("ctx->cr |=", StringComparison.Ordinal) ||
@@ -865,6 +867,7 @@ public sealed partial class CxxLinearCodeGenerator
                 code = code.Replace("SetCR(ctx,", "SetCRResident(cached_cr, cached_xer,", StringComparison.Ordinal);
             if (cacheCr)
             {
+                code = code.Replace("SetCRNoSo(ctx,", "SetCRResidentNoSo(cached_cr,", StringComparison.Ordinal);
                 code = code.Replace("SetCRFloat(ctx,", "SetCRFloatResident(cached_cr,", StringComparison.Ordinal);
                 code = code.Replace("GetCRBit(ctx,", "GetCRBitResident(cached_cr,", StringComparison.Ordinal);
                 code = code.Replace("ctx->cr", "cached_cr", StringComparison.Ordinal);

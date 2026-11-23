@@ -649,7 +649,26 @@ public final class GameActivity extends SDLActivity
             return true;
         }
         if (buttonsPadKey(event)) return true;
+        if (mouseClickKey(event)) return true;
         return super.dispatchKeyEvent(event);
+    }
+
+    /**
+     * Some Bluetooth mice send Enter beside their left button (BT5.2 Mouse 1235:aa22, 1.1 and 1.2 reports:
+     * every click logged "pressed by keyboard: Return" next to "mouse buttons: 0x1", and Return is the
+     * Start key, so a click opened the pause menu). The click already arrives as a mouse button; SDL drops
+     * the mouse's Back/Forward keys the same way. A keyboard with a touchpad (alphabetic) keeps its Enter.
+     */
+    private boolean mouseClickKey(android.view.KeyEvent event) {
+        final int key = event.getKeyCode();
+        if (key != android.view.KeyEvent.KEYCODE_ENTER && key != android.view.KeyEvent.KEYCODE_NUMPAD_ENTER
+                && key != android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
+            return false;
+        }
+        if (event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) return true;
+        final android.view.InputDevice device = event.getDevice();
+        return device != null && device.supportsSource(android.view.InputDevice.SOURCE_MOUSE)
+                && device.getKeyboardType() != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC;
     }
 
     /**

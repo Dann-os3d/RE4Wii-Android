@@ -70,7 +70,9 @@ public sealed record TranslationOptions(
     /// acyclic and every exit is a plain return. Emergency opt-out; the
     /// straight-line shape keeps working with this off.
     /// </summary>
-    bool LeafInliningAllowMultiBlockCallees = true)
+    bool LeafInliningAllowMultiBlockCallees = true,
+    bool OmitXerSoInCompare = false,
+    bool SplitCr = false)
 {
     public static TranslationOptions Default { get; } = new();
 }
@@ -767,7 +769,9 @@ public sealed class FunctionTranslator
             gqrConstantsRequireRuntimeGuard: options.GqrConstantsRequireRuntimeGuard,
             enableLeafAbiSpillElision: options.EnableLeafAbiSpillElision,
             modOverridableCallTargets: options.ModOverridableCallTargets,
-            sda2DoubleAt: _sda2DoubleAt);
+            sda2DoubleAt: _sda2DoubleAt,
+            omitXerSoInCompare: options.OmitXerSoInCompare,
+            splitCr: options.SplitCr);
     }
 
     private static IrTracePpc CreateTrace(PpcInstruction instruction)

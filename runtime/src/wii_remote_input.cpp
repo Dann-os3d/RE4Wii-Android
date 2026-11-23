@@ -80,6 +80,8 @@ struct ScriptEvent {
     uint64_t startMs = 0;
     uint64_t endMs = 0;
     uint32_t bits = 0;
+    float stickX = 0.0f;
+    float stickY = 0.0f;
     uint32_t chan = 0;
     std::string text;
 };
@@ -102,6 +104,8 @@ uint32_t ScriptButtonBit(const std::string& name) {
     if (name == "DOWN") return kWpadDown;
     if (name == "LEFT") return kWpadLeft;
     if (name == "RIGHT") return kWpadRight;
+    if (name == "Z") return kWpadZ;
+    if (name == "C") return kWpadC;
     return 0;
 }
 
@@ -141,11 +145,16 @@ const InputScript& Script() {
                 size_t b = 0;
                 while (b <= buttons.size()) {
                     const size_t plus = buttons.find('+', b);
-                    event.bits |= ScriptButtonBit(buttons.substr(b, plus == std::string::npos ? std::string::npos : plus - b));
+                    const std::string token = buttons.substr(b, plus == std::string::npos ? std::string::npos : plus - b);
+                    if (token == "S_UP") event.stickY = 1.0f;
+                    else if (token == "S_DOWN") event.stickY = -1.0f;
+                    else if (token == "S_LEFT") event.stickX = -1.0f;
+                    else if (token == "S_RIGHT") event.stickX = 1.0f;
+                    else event.bits |= ScriptButtonBit(token);
                     if (plus == std::string::npos) break;
                     b = plus + 1;
                 }
-                if (event.bits != 0) {
+                if (event.bits != 0 || event.stickX != 0.0f || event.stickY != 0.0f) {
                     parsed.events.push_back(event);
                 }
             }
@@ -177,6 +186,8 @@ bool ScriptedSample(uint32_t chan, KpadSample& sample) {
         const ScriptEvent& event = script.events[i];
         if (event.chan == chan && now >= event.startMs && now < event.endMs) {
             sample.hold |= event.bits;
+            if (event.stickX != 0.0f) sample.stick[0] = event.stickX;
+            if (event.stickY != 0.0f) sample.stick[1] = event.stickY;
             if (!announced[i]) {
                 announced[i] = true;
                 RT_LOGF(RT_TAG_RUNTIME, "scripted input at %llu ms: %s\n", static_cast<unsigned long long>(now),

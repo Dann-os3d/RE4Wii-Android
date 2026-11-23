@@ -13,11 +13,59 @@ inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t a, uin
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
 }
+inline void SetCRResidentNoSo(uint32_t& cr, int field, int32_t a, int32_t b) noexcept {
+    uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u);
+    const int shift = (7 - field) * 4;
+    cr = (cr & ~(0xFu << shift)) | (value << shift);
+}
+inline void SetCRResidentNoSo(uint32_t& cr, int field, uint32_t a, uint32_t b) noexcept {
+    uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u);
+    const int shift = (7 - field) * 4;
+    cr = (cr & ~(0xFu << shift)) | (value << shift);
+}
 inline void SetCRFloatResident(uint32_t& cr, int field, double a, double b) noexcept {
     uint32_t value = (std::isnan(a) || std::isnan(b)) ? 0x1u :
         ((a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u));
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
+}
+
+inline uint32_t SetCRField(uint32_t xer, int32_t a, int32_t b) noexcept {
+    return (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) | ((xer >> 31) & 1u);
+}
+inline uint32_t SetCRField(uint32_t xer, uint32_t a, uint32_t b) noexcept {
+    return (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) | ((xer >> 31) & 1u);
+}
+inline uint32_t SetCRFieldNoSo(int32_t a, int32_t b) noexcept {
+    return (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u);
+}
+inline uint32_t SetCRFieldNoSo(uint32_t a, uint32_t b) noexcept {
+    return (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u);
+}
+inline uint32_t SetCRFloatField(double a, double b) noexcept {
+    return (std::isnan(a) || std::isnan(b)) ? 0x1u :
+        ((a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u));
+}
+
+inline uint32_t PpcCrLogicalField(
+    uint32_t dstFieldVal, uint32_t op, uint32_t btInField,
+    uint32_t aFieldVal, uint32_t baInField,
+    uint32_t bFieldVal, uint32_t bbInField) noexcept {
+    const uint32_t a = (aFieldVal >> (3u - (baInField & 3u))) & 1u;
+    const uint32_t b = (bFieldVal >> (3u - (bbInField & 3u))) & 1u;
+    uint32_t result = 0;
+    switch (op & 7u) {
+        case 0: result = ~(a | b) & 1u; break;
+        case 1: result = a & (~b & 1u); break;
+        case 2: result = a ^ b; break;
+        case 3: result = ~(a & b) & 1u; break;
+        case 4: result = a & b; break;
+        case 5: result = ~(a ^ b) & 1u; break;
+        case 6: result = (~a & 1u) | b; break;
+        case 7: result = a | b; break;
+    }
+    const uint32_t mask = 1u << (3u - (btInField & 3u));
+    return result != 0 ? (dstFieldVal | mask) : (dstFieldVal & ~mask);
 }
 
 

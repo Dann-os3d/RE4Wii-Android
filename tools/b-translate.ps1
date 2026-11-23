@@ -24,9 +24,12 @@ function Step([string]$Name, [string[]]$A) {
 Push-Location $ws
 try {
   if (-not $ShardsOnly) {
-    Step 'translate' @('translate-recursive', '0x8000403C', '--project', $project, '--outdir', 'generated/functions',
+    $trArgs = @('translate-recursive', '0x8000403C', '--project', $project, '--outdir', 'generated/functions',
         '--output-metadata', 'generated/base_translation_output.json', '--production-source-bundle',
         'generated/base_translation_sources.bin', '--no-function-files', '--prune-stale', '--threads', '10')
+    if ($env:RE4_KEEP_XER_SO -ne '1') { $trArgs += '--omit-xer-so' }
+    if ($env:RE4_SPLIT_CR -eq '1') { $trArgs += '--split-cr' }
+    Step 'translate' $trArgs
     # The mod manifest is optional for now; a failure here is skipped.
     try { Step 'manifest' @('emit-base-manifest', '--project', $project, '--out', 'build/base', '--functions-dir', 'generated/functions',
         '--translation-output-metadata', 'generated/base_translation_output.json', '--region', 'E') } catch { 'manifest skipped' }

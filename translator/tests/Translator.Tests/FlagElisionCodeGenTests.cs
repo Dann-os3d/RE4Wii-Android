@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Representation;
@@ -561,6 +561,244 @@ public class FlagElisionCodeGenTests
             });
 
         Assert.Equal(1, CountOccurrences(code, "const uint64_t ppcCarryWide"));
+    }
+
+    [Fact]
+    public void OmitXerSoInCompareDropsXerFromResidentCompareAndAbiContract()
+    {
+        var function = new IrFunction("omit_xer_so", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Register("r4"), false),
+                new IrReturn(null)
+            })
+        });
+
+        var code = new CxxLinearCodeGenerator()
+            .EmitWithFacts(
+                0x80001000u,
+                new SsaTransformer().Convert(function),
+                new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+                new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                omitXerSoInCompare: true)
+            .Code;
+
+        Assert.Contains("SetCRResidentNoSo(cr, 0,", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("uint32_t xer = ctx->xer;", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("SetCRResident(", code, StringComparison.Ordinal);
+
+        var contractWithSo = GuestAbiContractAnalyzer.Analyze(function, omitXerSoInCompare: false);
+        var contractNoSo = GuestAbiContractAnalyzer.Analyze(function, omitXerSoInCompare: true);
+        Assert.True(contractWithSo.ReadsXerBeforeWrite);
+        Assert.False(contractNoSo.ReadsXerBeforeWrite);
+    }
+
+    private static string EmitSplitCr(
+        IrFunction function,
+        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts = null,
+        RepresentationEnvironment? types = null) =>
+        new CxxLinearCodeGenerator()
+            .EmitWithFacts(
+                0x80001000u,
+                new SsaTransformer().Convert(function),
+                new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+                types ?? new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                guestAbiContracts: guestAbiContracts,
+                omitXerSoInCompare: true,
+                splitCr: true)
+            .Code;
+
+    [Fact]
+    public void SplitCrCompareAndBranchAcrossBlocksUsesPerFieldLocalWithoutPackedCr()
+    {
+        var function = new IrFunction("split_cr_cross_block", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Register("r4"), false),
+                new IrAssign("r3", IrValue.Imm(7)),
+                new IrJump("check")
+            }),
+            new IrBasicBlock("check", new IrInstruction[]
+            {
+                new IrBranch("beq", "taken", "fallthrough", "cr0")
+            }),
+            new IrBasicBlock("taken", new IrInstruction[]
+            {
+                new IrAssign("r3", IrValue.Imm(1)),
+                new IrReturn(null)
+            }),
+            new IrBasicBlock("fallthrough", new IrInstruction[]
+            {
+                new IrAssign("r3", IrValue.Imm(0)),
+                new IrReturn(null)
+            })
+        });
+
+        var code = EmitSplitCr(function);
+
+        Assert.Contains("uint32_t cr0 = 0u;", code, StringComparison.Ordinal);
+        Assert.Contains("cr0 = SetCRFieldNoSo(static_cast<int32_t>(r3), static_cast<int32_t>(r4));", code, StringComparison.Ordinal);
+        Assert.Contains("((cr0 & 0x2u) != 0)", code, StringComparison.Ordinal);
+        Assert.Contains("ctx->cr = (ctx->cr & 0x0FFFFFFFu) | (cr0 << 28);", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("uint32_t cr = ctx->cr;", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("SetCRResident", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SplitCrFlushesAndReloadsOnlyCalleeTouchedFieldsAcrossCall()
+    {
+        var function = new IrFunction("split_cr_call", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrSetCrField(6, IrValue.Register("r4"), IrValue.Imm(0), false),
+                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
+                new IrBranch("beq", "eq", "ne", "cr6")
+            }),
+            new IrBasicBlock("eq", new IrInstruction[]
+            {
+                new IrReturn(null)
+            }),
+            new IrBasicBlock("ne", new IrInstruction[]
+            {
+                new IrBranch("bne", "ret2", "ret3", "cr0")
+            }),
+            new IrBasicBlock("ret2", new IrInstruction[] { new IrReturn(null) }),
+            new IrBasicBlock("ret3", new IrInstruction[] { new IrReturn(null) })
+        });
+
+        // Callee only writes CR0 (bit 0 = 0x01); CR6 must NOT be flushed or reloaded around the call.
+        var code = EmitSplitCr(
+            function,
+            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
+            {
+                [0x80002000u] = Contract(crWrite: 0x01)
+            });
+
+        Assert.Contains("ctx->cr = (ctx->cr & 0x0FFFFFFFu) | (cr0 << 28);", code, StringComparison.Ordinal);
+        Assert.Contains("cr0 = (ctx->cr >> 28) & 0xFu;", code, StringComparison.Ordinal);
+        Assert.Contains("ctx->cr = (ctx->cr & 0x0FFFFF0Fu) | (cr0 << 28) | (cr6 << 4);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SplitCrHandlesMfcrAndMtcrfCorrectly()
+    {
+        var function = new IrFunction("split_cr_mfcr_mtcrf", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrAssign("r5", IrValue.Register("cr")),
+                new IrBinary("tmp_src", IrValue.Register("r4"), IrValue.Imm(unchecked((int)0x0F000000u)), "and"),
+                new IrBinary("tmp_cr", IrValue.Register("cr"), IrValue.Imm(unchecked((int)0xF0FFFFFFu)), "and"),
+                new IrBinary("cr", IrValue.Register("tmp_cr"), IrValue.Register("tmp_src"), "or"),
+                new IrReturn(null)
+            })
+        });
+
+        var code = EmitSplitCr(function);
+
+        Assert.Contains("r5 = ((cr0 << 28) | (cr1 << 24) | (cr2 << 20) | (cr3 << 16) | (cr4 << 12) | (cr5 << 8) | (cr6 << 4) | cr7);", code, StringComparison.Ordinal);
+        Assert.Contains("const uint32_t cr_w = static_cast<uint32_t>(", code, StringComparison.Ordinal);
+        Assert.Contains("ctx->cr = (cr0 << 28) | (cr1 << 24) | (cr2 << 20) | (cr3 << 16) | (cr4 << 12) | (cr5 << 8) | (cr6 << 4) | cr7;", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SplitCrLowersCrLogicalMcrfAndFloatComparePerField()
+    {
+        var function = new IrFunction("split_cr_logical_float", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(1, IrValue.Register("f1"), IrValue.Register("f2"), false),
+                new IrCall("cr", "PPC_Mcrf", new[] { IrValue.Imm(2), IrValue.Imm(1) }),
+                new IrCall("cr", "PPC_CrLogical", new[] { IrValue.Imm(4), IrValue.Imm(6), IrValue.Imm(5), IrValue.Imm(10) }),
+                new IrBranch("true", "yes", "no", "(GetCRBit(ctx, 1, 2) == true)")
+            }),
+            new IrBasicBlock("yes", new IrInstruction[] { new IrReturn(null) }),
+            new IrBasicBlock("no", new IrInstruction[] { new IrReturn(null) })
+        });
+
+        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
+        {
+            ["f1"] = ValueRepresentation.Float64,
+            ["f2"] = ValueRepresentation.Float64
+        });
+        var code = EmitSplitCr(function, types: types);
+
+        Assert.Contains("cr1 = SetCRFloatField(f1.d, f2.d);", code, StringComparison.Ordinal);
+        Assert.Contains("cr2 = cr1;", code, StringComparison.Ordinal);
+        Assert.Contains("cr1 = PpcCrLogicalField(cr1, 4u, 2u, cr1, 1u, cr2, 2u);", code, StringComparison.Ordinal);
+        Assert.Contains("(((cr1 & 0x2u) != 0u) == true)", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcCrLogicalResident", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcMcrfResident", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void InterproceduralAbiPropagatesExternalNativeFenceOverTranslatedPpcBody()
+    {
+        const uint nativeAddr = 0x80119CC4u;
+        const uint middleAddr = 0x8001C3F0u;
+        const uint callerAddr = 0x8001C540u;
+
+        // Translated PPC body at nativeAddr looks narrow (fence=0, crWrite=0x01),
+        // while the registered native override has a full synchronization fence (crWrite=0xFF).
+        var nativePpcBody = new IrFunction("func_80119CC4", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrReturn(null)
+            })
+        });
+        var middleFunc = new IrFunction("func_8001C3F0", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall(string.Empty, $"0x{nativeAddr:X8}", Array.Empty<IrValue>()),
+                new IrReturn(null)
+            })
+        });
+        var callerFunc = new IrFunction("func_8001C540", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(6, IrValue.Register("r4"), IrValue.Imm(0), false),
+                new IrCall(string.Empty, $"0x{middleAddr:X8}", Array.Empty<IrValue>()),
+                new IrBranch("beq", "eq", "ne", "cr6")
+            }),
+            new IrBasicBlock("eq", new IrInstruction[] { new IrReturn(null) }),
+            new IrBasicBlock("ne", new IrInstruction[] { new IrReturn(null) })
+        });
+
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [nativeAddr] = nativePpcBody,
+            [middleAddr] = middleFunc,
+            [callerAddr] = callerFunc
+        };
+        var externalContracts = new Dictionary<uint, GuestAbiContract>
+        {
+            [nativeAddr] = Contract(
+                crRead: byte.MaxValue,
+                crWrite: byte.MaxValue,
+                flags: GuestCallBoundaryFlags.RequiresCompleteContext | GuestCallBoundaryFlags.InvokesGuestCode)
+        };
+
+        var result = GuestAbiInterproceduralAnalyzer.Analyze(
+            functions, externalContracts, omitXerSoInCompare: true);
+
+        Assert.True(result.Contracts[middleAddr].HasFullSynchronizationFence);
+        Assert.Equal(byte.MaxValue, result.Contracts[middleAddr].CrPossibleWriteMask);
+        Assert.True(result.Contracts[callerAddr].HasFullSynchronizationFence);
+
+        // Split-CR emission for callerAddr must flush and reload cr6 across middleAddr.
+        var code = EmitSplitCr(callerFunc, guestAbiContracts: result.Contracts);
+        Assert.Contains("ctx->cr = (ctx->cr & 0xFFFFFF0Fu) | (cr6 << 4);", code, StringComparison.Ordinal);
+        Assert.Contains("cr6 = (ctx->cr >> 4) & 0xFu;", code, StringComparison.Ordinal);
     }
 
     private static IrFunction CallWithLinkRegister(string name, uint target) =>

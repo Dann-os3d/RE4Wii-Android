@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <thread>
 
 #if defined(_WIN32)
@@ -100,6 +101,13 @@ void AdvanceTo(uint64_t ticks) noexcept {
 }
 
 void PaceTo(uint64_t ticks) {
+    static const bool s_fast = [] {
+        const char* v = std::getenv("RE4_DET_FAST");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (s_fast) {
+        return;
+    }
     const auto now = Clock::now();
     if (!g_anchored || ticks < g_anchorTicks) {
         g_anchored = true;

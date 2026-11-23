@@ -156,7 +156,8 @@ public static class GuestStateLivenessAnalyzer
     public static GuestStateLivenessResult Analyze(
         IrFunction function,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        GuestStateMask exitLive)
+        GuestStateMask exitLive,
+        bool omitXerSoInCompare = false)
     {
         var blockList = function.Blocks;
         var blockCount = blockList.Count;
@@ -198,7 +199,7 @@ public static class GuestStateLivenessAnalyzer
                     foreach (var label in blockSuccessors) outgoing = outgoing.Union(liveIn[label]);
                 }
 
-                var incoming = TransferBlock(block, outgoing, calleeContracts, calls: null);
+                var incoming = TransferBlock(block, outgoing, calleeContracts, calls: null, omitXerSoInCompare);
                 if (outgoing != liveOut[block.Label] || incoming != liveIn[block.Label])
                 {
                     liveOut[block.Label] = outgoing;
@@ -210,7 +211,7 @@ public static class GuestStateLivenessAnalyzer
 
         var calls = new List<GuestCallSiteStateContract>();
         foreach (var block in function.Blocks)
-            TransferBlock(block, liveOut[block.Label], calleeContracts, calls);
+            TransferBlock(block, liveOut[block.Label], calleeContracts, calls, omitXerSoInCompare);
         calls.Sort(static (left, right) =>
         {
             var block = string.CompareOrdinal(left.BlockLabel, right.BlockLabel);
@@ -232,7 +233,8 @@ public static class GuestStateLivenessAnalyzer
         IrBasicBlock block,
         GuestStateMask live,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        List<GuestCallSiteStateContract>? calls)
+        List<GuestCallSiteStateContract>? calls,
+        bool omitXerSoInCompare)
     {
         for (var index = block.Instructions.Count - 1; index >= 0; --index)
         {
@@ -259,12 +261,12 @@ public static class GuestStateLivenessAnalyzer
                 continue;
             }
 
-            live = live.Except(Writes(instruction)).Union(Reads(instruction));
+            live = live.Except(Writes(instruction)).Union(Reads(instruction, omitXerSoInCompare));
         }
         return live;
     }
 
-    private static GuestStateMask Reads(IrInstruction instruction)
+    private static GuestStateMask Reads(IrInstruction instruction, bool omitXerSoInCompare)
     {
         var result = GuestStateMask.Empty;
         switch (instruction)
@@ -302,8 +304,9 @@ public static class GuestStateLivenessAnalyzer
             case IrSetCrField value:
                 AddValue(ref result, value.Left);
                 AddValue(ref result, value.Right);
-                // Same as unioning Register("xer").
-                result = result with { Xer = true };
+                // Same as unioning Register("xer"), unless XER[SO] is proven permanently zero.
+                if (!omitXerSoInCompare)
+                    result = result with { Xer = true };
                 break;
             case IrPhi value: foreach (var source in value.Sources.Values) Add(ref result, source); break;
             case IrBranch value: Add(ref result, value.ConditionRegister); break;

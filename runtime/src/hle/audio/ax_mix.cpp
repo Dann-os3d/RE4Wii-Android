@@ -706,11 +706,106 @@ private:
         }
     }
 
-    void ProcessPBList(uint32_t pbAddr, bool newFilter, bool oldAxLayout) {
+    static bool FastPBEnabled() {
+        static const bool s_enabled = [] {
+            const char* env = std::getenv("RE4_AX_FAST_PB");
+            return env == nullptr || env[0] != '0';
+        }();
+        return s_enabled;
+    }
+
+    static bool AxBenchEnabled() {
+        static const bool s_enabled = [] {
+            const char* env = std::getenv("RE4_AX_BENCH");
+            return env != nullptr && env[0] != '\0' && env[0] != '0';
+        }();
+        return s_enabled;
+    }
+
+    static bool AxVerifyEnabled() {
+        static const bool s_enabled = [] {
+            const char* env = std::getenv("RE4_AX_VERIFY");
+            return env != nullptr && env[0] != '\0' && env[0] != '0';
+        }();
+        return s_enabled;
+    }
+
+    static std::FILE* AxHashFile() {
+        static std::FILE* s_file = []() -> std::FILE* {
+            const char* path = std::getenv("RE4_AX_HASH");
+            return (path != nullptr && path[0] != '\0') ? std::fopen(path, "w") : nullptr;
+        }();
+        return s_file;
+    }
+
+    static uint64_t Fnv1a64(uint64_t h, const void* data, size_t bytes) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < bytes; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    uint64_t HashMixBuses() const {
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i < kAxRegularBusCount; ++i) {
+            h = Fnv1a64(h, m_bus[i].data(), m_bus[i].size() * sizeof(int));
+        }
+        for (size_t i = 0; i < kAxWiimoteBusCount; ++i) {
+            h = Fnv1a64(h, m_wmBus[i].data(), m_wmBus[i].size() * sizeof(int));
+        }
+        if (m_splitMix) {
+            h = Fnv1a64(h, m_musicL.data(), m_musicL.size() * sizeof(int));
+            h = Fnv1a64(h, m_musicR.data(), m_musicR.size() * sizeof(int));
+        }
+        return h;
+    }
+
+    // One run of halfwords that is present in both the guest parameter block and
+    // AXPBWii, possibly at different offsets because the guest layout omits a
+    // field this struct carries.
+    struct PBSegment {
+        size_t guestOffset;
+        size_t structOffset;
+        size_t byteCount;
+    };
+
+    static size_t GuestBytesForLayout(PBLayout layout, const std::array<PBSegment, 3>& segments,
+                                      size_t segCount) {
+        (void)layout;
+        if (segCount == 0) {
+            return sizeof(AXPBWii);
+        }
+        const PBSegment& last = segments[segCount - 1];
+        return last.guestOffset + last.byteCount;
+    }
+
+    static void ZeroSkippedPBFields(AXPBWii& pb, PBLayout layout) {
+        constexpr size_t updatesBegin = offsetof(AXPBWii, updates);
+        constexpr size_t gapBegin = offsetof(AXPBWii, hpf) + sizeof(PBHighPassFilter);
+        constexpr size_t gapEnd = offsetof(AXPBWii, biquad) + sizeof(PBBiquadFilter);
+        char* dst = reinterpret_cast<char*>(&pb);
+        if (layout == PBLayout::SkipUpdatesOnly || layout == PBLayout::SkipUpdatesAndBiquadGap) {
+            std::memset(dst + updatesBegin, 0, sizeof(PBUpdatesWii));
+        }
+        if (layout == PBLayout::SkipBiquadGapOnly || layout == PBLayout::SkipUpdatesAndBiquadGap) {
+            std::memset(dst + gapBegin, 0, gapEnd - gapBegin);
+        }
+    }
+
+    void ProcessPBListLegacy(uint32_t pbAddr, bool newFilter, bool oldAxLayout,
+                             uint32_t* outTotalPbs = nullptr, uint32_t* outActivePbs = nullptr) {
         uint32_t guard = 0;
+        uint32_t totalPbs = 0;
+        uint32_t activePbs = 0;
         while (pbAddr && guard++ < 256) {
             AXPBWii pb{};
             ReadPB(pbAddr, pb);
+            ++totalPbs;
+            if (pb.running == 1) {
+                ++activePbs;
+            }
             AXBuffers buffers = MixBuffers();
             const AXMixControl control = ConvertMixerControl(Hilo(pb.mixer_control_hi, pb.mixer_control_lo));
             if (oldAxLayout && (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]) != 0) {
@@ -725,6 +820,247 @@ private:
             }
             WritePB(pbAddr, pb);
             pbAddr = Hilo(pb.next_pb_hi, pb.next_pb_lo);
+        }
+        if (outTotalPbs) *outTotalPbs = totalPbs;
+        if (outActivePbs) *outActivePbs = activePbs;
+    }
+
+    void ProcessPBListFast(uint32_t pbAddr, bool newFilter, bool oldAxLayout,
+                           uint32_t* outTotalPbs = nullptr, uint32_t* outActivePbs = nullptr) {
+        const AXBuffers baseBuffers = MixBuffers();
+        const int16_t* const baseCoeffs = BaseCoefficients();
+        PBLayout layout = m_pbLayout;
+        std::array<PBSegment, 3> segments{};
+        size_t segCount = 0;
+        size_t pbGuestBytes = sizeof(AXPBWii);
+        if (layout != PBLayout::Unknown) {
+            segCount = PBSegmentsForLayout(layout, segments);
+            pbGuestBytes = GuestBytesForLayout(layout, segments, segCount);
+        }
+
+        uint32_t guard = 0;
+        uint32_t totalPbs = 0;
+        uint32_t activePbs = 0;
+        while (pbAddr && guard++ < 256) {
+            ++totalPbs;
+            if (layout != PBLayout::Unknown) {
+                if (uint8_t* guestPb = MixResolveRange(pbAddr, pbGuestBytes)) {
+                    const uint16_t running = BigEndian::Read16(guestPb + offsetof(AXPBWii, running));
+                    if (running != 1) {
+                        bool hasUpdates = false;
+                        if (oldAxLayout && layout == PBLayout::SkipBiquadGapOnly) {
+                            const uint8_t* upd = guestPb + offsetof(AXPBWii, updates);
+                            hasUpdates = (upd[0] | upd[1] | upd[2] | upd[3] | upd[4] | upd[5]) != 0;
+                        }
+                        if (!hasUpdates) {
+                            const uint16_t nextHi = BigEndian::Read16(guestPb);
+                            const uint16_t nextLo = BigEndian::Read16(guestPb + 2);
+                            pbAddr = Hilo(nextHi, nextLo);
+                            continue;
+                        }
+                    }
+
+                    AXPBWii pb;
+                    ZeroSkippedPBFields(pb, layout);
+                    char* dst = reinterpret_cast<char*>(&pb);
+                    for (size_t s = 0; s < segCount; ++s) {
+                        AxMixKernels::SwapBytes16Bulk(dst + segments[s].structOffset,
+                                                      guestPb + segments[s].guestOffset,
+                                                      segments[s].byteCount);
+                    }
+                    if (pb.running == 1) {
+                        ++activePbs;
+                    }
+                    const AXMixControl control =
+                        ConvertMixerControl(Hilo(pb.mixer_control_hi, pb.mixer_control_lo));
+                    if (oldAxLayout &&
+                        (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]) != 0) {
+                        AXBuffers buffers = baseBuffers;
+                        const auto updates = LoadPBUpdates(pb);
+                        for (uint32_t ms = 0; ms < 3; ++ms) {
+                            ApplyPBUpdatesForMs(pb, updates, ms);
+                            ProcessVoiceFast(pb, buffers, 32, control, baseCoeffs, newFilter);
+                            AdvanceBuffers(buffers, 32, 6);
+                        }
+                    } else {
+                        ProcessVoiceFast(pb, baseBuffers, kAxSamplesPerFrame, control, baseCoeffs, newFilter);
+                    }
+                    const char* src = reinterpret_cast<const char*>(&pb);
+                    for (size_t s = 0; s < segCount; ++s) {
+                        AxMixKernels::SwapBytes16Bulk(guestPb + segments[s].guestOffset,
+                                                      src + segments[s].structOffset,
+                                                      segments[s].byteCount);
+                    }
+                    pbAddr = Hilo(pb.next_pb_hi, pb.next_pb_lo);
+                    continue;
+                }
+            }
+
+            AXPBWii pb{};
+            ReadPB(pbAddr, pb);
+            if (m_pbLayout != layout) {
+                layout = m_pbLayout;
+                if (layout != PBLayout::Unknown) {
+                    segCount = PBSegmentsForLayout(layout, segments);
+                    pbGuestBytes = GuestBytesForLayout(layout, segments, segCount);
+                }
+            }
+            if (pb.running == 1) {
+                ++activePbs;
+            }
+            const AXMixControl control = ConvertMixerControl(Hilo(pb.mixer_control_hi, pb.mixer_control_lo));
+            if (oldAxLayout && (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]) != 0) {
+                AXBuffers buffers = baseBuffers;
+                const auto updates = LoadPBUpdates(pb);
+                for (uint32_t ms = 0; ms < 3; ++ms) {
+                    ApplyPBUpdatesForMs(pb, updates, ms);
+                    ProcessVoiceFast(pb, buffers, 32, control, baseCoeffs, newFilter);
+                    AdvanceBuffers(buffers, 32, 6);
+                }
+            } else {
+                ProcessVoiceFast(pb, baseBuffers, kAxSamplesPerFrame, control, baseCoeffs, newFilter);
+            }
+            WritePB(pbAddr, pb);
+            pbAddr = Hilo(pb.next_pb_hi, pb.next_pb_lo);
+        }
+        if (outTotalPbs) *outTotalPbs = totalPbs;
+        if (outActivePbs) *outActivePbs = activePbs;
+    }
+
+    void ProcessPBListVerify(uint32_t pbAddr, bool newFilter, bool oldAxLayout) {
+        struct SavedPb {
+            uint8_t* host;
+            std::array<uint8_t, sizeof(AXPBWii)> bytes;
+            size_t size;
+        };
+        const PBLayout savedLayout = m_pbLayout;
+        std::array<PBSegment, 3> segments{};
+        size_t pbGuestBytes = sizeof(AXPBWii);
+        if (savedLayout != PBLayout::Unknown) {
+            const size_t segCount = PBSegmentsForLayout(savedLayout, segments);
+            pbGuestBytes = GuestBytesForLayout(savedLayout, segments, segCount);
+        }
+        std::vector<SavedPb> savedPbs;
+        if (savedLayout != PBLayout::Unknown) {
+            uint32_t addr = pbAddr;
+            uint32_t guard = 0;
+            while (addr && guard++ < 256) {
+                uint8_t* host = MixResolveRange(addr, pbGuestBytes);
+                if (!host) {
+                    break;
+                }
+                SavedPb entry{host, {}, pbGuestBytes};
+                std::memcpy(entry.bytes.data(), host, pbGuestBytes);
+                savedPbs.push_back(entry);
+                const uint16_t nextHi = BigEndian::Read16(host);
+                const uint16_t nextLo = BigEndian::Read16(host + 2);
+                addr = Hilo(nextHi, nextLo);
+            }
+        }
+        const auto savedBus = m_bus;
+        const auto savedWmBus = m_wmBus;
+        const auto savedMusicL = m_musicL;
+        const auto savedMusicR = m_musicR;
+
+        ProcessPBListLegacy(pbAddr, newFilter, oldAxLayout);
+        const uint64_t legacyBusHash = HashMixBuses();
+        uint64_t legacyPbHash = 14695981039346656037ull;
+        for (const auto& entry : savedPbs) {
+            legacyPbHash = Fnv1a64(legacyPbHash, entry.host, entry.size);
+        }
+
+        // Restore pre-call state and re-run through ProcessPBListFast.
+        m_pbLayout = savedLayout;
+        m_bus = savedBus;
+        m_wmBus = savedWmBus;
+        m_musicL = savedMusicL;
+        m_musicR = savedMusicR;
+        for (const auto& entry : savedPbs) {
+            std::memcpy(entry.host, entry.bytes.data(), entry.size);
+        }
+
+        ProcessPBListFast(pbAddr, newFilter, oldAxLayout);
+        const uint64_t fastBusHash = HashMixBuses();
+        uint64_t fastPbHash = 14695981039346656037ull;
+        for (const auto& entry : savedPbs) {
+            fastPbHash = Fnv1a64(fastPbHash, entry.host, entry.size);
+        }
+
+        static uint64_t s_verifyFrames = 0;
+        static uint64_t s_verifyMismatches = 0;
+        ++s_verifyFrames;
+        if (legacyBusHash != fastBusHash || legacyPbHash != fastPbHash) {
+            ++s_verifyMismatches;
+            if (s_verifyMismatches <= 8) {
+                RT_LOGF(RT_TAG_AUDIO,
+                        "ax verify MISMATCH frame=%llu bus=%016llx/%016llx pb=%016llx/%016llx\n",
+                        static_cast<unsigned long long>(s_verifyFrames),
+                        static_cast<unsigned long long>(legacyBusHash),
+                        static_cast<unsigned long long>(fastBusHash),
+                        static_cast<unsigned long long>(legacyPbHash),
+                        static_cast<unsigned long long>(fastPbHash));
+                std::fflush(stderr);
+            }
+        }
+        if (s_verifyFrames % 1000 == 0) {
+            RT_LOGF(RT_TAG_AUDIO, "ax verify: frames=%llu mismatches=%llu\n",
+                    static_cast<unsigned long long>(s_verifyFrames),
+                    static_cast<unsigned long long>(s_verifyMismatches));
+            std::fflush(stderr);
+        }
+    }
+
+    void ProcessPBList(uint32_t pbAddr, bool newFilter, bool oldAxLayout) {
+        if (AxVerifyEnabled()) {
+            ProcessPBListVerify(pbAddr, newFilter, oldAxLayout);
+        } else if (AxBenchEnabled()) {
+            uint32_t totalPbs = 0;
+            uint32_t activePbs = 0;
+            const bool fast = FastPBEnabled();
+            const auto t0 = std::chrono::steady_clock::now();
+            if (fast) {
+                ProcessPBListFast(pbAddr, newFilter, oldAxLayout, &totalPbs, &activePbs);
+            } else {
+                ProcessPBListLegacy(pbAddr, newFilter, oldAxLayout, &totalPbs, &activePbs);
+            }
+            const auto dt = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
+            static uint64_t s_calls = 0;
+            static uint64_t s_nanos = 0;
+            static uint64_t s_totalPbs = 0;
+            static uint64_t s_activePbs = 0;
+            ++s_calls;
+            s_nanos += dt;
+            s_totalPbs += totalPbs;
+            s_activePbs += activePbs;
+            if (s_calls % 1000 == 0) {
+                RT_LOGF(RT_TAG_AUDIO,
+                        "ax bench: calls=%llu avg_ns=%.1f total_ms=%.2f active_pbs=%llu/%llu fast_pb=%d\n",
+                        static_cast<unsigned long long>(s_calls),
+                        static_cast<double>(s_nanos) / static_cast<double>(s_calls),
+                        static_cast<double>(s_nanos) / 1e6,
+                        static_cast<unsigned long long>(s_activePbs),
+                        static_cast<unsigned long long>(s_totalPbs),
+                        fast ? 1 : 0);
+                std::fflush(stderr);
+            }
+        } else if (FastPBEnabled()) {
+            ProcessPBListFast(pbAddr, newFilter, oldAxLayout);
+        } else {
+            ProcessPBListLegacy(pbAddr, newFilter, oldAxLayout);
+        }
+
+        if (std::FILE* hf = AxHashFile()) {
+            static uint64_t s_pbFrame = 0;
+            const uint64_t h = HashMixBuses();
+            std::fprintf(hf, "pb %llu %016llx\n",
+                         static_cast<unsigned long long>(s_pbFrame++),
+                         static_cast<unsigned long long>(h));
+            if ((s_pbFrame & 255u) == 0u) {
+                std::fflush(hf);
+            }
         }
     }
 
@@ -846,15 +1182,6 @@ private:
                        *reinterpret_cast<const uint16_t*>(src + structOffset + i));
         }
     }
-
-    // One run of halfwords that is present in both the guest parameter block and
-    // AXPBWii, possibly at different offsets because the guest layout omits a
-    // field this struct carries.
-    struct PBSegment {
-        size_t guestOffset;
-        size_t structOffset;
-        size_t byteCount;
-    };
 
     // The segmentation is a property of the ucode's PB layout, not of the
     // direction of travel, so reads and writes share this one table. Returns the
@@ -1345,6 +1672,252 @@ private:
             VoiceCoefficients(coeffs, pb.coef_select)));
     }
 
+    static void MixAddFast(int* out, const int16_t* input, uint32_t count, VolumeData& vd,
+                           int16_t& dpop, bool ramp) {
+        const uint16_t delta = ramp ? vd.volume_delta : 0;
+        if (vd.volume == 0 && delta == 0) {
+            if (count > 0) {
+                dpop = 0;
+            }
+            return;
+        }
+        vd.volume = AxMixKernels::MixAddRamp(out, input, count, vd.volume, delta, dpop);
+    }
+
+    static void ResampleFast(AXPBWii& pb, int16_t* out, uint32_t count, const int16_t* coeffs) {
+        Accelerator accel;
+        accel.SetupFast(&pb);
+        const uint32_t ratio = Hilo(pb.src.ratio_hi, pb.src.ratio_lo);
+        const int16_t* const voiceCoeffs = VoiceCoefficients(coeffs, pb.coef_select);
+
+        if (pb.src_type != 0 && pb.src_type != 1) {
+            accel.ReadSamplesFast(out, count);
+            accel.Flush();
+            if (count >= 4) {
+                std::memcpy(pb.src.last_samples, out + count - 4, sizeof(int16_t) * 4);
+            }
+            return;
+        }
+
+        uint32_t pos = pb.src.cur_addr_frac;
+        const uint64_t totalReads64 = (static_cast<uint64_t>(pos) + static_cast<uint64_t>(ratio) * count) >> 16;
+        constexpr uint32_t kMaxBatchReads = 512;
+        if (totalReads64 <= kMaxBatchReads) {
+            const uint32_t totalReads = static_cast<uint32_t>(totalReads64);
+            int16_t srcBuf[kMaxBatchReads + 4];
+            std::memcpy(srcBuf, pb.src.last_samples, sizeof(int16_t) * 4);
+            if (totalReads > 0) {
+                accel.ReadSamplesFast(srcBuf + 4, totalReads);
+                accel.Flush();
+            }
+            uint32_t sIdx = 0;
+            if (voiceCoeffs && pb.src_type == 0) {
+                if ((ratio & 0xffffu) == 0u) {
+                    const int16_t* const c = voiceCoeffs + (((pos & 0xffffu) >> 9) << 2);
+                    const int64_t c0 = c[0];
+                    const int64_t c1 = c[1];
+                    const int64_t c2 = c[2];
+                    const int64_t c3 = c[3];
+                    const uint32_t step = ratio >> 16;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        sIdx += step;
+                        const int16_t* s = srcBuf + sIdx;
+                        out[i] = ClampS16((s[0] * c0 + s[1] * c1 + s[2] * c2 + s[3] * c3) >> 15);
+                    }
+                } else {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const uint32_t p = pos + ratio;
+                        sIdx += p >> 16;
+                        pos = p & 0xffffu;
+                        const int16_t* s = srcBuf + sIdx;
+                        const int16_t* c = voiceCoeffs + ((pos >> 9) << 2);
+                        out[i] = ClampS16((static_cast<int64_t>(s[0]) * c[0] +
+                                           static_cast<int64_t>(s[1]) * c[1] +
+                                           static_cast<int64_t>(s[2]) * c[2] +
+                                           static_cast<int64_t>(s[3]) * c[3]) >> 15);
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t p = pos + ratio;
+                    sIdx += p >> 16;
+                    pos = p & 0xffffu;
+                    const int16_t* s = srcBuf + sIdx;
+                    if (pos == 0) {
+                        out[i] = s[0];
+                    } else {
+                        out[i] = static_cast<int16_t>(
+                            (static_cast<int32_t>(s[0]) * static_cast<uint16_t>(-pos) +
+                             static_cast<int32_t>(s[1]) * pos) >> 16);
+                    }
+                }
+            }
+            std::memcpy(pb.src.last_samples, srcBuf + sIdx, sizeof(int16_t) * 4);
+            pb.src.cur_addr_frac = static_cast<uint16_t>(pos & 0xffffu);
+            return;
+        }
+
+        pb.src.cur_addr_frac = static_cast<uint16_t>(ResampleAudio(
+            [&accel](uint32_t) {
+                return accel.ReadSampleFastOne();
+            },
+            out, count, pb.src.last_samples, pb.src.cur_addr_frac, ratio, pb.src_type, voiceCoeffs));
+        accel.Flush();
+    }
+
+    void ProcessVoiceFast(AXPBWii& pb, const AXBuffers& buffers, uint32_t count, AXMixControl control,
+                          const int16_t* coeffs, bool newFilter) {
+        if (pb.running != 1) {
+            return;
+        }
+        LogVoiceKind(pb);
+        std::array<int16_t, kAxSamplesPerFrame> samples;
+        static const char* s_prefix = std::getenv("RE4_VOICE_DUMP");
+        static const bool s_stats = std::getenv("RE4_LOG_FPS") != nullptr;
+        if (s_prefix && *s_prefix) {
+            ProcessVoice(pb, buffers, count, control, coeffs, newFilter);
+            return;
+        }
+
+        ResampleFast(pb, samples.data(), count, coeffs);
+
+        if (s_stats) {
+            double e = 0.0, d = 0.0;
+            for (uint32_t i = 1; i < count; ++i) {
+                e += static_cast<double>(samples[i]) * samples[i];
+                const double diff = static_cast<double>(samples[i]) - samples[i - 1];
+                d += diff * diff;
+            }
+            const bool noisy = e > count * 2000.0 * 2000.0 && d > 2.5 * e;
+            if (noisy) {
+                g_noisyVoiceFrames.fetch_add(1, std::memory_order_relaxed);
+                g_noisyVoiceKind.store(static_cast<uint64_t>(pb.audio_addr.sample_format) << 48 |
+                                           static_cast<uint64_t>(Hilo(pb.src.ratio_hi, pb.src.ratio_lo)) << 16 |
+                                           static_cast<uint64_t>(std::min(std::sqrt(e / count), 65535.0)),
+                                       std::memory_order_relaxed);
+            }
+            static int s_reports = 0;
+            if (e > count * 300.0 * 300.0 && d > 2.0 * e && noisy && s_reports < 8) {
+                ++s_reports;
+                RT_LOGF(RT_TAG_AUDIO,
+                        "nyquist voice: diff/energy %.2f rms %.0f format %#x src_type %u ratio %#x pred_scale %#x "
+                        "loop %#x end %#x cur %#x coefs %d %d gain %#x looping %u\n",
+                        d / e, std::sqrt(e / count), pb.audio_addr.sample_format, pb.src_type,
+                        Hilo(pb.src.ratio_hi, pb.src.ratio_lo), pb.adpcm.pred_scale,
+                        Hilo(pb.audio_addr.loop_addr_hi, pb.audio_addr.loop_addr_lo),
+                        Hilo(pb.audio_addr.end_addr_hi, pb.audio_addr.end_addr_lo),
+                        Hilo(pb.audio_addr.cur_addr_hi, pb.audio_addr.cur_addr_lo), pb.adpcm.coefs[0],
+                        pb.adpcm.coefs[1], static_cast<uint16_t>(pb.adpcm.gain), pb.audio_addr.looping);
+            }
+        }
+
+        const uint16_t envVol = static_cast<uint16_t>(pb.vol_env.cur_volume);
+        const uint16_t envDelta = static_cast<uint16_t>(pb.vol_env.cur_volume_delta);
+        if (envDelta != 0 || envVol != 0x8000u) {
+            if (envDelta == 0 && envVol == 0u) {
+                std::memset(samples.data(), 0, count * sizeof(int16_t));
+            } else {
+                pb.vol_env.cur_volume = static_cast<int16_t>(
+                    AxMixKernels::ScaleRamp(samples.data(), count, envVol, envDelta));
+            }
+        }
+        if (pb.lpf.on) {
+            LowPassFilter(samples.data(), count, pb.lpf);
+        }
+        if (newFilter && pb.biquad.on) {
+            BiquadFilter(samples.data(), count, pb.biquad);
+        }
+
+        if (control != 0) {
+            auto mix = [&](uint32_t bit, uint32_t rampBit, int* out, VolumeData& vd, int16_t& dpop) {
+                if ((control & bit) == 0) {
+                    return;
+                }
+                MixAddFast(out, samples.data(), count, vd, dpop, (control & rampBit) != 0);
+            };
+            auto mixMain = [&](uint32_t bit, uint32_t rampBit, int* out, int* music, VolumeData& vd,
+                               int16_t& dpop) {
+                if (!m_splitMix || pb.is_stream != 1 || (control & bit) == 0) {
+                    mix(bit, rampBit, out, vd, dpop);
+                    return;
+                }
+                const uint16_t delta = (control & rampBit) != 0 ? vd.volume_delta : 0;
+                if (vd.volume == 0 && delta == 0) {
+                    if (count > 0) dpop = 0;
+                    return;
+                }
+                std::array<int, kAxSamplesPerFrame> voice{};
+                MixAdd(voice.data(), samples.data(), count, vd, dpop, (control & rampBit) != 0);
+                for (uint32_t i = 0; i < count; ++i) {
+                    out[i] += voice[i];
+                    music[i] += voice[i];
+                }
+            };
+            if (control & (MIX_MAIN_L | MIX_MAIN_R | MIX_MAIN_S)) {
+                const size_t busOffset = static_cast<size_t>(buffers[kBusMainL] - m_bus[kBusMainL].data());
+                mixMain(MIX_MAIN_L, MIX_MAIN_L_RAMP, buffers[kBusMainL], m_musicL.data() + busOffset,
+                        pb.mixer.main_left, pb.dpop.main_left);
+                mixMain(MIX_MAIN_R, MIX_MAIN_R_RAMP, buffers[kBusMainR], m_musicR.data() + busOffset,
+                        pb.mixer.main_right, pb.dpop.main_right);
+                mix(MIX_MAIN_S, MIX_MAIN_S_RAMP, buffers[kBusMainS], pb.mixer.main_surround,
+                    pb.dpop.main_surround);
+            }
+            if (control & (MIX_AUXA_L | MIX_AUXA_R | MIX_AUXA_S)) {
+                mix(MIX_AUXA_L, MIX_AUXA_L_RAMP, buffers[kBusAuxAL], pb.mixer.auxA_left, pb.dpop.auxA_left);
+                mix(MIX_AUXA_R, MIX_AUXA_R_RAMP, buffers[kBusAuxAR], pb.mixer.auxA_right, pb.dpop.auxA_right);
+                mix(MIX_AUXA_S, MIX_AUXA_S_RAMP, buffers[kBusAuxAS], pb.mixer.auxA_surround,
+                    pb.dpop.auxA_surround);
+            }
+            if (control & (MIX_AUXB_L | MIX_AUXB_R | MIX_AUXB_S)) {
+                mix(MIX_AUXB_L, MIX_AUXB_L_RAMP, buffers[kBusAuxBL], pb.mixer.auxB_left, pb.dpop.auxB_left);
+                mix(MIX_AUXB_R, MIX_AUXB_R_RAMP, buffers[kBusAuxBR], pb.mixer.auxB_right, pb.dpop.auxB_right);
+                mix(MIX_AUXB_S, MIX_AUXB_S_RAMP, buffers[kBusAuxBS], pb.mixer.auxB_surround,
+                    pb.dpop.auxB_surround);
+            }
+            if (control & (MIX_AUXC_L | MIX_AUXC_R | MIX_AUXC_S)) {
+                mix(MIX_AUXC_L, MIX_AUXC_L_RAMP, buffers[kBusAuxCL], pb.mixer.auxC_left, pb.dpop.auxC_left);
+                mix(MIX_AUXC_R, MIX_AUXC_R_RAMP, buffers[kBusAuxCR], pb.mixer.auxC_right, pb.dpop.auxC_right);
+                mix(MIX_AUXC_S, MIX_AUXC_S_RAMP, buffers[kBusAuxCS], pb.mixer.auxC_surround,
+                    pb.dpop.auxC_surround);
+            }
+        }
+
+        if (pb.remote) {
+            if (newFilter && pb.remote_iir.on) {
+                if (pb.remote_iir.on == 2) {
+                    BiquadFilter(samples.data(), count, pb.remote_iir.biquad);
+                } else {
+                    LowPassFilter(samples.data(), count, pb.remote_iir.lpf);
+                }
+            }
+
+            const uint32_t wmCount = count == kAxSamplesPerFrame ? 18u : 6u;
+            std::array<int16_t, 18> wmSamples{};
+            pb.remote_src.cur_addr_frac = static_cast<uint16_t>(ResampleAudio(
+                [&samples, count](uint32_t index) {
+                    return samples[std::min<uint32_t>(index, count - 1)];
+                },
+                wmSamples.data(), wmCount, pb.remote_src.last_samples, pb.remote_src.cur_addr_frac,
+                0x00055555u, 0, coeffs));
+
+            auto mixRemote = [&](uint32_t channel, int* out, VolumeData& vd, int16_t& dpop) {
+                const uint16_t mode = static_cast<uint16_t>((pb.remote_mixer_control >> (channel * 2)) & 3u);
+                if (mode == 0) {
+                    return;
+                }
+                MixAddFast(out, wmSamples.data(), wmCount, vd, dpop, (mode & 2u) != 0);
+            };
+            mixRemote(0, buffers[kBusWm0Main], pb.remote_mixer.main0, pb.remote_dpop.main0);
+            mixRemote(1, buffers[kBusWm0Aux], pb.remote_mixer.aux0, pb.remote_dpop.aux0);
+            mixRemote(2, buffers[kBusWm1Main], pb.remote_mixer.main1, pb.remote_dpop.main1);
+            mixRemote(3, buffers[kBusWm1Aux], pb.remote_mixer.aux1, pb.remote_dpop.aux1);
+            mixRemote(4, buffers[kBusWm2Main], pb.remote_mixer.main2, pb.remote_dpop.main2);
+            mixRemote(5, buffers[kBusWm2Aux], pb.remote_mixer.aux2, pb.remote_dpop.aux2);
+            mixRemote(6, buffers[kBusWm3Main], pb.remote_mixer.main3, pb.remote_dpop.main3);
+            mixRemote(7, buffers[kBusWm3Aux], pb.remote_mixer.aux3, pb.remote_dpop.aux3);
+        }
+    }
+
     static void MixAdd(int* out, const int16_t* input, uint32_t count, VolumeData& vd, int16_t& dpop, bool ramp) {
         // int16 x uint16 always fits in int32, so the 64-bit clamp the generic
         // helper performs is unnecessary here.
@@ -1454,13 +2027,29 @@ private:
         // even from the worker: its only reader, PushAudioBlock, runs after Audio_HLE_Tick
         // has joined the worker, so the guest never observes a half-written frame.
         if (uint8_t* host = MixResolveRange(lrAddr, pcm.size() * sizeof(int16_t))) {
-            for (size_t i = 0; i < pcm.size(); ++i) {
-                BigEndian::Write16(host + i * sizeof(uint16_t), static_cast<uint16_t>(pcm[i]));
+            if (FastPBEnabled()) {
+                AxMixKernels::SwapBytes16Bulk(host, pcm.data(), pcm.size() * sizeof(int16_t));
+            } else {
+                for (size_t i = 0; i < pcm.size(); ++i) {
+                    BigEndian::Write16(host + i * sizeof(uint16_t), static_cast<uint16_t>(pcm[i]));
+                }
             }
         } else {
             for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
                 MixWrite16(lrAddr + i * 4, static_cast<uint16_t>(pcm[i * 2]));
                 MixWrite16(lrAddr + i * 4 + 2, static_cast<uint16_t>(pcm[i * 2 + 1]));
+            }
+        }
+        if (std::FILE* hf = AxHashFile()) {
+            static uint64_t s_outFrame = 0;
+            uint64_t h = 14695981039346656037ull;
+            h = Fnv1a64(h, pcm.data(), pcm.size() * sizeof(int16_t));
+            h = Fnv1a64(h, m_bus[kBusMainS].data(), m_bus[kBusMainS].size() * sizeof(int));
+            std::fprintf(hf, "out %llu %016llx\n",
+                         static_cast<unsigned long long>(s_outFrame++),
+                         static_cast<unsigned long long>(h));
+            if ((s_outFrame & 255u) == 0u) {
+                std::fflush(hf);
             }
         }
     }

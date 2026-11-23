@@ -1555,9 +1555,12 @@ void ApplyTouchLook(uint32_t qfps) {
             if (!Memory::TryRead32(pl + 0xCu + 4u * i, w) || !Memory::TryWrite32(qfps + 0x178u + 4u * i, w)) break;
         }
     }
+    // The pitch the way the finger is held. calcDepressionRatio (0x80089E8C..0x8008A05C) never reads the
+    // Aim option (pSys), so the game's free camera ignores Reverse; this used to flip it for Reverse and a
+    // drag up looked down (1.2 report: log 'game aim option: reverse'). Windows: +0.5 looks up.
     if (held && Memory::Contains(qfps + 0x204u, 4)) {
         const float up = g_touchLookUp.load(std::memory_order_relaxed);
-        Memory::TryWrite32(qfps + 0x204u, BitsOf(AimReversed() ? -up : up));
+        Memory::TryWrite32(qfps + 0x204u, BitsOf(up));
     }
 }
 

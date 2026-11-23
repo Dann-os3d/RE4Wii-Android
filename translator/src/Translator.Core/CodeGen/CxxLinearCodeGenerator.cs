@@ -27,6 +27,8 @@ public sealed partial class CxxLinearCodeGenerator
         $"extern \"C\" void {name}({CpuContextDefinitionParameter})";
 
     private readonly IGuestFunctionAbiProvider _guestAbiProvider;
+    [ThreadStatic]
+    private static bool _omitXerSoInCompare;
 
     /// <summary>
     /// Reused scratch buffer for <c>EmitFunctionBody</c>, which emits a body up to three times
@@ -101,7 +103,9 @@ public sealed partial class CxxLinearCodeGenerator
         bool enableLeafAbiSpillElision = false,
         IReadOnlySet<uint>? modOverridableCallTargets = null,
         bool enableGpuFifoBurstCoalescing = true,
-        Func<int, ulong?>? sda2DoubleAt = null)
+        Func<int, ulong?>? sda2DoubleAt = null,
+        bool omitXerSoInCompare = false,
+        bool splitCr = false)
     {
         modOverridableCallTargets ??= new HashSet<uint>();
         nonReturningCallTargets ??= new HashSet<uint>();
@@ -140,7 +144,8 @@ public sealed partial class CxxLinearCodeGenerator
             func, minimumAccesses: hasProvenKernelEntry ? 2 : 8, ignoreDisabledPcTraces: true,
             scalarOnly: !hasProvenKernelEntry);
         var architecturalFunc = func;
-        var guestAbiContract = GuestAbiContractAnalyzer.Analyze(architecturalFunc, guestAbiContracts);
+        var guestAbiContract = GuestAbiContractAnalyzer.Analyze(
+            architecturalFunc, guestAbiContracts, omitXerSoInCompare);
         var cfg = IrCfg.Build(func);
         // Condition-flag elision is planned once against the final IR so every
         // emission of this body (recording pass, public entry, state-free
@@ -276,11 +281,13 @@ public sealed partial class CxxLinearCodeGenerator
             var previousLocalLabels = _emittedLocalLabelAddresses;
             var previousFifoBurstSlot = _activeGpuFifoBurstSlot;
             var previousHoistedGqrIndices = _hoistedGqrIndices;
+            var previousOmitXerSoInCompare = _omitXerSoInCompare;
             _activeResidency = residency;
             _emittedDirectCallTargets = emittedDirectCallTargets;
             _emittedLocalLabelAddresses = emittedLocalLabelAddresses;
             _activeGpuFifoBurstSlot = null;
             _hoistedGqrIndices = hoistedGqrIndices;
+            _omitXerSoInCompare = omitXerSoInCompare;
             var body = _reusableFunctionBodyBuilder ?? new StringBuilder(FunctionBodyBuilderCapacity);
             _reusableFunctionBodyBuilder = null;
             try
@@ -525,6 +532,7 @@ public sealed partial class CxxLinearCodeGenerator
                 _emittedLocalLabelAddresses = previousLocalLabels;
                 _activeGpuFifoBurstSlot = previousFifoBurstSlot;
                 _hoistedGqrIndices = previousHoistedGqrIndices;
+                _omitXerSoInCompare = previousOmitXerSoInCompare;
             }
         }
 
@@ -537,7 +545,14 @@ public sealed partial class CxxLinearCodeGenerator
             Environment.NewLine.Length;
         RegisterResidency? residency = null;
         {
-            var recorder = RegisterResidency.CreateRecorder();
+            // Skip the entry ctx->cr unpack only for CR fields provably written by a non-suppressed
+            // straight-line IrSetCrField in the entry block before any read, call, or branch.
+            // Deriving this directly from the post-FlagElision entry block stays sound even when
+            // FlagElision suppresses a compare on another path or the function makes calls later.
+            var crEntryNoUnpackMask = splitCr
+                ? ComputeEntryBlockDefinitelyWrittenCrMask(func, suppressedInstructionMasks)
+                : (byte)0;
+            var recorder = RegisterResidency.CreateRecorder(splitCr, crEntryNoUnpackMask);
             EmitFunctionBody(recorder, bodyBufferBaseLength, discardResult: true);
             var discovered = recorder.Snapshot();
             if (!discovered.IsEmpty)
@@ -1073,5 +1088,62 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         return int.MaxValue;
+    }
+
+    private static byte ComputeEntryBlockDefinitelyWrittenCrMask(
+        IrFunction func,
+        IReadOnlyDictionary<string, bool[]> suppressedInstructionMasks)
+    {
+        IrBasicBlock? entryBlock = null;
+        for (var i = 0; i < func.Blocks.Count; ++i)
+        {
+            if (string.Equals(func.Blocks[i].Label, func.EntryLabel, StringComparison.Ordinal))
+            {
+                entryBlock = func.Blocks[i];
+                break;
+            }
+        }
+        if (entryBlock is null) return 0;
+
+        suppressedInstructionMasks.TryGetValue(entryBlock.Label, out var suppressed);
+        byte readFirst = 0;
+        byte definiteWrite = 0;
+        var instructions = entryBlock.Instructions;
+        for (var i = 0; i < instructions.Count; ++i)
+        {
+            if (suppressed is not null && i < suppressed.Length && suppressed[i])
+                continue;
+
+            var ins = instructions[i];
+            if (ins is IrCall or IrIndirectCall or IrIndirectJump or IrBranch or IrJump or IrJumpTable or IrReturn or IrUndefined)
+                break;
+
+            if (ins is IrSetCrField setCr)
+            {
+                var bit = (byte)(1 << (setCr.FieldIndex & 7));
+                if ((readFirst & bit) == 0)
+                    definiteWrite |= bit;
+                continue;
+            }
+
+            foreach (var name in IrRegisterDataFlow.Uses(ins))
+            {
+                var baseName = BaseRegisterSpan(name);
+                if (SpanEqualsIgnoreCase(baseName, "cr"))
+                {
+                    readFirst = byte.MaxValue;
+                    break;
+                }
+                if (baseName.Length == 3 &&
+                    baseName.StartsWith("cr".AsSpan(), StringComparison.OrdinalIgnoreCase) &&
+                    baseName[2] is >= '0' and <= '7')
+                {
+                    readFirst |= (byte)(1 << (baseName[2] - '0'));
+                }
+            }
+            if (readFirst == byte.MaxValue)
+                break;
+        }
+        return definiteWrite;
     }
 }

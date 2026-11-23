@@ -21,30 +21,50 @@ struct MemoryReservation {
 };
 
 // Diagnostic-only, read by fatal reporters (unmapped access, executable-write, CPU dumps).
-// Defined here as `inline thread_local` with a constant initializer, not `extern thread_local`
-// in the .cpp: every indirect dispatch scopes this, so an out-of-line ctor/dtor would cost two
-// un-inlinable calls plus a register spill each for three instructions of work.
+// On aarch64 (dlopen'd libmain.so), the first thread to execute (the game thread) claims a plain
+// global slot via its thread pointer so indirect dispatch avoids a tlsdesc_resolver_dynamic call;
+// any other thread falls back to thread_local. Off aarch64: thread_local directly.
+inline std::atomic<uintptr_t> g_currentTranslatedExecutionAddressOwner{0};
+inline uint32_t g_currentTranslatedExecutionAddressOwned = 0;
 inline thread_local uint32_t g_currentTranslatedExecutionAddress = 0;
+
+inline uint32_t& CurrentTranslatedExecutionAddressSlot() noexcept {
+#if defined(__aarch64__)
+    const uintptr_t tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+    if (tp != 0) {
+        uintptr_t owner = g_currentTranslatedExecutionAddressOwner.load(std::memory_order_relaxed);
+        if (owner == tp) {
+            return g_currentTranslatedExecutionAddressOwned;
+        }
+        if (owner == 0 &&
+            g_currentTranslatedExecutionAddressOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
+            return g_currentTranslatedExecutionAddressOwned;
+        }
+    }
+#endif
+    return g_currentTranslatedExecutionAddress;
+}
 
 class ScopedTranslatedExecutionAddress {
 public:
     explicit ScopedTranslatedExecutionAddress(uint32_t address) noexcept
-        : previous_(g_currentTranslatedExecutionAddress) {
+        : slot_(&CurrentTranslatedExecutionAddressSlot()), previous_(*slot_) {
         // Address 0 means "nothing new to report" - the enclosing scope's value
         // stays visible, and the unconditional restore below keeps nesting exact.
         if (address != 0) {
-            g_currentTranslatedExecutionAddress = address;
+            *slot_ = address;
         }
     }
 
     ~ScopedTranslatedExecutionAddress() noexcept {
-        g_currentTranslatedExecutionAddress = previous_;
+        *slot_ = previous_;
     }
 
     ScopedTranslatedExecutionAddress(const ScopedTranslatedExecutionAddress&) = delete;
     ScopedTranslatedExecutionAddress& operator=(const ScopedTranslatedExecutionAddress&) = delete;
 
 private:
+    uint32_t* slot_ = nullptr;
     uint32_t previous_ = 0;
 };
 

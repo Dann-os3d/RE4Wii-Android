@@ -2457,22 +2457,114 @@ REGISTER_NATIVE_FUNCTION_AS(0x8008A498, PlayAs_CameraType_8008A498, "PlayAs_Came
 // Leon's story keeps Leon's enemies, so the loader sees pl_type 0 for the call.
 extern "C" void func_80140BA0(CpuContext* ctx);
 void ReadStandInGrabs(int who);  // below, with the Ganados' moves
+
+namespace {
+// The loader's work in the slot (r3): +0x80 enemy no, +0x84 archive (+0x8C bytes kept), +0x88 its REL module
+// (+0x90 bytes; entry 0 of the archive, to the archive's end), and 0x80140B00 links it next (0x80140EFC).
+// Every crash at 0x16 (1.0 with a modded disc, 1.1 and 1.2, Redmi Note 9 Pro and Xiaomi MT6789: the castle
+// after Verdugo, r220 -> r223, and Ashley's rescue; each from a save made as Krauser) had a module that began
+// with 0xCAB6BE20, the fill of a .das header, and OSLink found no module of that id: its raw prolog 0x16 was
+// called. Every em*.drs and pl*.drs on the disc holds a REL at entry 0, and the addresses were the same on
+// every phone (0x812DC5A0, 0x812CC580, 0x813285E0), so the loader handed over other bytes than the file's.
+// Why is not known yet (no memory dump came with the reports). A module that is not a REL is read again from
+// the file the loader asked for, with its archive when that differs too, and the log says what was there.
+bool PlausibleRel(uint32_t module) {
+    uint32_t id = 0, sections = 0;
+    return Memory::TryRead32(module, id) && Memory::TryRead32(module + 0xCu, sections) && id != 0 && id < 0x400u &&
+           sections != 0 && sections <= 64u;
+}
+
+void CheckEnemyModule(uint32_t slot, uint32_t enemyNo, uint32_t plType) {
+    uint32_t module = 0, archive = 0, arcSize = 0, modSize = 0;
+    if (!Memory::TryRead32(slot + 0x88u, module) || module == 0) return;
+    // RE4_TEST_BAD_ENEMY_MODULE=1 (Windows tests): the first module loaded gets the reports' bytes (the .das
+    // header fill over its start), to see it read again and the enemy come up.
+    static bool s_testBad = std::getenv("RE4_TEST_BAD_ENEMY_MODULE") != nullptr;
+    if (s_testBad) {
+        s_testBad = false;
+        for (uint32_t i = 0; i < 0x20u; i += 4) Memory::TryWrite32(module + i, 0xCAB6BE20u);
+    }
+    if (PlausibleRel(module)) return;
+    Memory::TryRead32(slot + 0x84u, archive);
+    Memory::TryRead32(slot + 0x8Cu, arcSize);
+    Memory::TryRead32(slot + 0x90u, modSize);
+    // The loader's table by pl_type (0x80140BD4): 3 and 5 HUNK/Wesker, 2 Ada, 4 Krauser, the rest Leon.
+    const uint32_t table = 0x802DD2B0u + ((plType == 3 || plType == 5) ? 0x530u : plType == 2 ? 0x2B0u
+                                          : plType == 4 ? 0x7B0u : 0x30u);
+    uint16_t fileIdx = 0;
+    uint32_t namePtr = 0;
+    std::string name;
+    if (Cheats::Read16(table + enemyNo * 8u, fileIdx) && fileIdx != 0 &&
+        Memory::TryRead32(0x802CE8E0u + fileIdx * 8u, namePtr)) {
+        for (uint32_t i = 0; i < 64 && Memory::Contains(namePtr + i); ++i) {
+            const char c = static_cast<char>(Memory::Read8(namePtr + i));
+            if (c == 0) break;
+            name.push_back(c);
+        }
+    }
+    uint32_t head[4]{};
+    for (uint32_t i = 0; i < 4; ++i) Memory::TryRead32(module + i * 4u, head[i]);
+    uint32_t arcHead[2]{};
+    Memory::TryRead32(archive, arcHead[0]);
+    Memory::TryRead32(archive + 4u, arcHead[1]);
+    RT_LOGF(RT_TAG_OS, "enemy module: enemy %X (%s, pl_type %u) module %08X is not a REL (%08X %08X %08X %08X, "
+            "%X bytes); archive %08X (%X bytes: %08X %08X)\n", enemyNo, name.empty() ? "?" : name.c_str(), plType,
+            module, head[0], head[1], head[2], head[3], modSize, archive, arcSize, arcHead[0], arcHead[1]);
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return;
+    name = name.substr(0, dot) + ".drs";  // the loader reads the .drs (it rewrites the table's .das in place)
+    std::vector<uint8_t> bytes;
+    if (!DvdReadWholeFile(name[0] == '/' ? name : "/" + name, bytes) || bytes.size() < 0x400) {
+        RT_LOGF(RT_TAG_OS, "enemy module: %s not read from the disc, left as it is\n", name.c_str());
+        return;
+    }
+    const uint32_t size = Be32(&bytes[0x24]), offset = Be32(&bytes[0x2C]);
+    if (offset < 0x400 || offset > bytes.size() || size < 8 || size > bytes.size() - offset) return;
+    const uint8_t* arc = bytes.data() + offset;
+    const uint32_t entry0 = Be32(arc + 4);
+    if (entry0 == 0 || entry0 >= size || size - entry0 != modSize) {
+        RT_LOGF(RT_TAG_OS, "enemy module: %s entry 0 at %X (%X bytes) does not match the slot, left as it is\n",
+                name.c_str(), entry0, entry0 < size ? size - entry0 : 0);
+        return;
+    }
+    uint8_t* dst = Memory::GetPointer(module, modSize);
+    if (dst == nullptr) return;
+    std::memcpy(dst, arc + entry0, modSize);
+    uint32_t differs = 0;
+    const uint32_t arcLen = std::min(arcSize, size);
+    if (uint8_t* a = (archive != 0 && arcLen != 0) ? Memory::GetPointer(archive, arcLen) : nullptr) {
+        for (uint32_t i = 0; i < arcLen; ++i) differs += a[i] != arc[i];
+        if (differs != 0) std::memcpy(a, arc, arcLen);
+    }
+    RT_LOGF(RT_TAG_OS, "enemy module: %s module read again from the disc (REL %X); its archive had %u of %X bytes "
+            "different%s\n", name.c_str(), Be32(arc + entry0), differs, arcLen, differs != 0 ? ", read again too" : "");
+}
+} // namespace
+
 extern "C" void PlayAs_EnemyData_80140BA0(CpuContext* ctx) {
+    const uint32_t slot = ctx->gpr[3], enemyNo = ctx->gpr[4] & 0xFFFFu;
     uint32_t pG = 0, word = 0;
-    if (StandInPlaying() == 0 || !Memory::TryRead32(Cheats::kPGAddress, pG) ||
-        !Memory::TryRead32(pG + Cheats::kPlTypeOffset, word)) {
+    const bool haveType = Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+                          Memory::TryRead32(pG + Cheats::kPlTypeOffset, word);
+    if (StandInPlaying() == 0 || !haveType) {
         func_80140BA0(ctx);
+        if (ctx->gpr[3] != 0 && haveType) CheckEnemyModule(slot, enemyNo, word >> 24);
         return;
     }
     // Ada's and Krauser's grabs for the story Ganados (StandInTick points the archives at the copy).
     ReadStandInGrabs(static_cast<int>(word >> 24));
-    const PlTypeSwapScope plTypeSwap;
-    Memory::TryWrite32(pG + Cheats::kPlTypeOffset, word & 0x00FFFFFFu);
-    func_80140BA0(ctx);
-    uint32_t now = 0;
-    if (Memory::TryRead32(pG + Cheats::kPlTypeOffset, now)) {
-        Memory::TryWrite32(pG + Cheats::kPlTypeOffset, (now & 0x00FFFFFFu) | (word & 0xFF000000u));
+    uint32_t result = 0;
+    {
+        const PlTypeSwapScope plTypeSwap;
+        Memory::TryWrite32(pG + Cheats::kPlTypeOffset, word & 0x00FFFFFFu);
+        func_80140BA0(ctx);
+        result = ctx->gpr[3];
+        uint32_t now = 0;
+        if (Memory::TryRead32(pG + Cheats::kPlTypeOffset, now)) {
+            Memory::TryWrite32(pG + Cheats::kPlTypeOffset, (now & 0x00FFFFFFu) | (word & 0xFF000000u));
+        }
     }
+    if (result != 0) CheckEnemyModule(slot, enemyNo, 0);  // the loader ran with Leon's table
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80140BA0, PlayAs_EnemyData_80140BA0, "PlayAs_EnemyData_80140BA0");
 

@@ -2,6 +2,7 @@
 #include "det_clock.h"
 #include "memory.h"
 #include "guest_interrupt_context.h"
+#include "../guest_thread_state.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "audio_backend.h"
@@ -655,12 +656,22 @@ namespace {
 // Wall-clock delta since the previous poll, from whichever pump ran it. All
 // pumps live on the guest thread, so the one thread_local cursor is shared and
 // no interval is ever counted twice or dropped between them.
+struct AudioPollClockState {
+    std::chrono::steady_clock::time_point lastPoll{};
+    bool initialized = false;
+};
+GuestThreadState<AudioPollClockState> g_audioPollClock;
+
 int64_t ConsumeAudioPollDeltaMicros()
 {
     using Clock = std::chrono::steady_clock;
-    static thread_local Clock::time_point lastPoll = Clock::now();
-
+    AudioPollClockState& st = g_audioPollClock.Get();
     const Clock::time_point now = Clock::now();
+    if (!st.initialized) {
+        st.lastPoll = now;
+        st.initialized = true;
+    }
+    Clock::time_point& lastPoll = st.lastPoll;
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastPoll);
     // Advance by what is returned, not to `now`: the idle loop polls hundreds of times a second,
     // and dropping each poll's sub-microsecond remainder starved the output by ~0.4 ms a second.

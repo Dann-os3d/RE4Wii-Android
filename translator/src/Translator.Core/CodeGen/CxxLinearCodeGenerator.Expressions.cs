@@ -1,4 +1,6 @@
 using System;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using Translator.Core.Ir;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Representation;
@@ -158,6 +160,10 @@ public sealed partial class CxxLinearCodeGenerator
             var crField = baseName[2] - '0';
             if (crField is >= 0 and <= 7)
             {
+                if (residency is { SplitCr: true })
+                {
+                    return residency.CrField(crField, written: false);
+                }
                 var shift = (7 - crField) * 4;
                 var crExpr = residency is null ? "ctx->cr" : residency.Cr(written: false);
                 return $"(({crExpr} >> {shift}) & 0xF)";
@@ -166,7 +172,11 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (SpanEqualsIgnoreCase(baseName, "lr")) return "ctx->lr";
         if (SpanEqualsIgnoreCase(baseName, "ctr")) return residency is null ? "ctx->ctr" : residency.Ctr(written: false);
-        if (SpanEqualsIgnoreCase(baseName, "cr")) return residency is null ? "ctx->cr" : residency.Cr(written: false);
+        if (SpanEqualsIgnoreCase(baseName, "cr"))
+        {
+            if (residency is null) return "ctx->cr";
+            return residency.SplitCr ? residency.CrPackedExpression(byte.MaxValue) : residency.Cr(written: false);
+        }
         if (SpanEqualsIgnoreCase(baseName, "xer")) return residency is null ? "ctx->xer" : residency.Xer(written: false);
         if (SpanEqualsIgnoreCase(baseName, "srr0")) return "ctx->srr0";
         if (SpanEqualsIgnoreCase(baseName, "srr1")) return "ctx->srr1";
@@ -211,6 +221,11 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (baseName.Length == 3 && baseName.StartsWith("cr".AsSpan(), StringComparison.OrdinalIgnoreCase) && char.IsDigit(baseName[2]))
         {
+            var crField = baseName[2] - '0';
+            if (crField is >= 0 and <= 7 && residency is { SplitCr: true })
+            {
+                return residency.CrField(crField, written: true);
+            }
             return name;
         }
 
@@ -258,10 +273,14 @@ public sealed partial class CxxLinearCodeGenerator
             conditionBase[2] is >= '0' and <= '7')
         {
             var field = conditionBase[2] - '0';
-            var fieldShift = (7 - field) * 4;
             var (mask, set) = CrFieldConditionTest(condition);
             if (mask != 0)
             {
+                if (_activeResidency is { SplitCr: true } splitResidency)
+                {
+                    return $"(({splitResidency.CrField(field, written: false)} & 0x{mask:X}u) {(set ? "!=" : "==")} 0)";
+                }
+                var fieldShift = (7 - field) * 4;
                 var shiftedMask = mask << fieldShift;
                 var crExpr = _activeResidency is null
                     ? "ctx->cr"
@@ -292,6 +311,13 @@ public sealed partial class CxxLinearCodeGenerator
     /// locals. This is the only emitted register access that bypasses the expression layer, so missing a
     /// rewrite here means reading a stale architectural CR/CTR instead of the live local.
     /// </summary>
+    private static readonly Regex ResidentGetCrBitRegex = new(
+        @"GetCRBit\(\s*ctx\s*,\s*(?<field>\d+)\s*,\s*(?<bit>\d+)\s*\)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static bool IsWholeCrRegister(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && SpanEqualsIgnoreCase(BaseRegisterSpan(name), "cr");
+
     private static string ResidentRawCondition(string conditionText)
     {
         var residency = _activeResidency;
@@ -308,10 +334,30 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (rewritten.Contains("GetCRBit(ctx,", StringComparison.Ordinal))
         {
-            rewritten = rewritten.Replace(
-                "GetCRBit(ctx,",
-                $"GetCRBitResident({residency.Cr(written: false)},",
-                StringComparison.Ordinal);
+            if (residency.SplitCr)
+            {
+                rewritten = ResidentGetCrBitRegex.Replace(rewritten, match =>
+                {
+                    var field = int.Parse(match.Groups["field"].Value, CultureInfo.InvariantCulture) & 7;
+                    var bit = int.Parse(match.Groups["bit"].Value, CultureInfo.InvariantCulture) & 3;
+                    var mask = 1u << (3 - bit);
+                    return $"(({residency.CrField(field, written: false)} & 0x{mask:X}u) != 0u)";
+                });
+                if (rewritten.Contains("GetCRBit(ctx,", StringComparison.Ordinal))
+                {
+                    rewritten = rewritten.Replace(
+                        "GetCRBit(ctx,",
+                        $"GetCRBitResident({residency.CrPackedExpression(byte.MaxValue)},",
+                        StringComparison.Ordinal);
+                }
+            }
+            else
+            {
+                rewritten = rewritten.Replace(
+                    "GetCRBit(ctx,",
+                    $"GetCRBitResident({residency.Cr(written: false)},",
+                    StringComparison.Ordinal);
+            }
         }
 
         return rewritten;

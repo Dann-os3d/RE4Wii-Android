@@ -290,8 +290,9 @@ public sealed partial class CxxLinearCodeGenerator
         for (var fpr = 0; fpr < 32; ++fpr)
             if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
                 arguments.Add(residency.FprStorage(fpr, written: false));
-        if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0)
-            arguments.Add(residency.Cr(written: false));
+        var crArgMask = (byte)(contract.CrReadBeforeWriteMask | contract.CrPossibleWriteMask);
+        if (crArgMask != 0)
+            arguments.Add(residency.SplitCr ? residency.CrPackedExpression(crArgMask) : residency.Cr(written: false));
         if (contract.ReadsXerBeforeWrite || contract.MayWriteXer) arguments.Add(residency.Xer(written: false));
         if (contract.ReadsCtrBeforeWrite || contract.MayWriteCtr) arguments.Add(residency.Ctr(written: false));
         // LR, FPSCR, the GQRs and the HID registers are never localized, so they
@@ -339,7 +340,12 @@ public sealed partial class CxxLinearCodeGenerator
                 sb.AppendLine($"{pad}{residency.FprStorage(fpr, written: true)}.raw = static_cast<uint64_t>({value});");
             }
         if (contract.CrPossibleWriteMask != 0)
-            sb.AppendLine($"{pad}{residency.Cr(written: true)} = static_cast<uint32_t>({Value("cr")});");
+        {
+            if (residency.SplitCr)
+                residency.AppendSplitCrUnpackFromExpr(sb, pad, Value("cr"), contract.CrPossibleWriteMask);
+            else
+                sb.AppendLine($"{pad}{residency.Cr(written: true)} = static_cast<uint32_t>({Value("cr")});");
+        }
         if (contract.MayWriteXer)
             sb.AppendLine($"{pad}{residency.Xer(written: true)} = static_cast<uint32_t>({Value("xer")});");
         if (contract.MayWriteCtr)
