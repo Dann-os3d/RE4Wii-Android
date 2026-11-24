@@ -28,6 +28,7 @@ std::atomic<uint8_t*> g_mixMem1{nullptr};
 std::atomic<uint8_t*> g_mixMem2{nullptr};
 
 thread_local bool t_onMixWorker = false;
+std::atomic<uintptr_t> g_mixWorkerTp{0};
 
 // A guest access the worker had to skip is a real, audible degradation, so it
 // reaches stderr unconditionally - but only once, because the site it fires from

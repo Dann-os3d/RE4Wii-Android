@@ -53,6 +53,9 @@ endif()
 
 option(MKW_BUILD_PRODUCTS "Build translated WiiCompiled product targets" ON)
 option(MKW_BUILD_PSQ_TESTS "Build focused PSQ ISA tests" OFF)
+# Android arm64 optimization flags (Items 3 & 7): hidden visibility, -fomit-frame-pointer,
+# -fno-semantic-interposition, -fno-stack-protector across runtime, aurora, and translated code.
+option(MKW_ANDROID_PERF_FLAGS "Enable Android arm64 perf compiler flags (hidden visibility, omit-frame-pointer, no-semantic-interposition, no-stack-protector)" ON)
 
 # Preprocessor definitions that belong to this project's own code (the runtime,
 # the translated shards and the product glue) and to nothing else. They are
@@ -291,6 +294,11 @@ else()
         if(TARGET ${t})
             set_target_properties(${t} PROPERTIES UNITY_BUILD OFF)
             target_compile_options(${t} PRIVATE -O3 -ffast-math -w -pipe)
+            if(MKW_PLATFORM_ANDROID AND MKW_ANDROID_PERF_FLAGS)
+                target_compile_options(${t} PRIVATE
+                    -fomit-frame-pointer -fno-semantic-interposition -fno-stack-protector
+                    -fvisibility=hidden -fvisibility-inlines-hidden)
+            endif()
             if(MKW_PLATFORM_WINDOWS)
                 target_include_directories(${t} PRIVATE ${MKW_DX_STUB_DIR})
             endif()

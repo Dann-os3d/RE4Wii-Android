@@ -45,6 +45,7 @@ bool native_resize_pending() noexcept;
 bool frame_buffer_resize_pending() noexcept;
 bool native_window_size_matches(uint32_t width, uint32_t height) noexcept;
 void set_surface_ready(bool ready) noexcept;
+uint64_t surface_generation() noexcept;
 void set_title(const char* title);
 void set_fullscreen(bool fullscreen);
 bool get_fullscreen();

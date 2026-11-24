@@ -526,9 +526,35 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
 // queues the interval-index patch and re-captures the guest shadow before that happens.
 TexObjMeta& GetTexObjMeta(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
+    slot.validatedForLoad = false;
     QueueTexObjIntervalUpdate(slot);
     MarkTexObjSyncedLocked(slot);
     return slot;
+}
+
+TexObjSlot* TryGetValidatedTexObjSlotForFastLoad(uint32_t addr) noexcept {
+    TexObjSlot* slot = FindTexObjSlot(addr);
+    if (slot == nullptr || !slot->validatedForLoad || slot->needsUpload ||
+        !slot->hasGuestShadow || !slot->host || !slot->host->constructed) {
+        return nullptr;
+    }
+    uint64_t shadow[4];
+    if (!ReadTexObjShadow(addr, shadow) || !ShadowEquals(slot->guestShadow, shadow)) {
+        slot->validatedForLoad = false;
+        return nullptr;
+    }
+    return slot;
+}
+
+void MarkTexObjValidatedForLoad(uint32_t addr) noexcept {
+    if (TexObjSlot* slot = FindTexObjSlot(addr)) {
+        slot->validatedForLoad = slot->hasGuestShadow && !slot->needsUpload &&
+                                 slot->host && slot->host->constructed;
+    }
+}
+
+bool TexObjMetaEquals(const TexObjMeta& lhs, const TexObjMeta& rhs) noexcept {
+    return !TexObjMetaDiffers(lhs, rhs) && lhs.needsUpload == rhs.needsUpload;
 }
 
 // The only writer of TLUT metadata (GXInitTlutObj): moves the object in the payload index.
@@ -585,6 +611,7 @@ GXTexObj* GetHostTexObj(uint32_t addr) {
 
 GXTexObj* CreateHostTexObj(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
+    slot.validatedForLoad = false;
     // GXInitTexObj/GXInitTexObjCI land here and rewrite the entire guest struct,
     // resetting the LOD/filter words the HLE does not mirror into this cache.
     // The shadow captured before that rewrite mismatches afterwards, so the
@@ -627,7 +654,10 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
 
     const uint64_t dirtyStart = CanonicalizeGxMainRamAddress(addr);
     const uint64_t dirtyEnd = dirtyStart + size;
-    std::lock_guard<std::mutex> guard(g_texObjMutex);
+    std::unique_lock<std::mutex> guard(g_texObjMutex, std::defer_lock);
+    if (!GxFastPathEnabled()) {
+        guard.lock();
+    }
 
     EnsureTexObjIntervalsLocked();
     const auto lower = std::lower_bound(
@@ -649,6 +679,7 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
             continue;
         }
         it->slot->needsUpload = true;
+        it->slot->validatedForLoad = false;
     }
 
     for (auto it = lower; it != g_texObjIntervals.end(); ++it) {
@@ -657,6 +688,7 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
             break;
         }
         it->slot->needsUpload = true;
+        it->slot->validatedForLoad = false;
     }
 }
 

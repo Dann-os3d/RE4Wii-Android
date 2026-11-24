@@ -88,6 +88,14 @@
 #include "fiber_manager.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
+#if __has_include("generated/build_shards/translation_mode.h")
+#include "generated/build_shards/translation_mode.h"
+#else
+namespace RuntimeConfig {
+inline constexpr bool kSplitCr = false;
+inline constexpr const char* kTranslationModeLabel = "unknown";
+} // namespace RuntimeConfig
+#endif
 #include "runtime_log.h"
 #include "runtime_product.h"
 #include "recomp_mod_loader.h"
@@ -1611,6 +1619,9 @@ int RuntimeMain(int argc, char** argv) {
             throw std::invalid_argument("The game runtime does not accept command-line options; use Config.toml through the installed host.");
         }
         RuntimeConfigFile::LogLoadedConfig();
+#if !defined(__ANDROID__)
+        RT_LOG(RT_TAG_RUNTIME) << "translation: " << RuntimeConfig::kTranslationModeLabel << std::endl;
+#endif
         // The player's own extracted game (game_folder.h); on Windows it is asked for at first start.
         if (!GameFolder::EnsureConfigured()) {
             SetRuntimeExitCodeImpl(0);
@@ -1666,6 +1677,7 @@ int RuntimeMain(int argc, char** argv) {
                                               const char* v = std::getenv("RE4_60FPS");
                                               return v == nullptr ? "unset" : v[0] == '1' ? "full" : v[0] == '2' ? "lite" : v[0] == '3' ? "adaptive" : "off";
                                           }() << std::endl;
+                RT_LOG(RT_TAG_RUNTIME) << "translation: " << RuntimeConfig::kTranslationModeLabel << std::endl;
             }
             // Beta builds log frame timing every two seconds: testers' phones are out of adb's reach,
             // so their console.log has to carry the whole picture.
@@ -1919,6 +1931,14 @@ int RuntimeMain(int argc, char** argv) {
 #endif
         }
 
+
+        // Apply V-Sync before aurora_initialize so the first wgpuSurfaceConfigure picks the final
+        // present mode (Fifo/FifoRelaxed) instead of creating a Mailbox swapchain and rebuilding it
+        // on frame 1. RE4_DEFER_BOOT_VSYNC=1 restores the old deferred behaviour for A/B testing.
+        if (const char* deferVsync = std::getenv("RE4_DEFER_BOOT_VSYNC");
+            deferVsync == nullptr || deferVsync[0] != '1') {
+            aurora_set_vsync(RuntimeConfigFile::VSync(true));
+        }
 
         const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
         if (auroraInfo.initializationStatus != AURORA_INITIALIZATION_SUCCESS) {

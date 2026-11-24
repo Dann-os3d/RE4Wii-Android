@@ -481,7 +481,11 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
     static uint32_t s_metaLookupLogCount = 0;
     static uint32_t s_unknownFormatLogCount = 0;
     static uint32_t s_invalidDataLogCount = 0;
-    std::lock_guard<std::mutex> guard(g_texObjMutex);
+    const bool fastPath = GxFastPathEnabled();
+    std::unique_lock<std::mutex> guard(g_texObjMutex, std::defer_lock);
+    if (!fastPath) {
+        guard.lock();
+    }
 
     if (tid >= g_boundTexMaps.size()) {
         if (s_invalidTidLogCount < 128) {
@@ -489,6 +493,28 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
             ++s_invalidTidLogCount;
         }
         return;
+    }
+
+    // Fast path: slot already validated & host-twin built, guest 32-byte shadow unchanged,
+    // no DMA/cache dirty flag. Skips TexObjMeta copy, GXGetTexBufferSize, GXGetTexObj* checks,
+    // and the redundant GetTexObjMeta() writeback that poisoned g_texObjIntervalsPending.
+    if (fastPath) {
+        if (TexObjSlot* fastSlot = TryGetValidatedTexObjSlotForFastLoad(oa)) {
+            BoundTexInfo newBound{};
+            static_cast<GxTextureBindingContract::SamplerState&>(newBound) = *fastSlot;
+            newBound.objAddr = oa;
+            newBound.dataAddr = CanonicalizeGxMainRamAddress(fastSlot->dataAddr);
+            const BoundTexInfo& oldBound = g_boundTexMaps[tid];
+            const bool canSkipHostLoad = GxTextureBindingContract::CanSkipHostLoad(
+                oldBound, newBound, false, false, false);
+            g_boundTexMaps[tid] = newBound;
+            if (!canSkipHostLoad) {
+                GXLoadTexObj(fastSlot->host->PublicPtr(), (GXTexMapID)tid);
+            }
+            TexStatRecord(fastSlot->format, true, false);
+            try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) { Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 1u); Memory::Write16(gd + 2, 0); } } catch (...) {}
+            return;
+        }
     }
     
     // Check if we have metadata for this texture, or try to extract it from guest memory
@@ -645,7 +671,13 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
             oldBound, newBound, needsInit, tlutChanged, textureDataUploaded);
 
         g_boundTexMaps[tid] = newBound;
-        GetTexObjMeta(oa) = meta;
+        if (!fastPath || needsInit || tlutChanged || textureDataUploaded ||
+            metaSlot == nullptr || !TexObjMetaEquals(*metaSlot, meta)) {
+            GetTexObjMeta(oa) = meta;
+        }
+        if (dp != nullptr) {
+            MarkTexObjValidatedForLoad(oa);
+        }
         if (!canSkipHostLoad) {
             GXLoadTexObj(obj, (GXTexMapID)tid);
         }

@@ -46,6 +46,18 @@ constexpr SleepRep kNoDeadline = std::numeric_limits<SleepRep>::max();
 std::atomic<SleepRep> gEarliestDeadline{kNoDeadline};
 // When the stranded-sleeper reconciler in ProcessSleepTimers next runs (steady_clock ticks).
 std::atomic<SleepRep> gStrandScanDueAt{0};
+// Number of threads currently tracked in gOutstandingParks; lets NothingDueYet skip clock reads
+// entirely when neither sleep timers nor stranded parks exist.
+std::atomic<uint32_t> gOutstandingParkCount{0};
+
+inline bool SleepClockOptEnabled() noexcept
+{
+    static const bool enabled = [] {
+        const char* v = std::getenv("RE4_CLOCK_OPT");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
 
 void NoteDeadlineLocked(std::chrono::steady_clock::time_point deadline)
 {
@@ -72,6 +84,14 @@ void RecomputeEarliestLocked()
 // can return at once without delaying any timer.
 bool NothingDueYet()
 {
+    if (DetClock::Enabled()) {
+        return false;
+    }
+    const SleepRep earliest = gEarliestDeadline.load(std::memory_order_relaxed);
+    if (SleepClockOptEnabled() && earliest == kNoDeadline &&
+        gOutstandingParkCount.load(std::memory_order_relaxed) == 0) {
+        return true;
+    }
 #if defined(__linux__)
     static_assert(std::is_same_v<std::chrono::steady_clock::period, std::nano>);
     static const SleepRep tick = [] {
@@ -81,13 +101,13 @@ bool NothingDueYet()
         }
         return static_cast<SleepRep>(res.tv_nsec);
     }();
-    if (tick < 0 || DetClock::Enabled()) {
+    if (tick < 0) {
         return false;
     }
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     const SleepRep coarse = static_cast<SleepRep>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
-    const SleepRep due = std::min(gEarliestDeadline.load(std::memory_order_relaxed),
+    const SleepRep due = std::min(earliest,
                                   gStrandScanDueAt.load(std::memory_order_relaxed));
     return coarse + tick < due;
 #else
@@ -136,12 +156,14 @@ void MarkParkOutstanding(uint32_t threadPtr)
 {
     std::lock_guard<std::mutex> lock(gOutstandingParkMutex);
     gOutstandingParks.insert(threadPtr);
+    gOutstandingParkCount.store(static_cast<uint32_t>(gOutstandingParks.size()), std::memory_order_relaxed);
 }
 
 void ClearOutstandingPark(uint32_t threadPtr)
 {
     std::lock_guard<std::mutex> lock(gOutstandingParkMutex);
     gOutstandingParks.erase(threadPtr);
+    gOutstandingParkCount.store(static_cast<uint32_t>(gOutstandingParks.size()), std::memory_order_relaxed);
 }
 
 void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)

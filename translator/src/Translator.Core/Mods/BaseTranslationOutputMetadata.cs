@@ -15,7 +15,8 @@ public sealed record BaseTranslationOutputMetadata(
     TranslationQualityMetadata Quality,
     IReadOnlyList<BaseTranslationFunctionMetadata> Functions,
     string? SourceBundlePath = null,
-    IReadOnlyList<BaseTranslationModPatchAwareness>? ModPatchAwareness = null)
+    IReadOnlyList<BaseTranslationModPatchAwareness>? ModPatchAwareness = null,
+    bool SplitCr = false)
 {
     public const string CurrentFormat = "mkw-base-translation-output";
     public const int CurrentFormatVersion = 2;
@@ -25,7 +26,8 @@ public sealed record BaseTranslationOutputMetadata(
         TranslationQualityMetadata quality,
         string? translationIdentityHash = null,
         string? sourceBundlePath = null,
-        IReadOnlyList<BaseTranslationModPatchAwareness>? modPatchAwareness = null)
+        IReadOnlyList<BaseTranslationModPatchAwareness>? modPatchAwareness = null,
+        bool splitCr = false)
     {
         var ordered = functions
             .OrderBy(function => function.RelativePath, StringComparer.Ordinal)
@@ -52,7 +54,8 @@ public sealed record BaseTranslationOutputMetadata(
             quality,
             ordered,
             sourceBundlePath,
-            modPatchAwareness);
+            modPatchAwareness,
+            splitCr);
     }
 
     public void RequireReleaseEligible(string source)

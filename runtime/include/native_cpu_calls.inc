@@ -40,12 +40,21 @@ extern "C" void GX__SetTevSwapModeTable_8017200c(uint32_t id, uint32_t r, uint32
 extern "C" void GX__SetTevOrder_8017214c(uint32_t s, uint32_t c, uint32_t m, uint32_t col);
 extern "C" void GX__SetNumTevStages_801722a8(uint32_t n);
 extern "C" void GX__SetBlendMode_8017277c(uint32_t t, uint32_t s, uint32_t d, uint32_t op);
+extern "C" void GX__SetZMode_80172824(uint32_t ce, uint32_t f, uint32_t ue);
+extern "C" void GX__SetArray_8016e32c(uint32_t a, uint32_t ba, uint32_t str);
+extern "C" void GX__LoadLightObjImm_80170320(uint32_t la, uint32_t lid);
+extern "C" void GX__LoadTexObjPreLoaded_80170dc8(uint32_t oa, uint32_t tid);
+extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes);
 extern "C" void GX__LoadPosMtxImm_8017310c(uint32_t ma, uint32_t id);
 extern "C" void GX__SetCurrentMtx_80173214(uint32_t id);
 
+// Typed native C++ HLE functions take scalar arguments and never receive CpuContext*, so they
+// cannot clobber guest nonvolatile GPRs (r14..r31); kPreservesNonvolatileGprs skips the 72-byte
+// PpcNonvolatileGprGuard save/restore around every call.
 #define MKW_KNOWN_TYPED_NATIVE(addr, fn, ...) \
 template <> struct KnownTypedNativeCpuCall<addr> { \
     static constexpr bool kAvailable = true; \
+    static constexpr bool kPreservesNonvolatileGprs = true; \
     static void Invoke(CpuContext* cpu) { (void)cpu; fn(__VA_ARGS__); } \
 }
 
@@ -82,6 +91,33 @@ MKW_KNOWN_TYPED_NATIVE(0x801C88F0u, GX__SetNumTevStages_801722a8, cpu->gpr[3]);
 MKW_KNOWN_TYPED_NATIVE(0x801C8DC0u, GX__SetBlendMode_8017277c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6]);
 MKW_KNOWN_TYPED_NATIVE(0x801C9940u, GX__LoadPosMtxImm_8017310c, cpu->gpr[3], cpu->gpr[4]);
 MKW_KNOWN_TYPED_NATIVE(0x801C9A60u, GX__SetCurrentMtx_80173214, cpu->gpr[3]);
+
+// Resident Evil 4 Wii (RB4E08) hot GX HLE entry points: bypasses registry lookup,
+// ScopedTranslatedExecutionAddress, PpcNonvolatileGprGuard, and indirect AbiRawCpuThunk call.
+MKW_KNOWN_TYPED_NATIVE(0x801A18E8u, GX__SetVtxDesc_8016d3a4, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_TYPED_NATIVE(0x801A1D28u, GX__ClearVtxDesc_8016dc34);
+MKW_KNOWN_TYPED_NATIVE(0x801A1D5Cu, GX__SetVtxAttrFmt_8016dc68, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7]);
+MKW_KNOWN_TYPED_NATIVE(0x801A2140u, GX__SetArray_8016e32c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5]);
+MKW_KNOWN_TYPED_NATIVE(0x801A23B8u, GX__SetNumTexGens_8016e5a4, cpu->gpr[3]);
+MKW_KNOWN_TYPED_NATIVE(0x801A2E94u, GX__Begin_8016f0f0, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5]);
+MKW_KNOWN_TYPED_NATIVE(0x801A3C84u, GX__LoadLightObjImm_80170320, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_TYPED_NATIVE(0x801A3EB0u, GX__SetNumChans_8017054c, cpu->gpr[3]);
+MKW_KNOWN_TYPED_NATIVE(0x801A3ED4u, GX__SetChanCtrl_80170570, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7], cpu->gpr[8], cpu->gpr[9]);
+MKW_KNOWN_TYPED_NATIVE(0x801A415Cu, GX__InitTexObj_801707f8, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7], cpu->gpr[8], cpu->gpr[9], cpu->gpr[10]);
+MKW_KNOWN_TYPED_NATIVE(0x801A43B0u, GX__InitTexObjLOD_80170a4c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], static_cast<float>(cpu->fpr[1].d), static_cast<float>(cpu->fpr[2].d), static_cast<float>(cpu->fpr[3].d), cpu->gpr[6], cpu->gpr[7], cpu->gpr[8]);
+MKW_KNOWN_TYPED_NATIVE(0x801A4540u, GX__LoadTexObjPreLoaded_80170dc8, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_TYPED_NATIVE(0x801A46A4u, GX__LoadTexObj_80170f2c, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_TYPED_NATIVE(0x801A53BCu, GX__SetTevColorIn_80171ce0, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7]);
+MKW_KNOWN_TYPED_NATIVE(0x801A53FCu, GX__SetTevAlphaIn_80171d20, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7]);
+MKW_KNOWN_TYPED_NATIVE(0x801A543Cu, GX__SetTevColorOp_80171d60, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7], cpu->gpr[8]);
+MKW_KNOWN_TYPED_NATIVE(0x801A5494u, GX__SetTevAlphaOp_80171db8, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7], cpu->gpr[8]);
+MKW_KNOWN_TYPED_NATIVE(0x801A5828u, GX__SetTevOrder_8017214c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6]);
+MKW_KNOWN_TYPED_NATIVE(0x801A5984u, GX__SetNumTevStages_801722a8, cpu->gpr[3]);
+MKW_KNOWN_TYPED_NATIVE(0x801A5CF8u, GX__SetBlendMode_8017277c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6]);
+MKW_KNOWN_TYPED_NATIVE(0x801A5DA0u, GX__SetZMode_80172824, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5]);
+MKW_KNOWN_TYPED_NATIVE(0x801A5FACu, GX__CallDisplayList_80172f64, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_TYPED_NATIVE(0x801A62DCu, GX__LoadPosMtxImm_8017310c, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_TYPED_NATIVE(0x801A6384u, GX__SetCurrentMtx_80173214, cpu->gpr[3]);
 
 #undef MKW_KNOWN_TYPED_NATIVE
 

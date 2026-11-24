@@ -331,24 +331,52 @@ uint32_t texture_base_level_size(const GXTexObj_& obj) noexcept {
 // The palette the draw actually uses, set by find_replacement(obj, tlut). Basara repoints one palette
 // buffer for many textures (GXInitTlutObjData) and loads model palettes from display lists, so the
 // mirror filled by register_tlut/load_tlut is empty or stale for its 3D textures.
-thread_local const GXTlutObj_* s_drawTlut = nullptr;
-thread_local TlutMetadata s_drawTlutMeta;
+// Single-owner fast path on aarch64 avoids tlsdesc_resolver_dynamic on every textured draw.
+struct DrawTlutThreadState {
+  const GXTlutObj_* tlut = nullptr;
+  TlutMetadata meta;
+};
+static std::atomic<uintptr_t> g_drawTlutOwner{0};
+static DrawTlutThreadState g_drawTlutOwned{};
+
+static DrawTlutThreadState& GetDrawTlutState() noexcept {
+#if defined(__aarch64__)
+  const uintptr_t tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+  if (tp != 0) {
+    uintptr_t owner = g_drawTlutOwner.load(std::memory_order_relaxed);
+    if (owner == tp) {
+      return g_drawTlutOwned;
+    }
+    static const bool fastOwner = [] {
+      const char* v = std::getenv("RE4_TLS_FAST_OWNER");
+      return v == nullptr || v[0] != '0';
+    }();
+    if (owner == 0 && fastOwner &&
+        g_drawTlutOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
+      return g_drawTlutOwned;
+    }
+  }
+#endif
+  static thread_local DrawTlutThreadState fallback{};
+  return fallback;
+}
 
 const TlutMetadata* active_tlut(const GXTexObj_& obj) noexcept {
   if (!is_palette_format(obj.format())) {
     return nullptr;
   }
-  if (s_drawTlut != nullptr && s_drawTlut->data != nullptr && s_drawTlut->numEntries != 0) {
-    const size_t sz = static_cast<size_t>(s_drawTlut->numEntries) * 2;
-    if (s_drawTlutMeta.data.size() != sz) {
-      s_drawTlutMeta.data = ByteBuffer{sz};
+  DrawTlutThreadState& st = GetDrawTlutState();
+  if (st.tlut != nullptr && st.tlut->data != nullptr && st.tlut->numEntries != 0) {
+    const size_t sz = static_cast<size_t>(st.tlut->numEntries) * 2;
+    if (st.meta.data.size() != sz) {
+      st.meta.data = ByteBuffer{sz};
     }
-    std::memcpy(s_drawTlutMeta.data.data(), s_drawTlut->data, sz);
-    s_drawTlutMeta.size = static_cast<uint32_t>(sz);
-    s_drawTlutMeta.format = static_cast<uint32_t>(s_drawTlut->format);
-    s_drawTlutMeta.entries = s_drawTlut->numEntries;
-    s_drawTlutMeta.valid = true;
-    return &s_drawTlutMeta;
+    std::memcpy(st.meta.data.data(), st.tlut->data, sz);
+    st.meta.size = static_cast<uint32_t>(sz);
+    st.meta.format = static_cast<uint32_t>(st.tlut->format);
+    st.meta.entries = st.tlut->numEntries;
+    st.meta.valid = true;
+    return &st.meta;
   }
   if (obj.tlut >= s_loadedTluts.size() || !s_loadedTluts[obj.tlut].valid) {
     return nullptr;
@@ -1489,9 +1517,10 @@ bool take_finished_loads() noexcept {
 }
 
 std::optional<TextureHandle> find_replacement(const GXTexObj_& obj, const GXTlutObj_& tlut) noexcept {
-  s_drawTlut = &tlut;
+  DrawTlutThreadState& st = GetDrawTlutState();
+  st.tlut = &tlut;
   auto result = find_replacement_impl(obj, nullptr);
-  s_drawTlut = nullptr;
+  st.tlut = nullptr;
   return result;
 }
 
@@ -1505,9 +1534,10 @@ std::optional<TextureHandle> find_replacement(const GXTexObj_& obj, const GXTlut
                                               uint32_t digestSize, uint64_t tlutDigest) noexcept {
   const LookupMemoKey memoKey{.digest = digest, .tlutDigest = tlutDigest, .size = digestSize, .width = obj.width(),
                               .height = obj.height(), .format = static_cast<uint32_t>(obj.format())};
-  s_drawTlut = &tlut;
+  DrawTlutThreadState& st = GetDrawTlutState();
+  st.tlut = &tlut;
   auto result = find_replacement_impl(obj, digestSize != 0 && tlutDigest != 0 ? &memoKey : nullptr);
-  s_drawTlut = nullptr;
+  st.tlut = nullptr;
   return result;
 }
 

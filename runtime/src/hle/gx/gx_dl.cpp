@@ -472,6 +472,8 @@ struct DlScanCacheEntry {
     std::array<uint32_t, GX_VA_MAX_ATTR> maxXfIdx{};
     std::array<uint32_t, GX_VA_MAX_ATTR> maxXfBytes{};
     std::array<bool, GX_VA_MAX_ATTR> sawXfIdx{};
+    uint32_t sawIdxMask = 0;
+    uint8_t sawXfMask = 0;
     GXVtxFmt dlVtxFmt = GX_MAX_VTXFMT;
     bool dlVtxFmtMixed = false;
     bool dlHasNestedDl = false;
@@ -1266,7 +1268,8 @@ static void SubmitLytDrawPacket(const uint8_t* packet, uint32_t packetBytes) {
 static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX_ATTR>& maxIdx,
                                             const std::array<bool, GX_VA_MAX_ATTR>& sawIdx,
                                             GXVtxFmt vtxfmt,
-                                            bool vtxfmtMixed) {
+                                            bool vtxfmtMixed,
+                                            uint32_t sawIdxMask = 0x03FFFFFFu) {
     // Packed copies are read when the draw decodes. With the GX thread that is later than the next
     // display list, so each slot keeps a GX fence and is reused (or resized, which frees the old
     // bytes) only after the GX thread has passed it. Two slots were overwritten mid-flight: flicker.
@@ -1297,7 +1300,8 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
     if (vtxfmt >= GX_MAX_VTXFMT) {
         vtxfmt = g_hleGxState.currentVtxFmt;
     }
-    for (int attr = 0; attr < 26; ++attr) {
+    for (uint32_t remaining = sawIdxMask & 0x03FFFFFFu; remaining != 0; remaining &= remaining - 1u) {
+        const int attr = __builtin_ctz(remaining);
         const GXAttrType type = g_hleGxState.vtxDesc[attr]; if (type != GX_INDEX8 && type != GX_INDEX16) continue;
         if (!sawIdx[attr]) continue;
         const auto& arr = g_hleGxState.vtxArray[attr];
@@ -1428,7 +1432,8 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
 
 static bool ApplyAuroraIndexedXFArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX_ATTR>& maxXfIdx,
                                                      const std::array<uint32_t, GX_VA_MAX_ATTR>& maxXfBytes,
-                                                     const std::array<bool, GX_VA_MAX_ATTR>& sawXfIdx) {
+                                                     const std::array<bool, GX_VA_MAX_ATTR>& sawXfIdx,
+                                                     uint8_t sawXfMask = 0x0Fu) {
     constexpr uint32_t kXfPackedSlots = 256;
     constexpr int kNumXfAttrs = GX_LIGHT_ARRAY - GX_POS_MTX_ARRAY + 1;
     struct XfPackedSlot {
@@ -1449,6 +1454,9 @@ static bool ApplyAuroraIndexedXFArraysForDisplayList(const std::array<uint32_t, 
             pending = nullptr;
         }
         s_anyXfPackedPending = false;
+    }
+    if (sawXfMask == 0) {
+        return true;
     }
 
     bool ok = true;
@@ -1621,9 +1629,17 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             InvalidateAppliedAuroraState();
             return;
         }
-        std::array<uint32_t, GX_VA_MAX_ATTR> maxIdx{}; std::array<bool, GX_VA_MAX_ATTR> sawIdx{};
-        std::array<uint32_t, GX_VA_MAX_ATTR> maxXfIdx{}; std::array<uint32_t, GX_VA_MAX_ATTR> maxXfBytes{};
-        std::array<bool, GX_VA_MAX_ATTR> sawXfIdx{};
+        const bool fastPath = GxFastPathEnabled();
+        // On a scan-cache hit, point directly at cached->result's arrays instead of zero-initing
+        // and copying 364 bytes of index arrays on the stack every display list.
+        std::optional<DlScanCacheEntry> missScratch;
+        const std::array<uint32_t, GX_VA_MAX_ATTR>* maxIdxPtr = nullptr;
+        const std::array<bool, GX_VA_MAX_ATTR>* sawIdxPtr = nullptr;
+        const std::array<uint32_t, GX_VA_MAX_ATTR>* maxXfIdxPtr = nullptr;
+        const std::array<uint32_t, GX_VA_MAX_ATTR>* maxXfBytesPtr = nullptr;
+        const std::array<bool, GX_VA_MAX_ATTR>* sawXfIdxPtr = nullptr;
+        uint32_t sawIdxMask = 0x03FFFFFFu;
+        uint8_t sawXfMask = 0x0Fu;
         GXVtxFmt dlVtxFmt = GX_MAX_VTXFMT; bool dlVtxFmtMixed = false;
         bool dlHasNestedDl = false;
         bool dlHasArrayStateWrites = false;
@@ -1641,11 +1657,22 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         if (cached != nullptr) {
             const auto& entry = cached->result;
             scanOk = entry.scanOk;
-            maxIdx = entry.maxIdx;
-            sawIdx = entry.sawIdx;
-            maxXfIdx = entry.maxXfIdx;
-            maxXfBytes = entry.maxXfBytes;
-            sawXfIdx = entry.sawXfIdx;
+            if (fastPath) {
+                maxIdxPtr = &entry.maxIdx;
+                sawIdxPtr = &entry.sawIdx;
+                maxXfIdxPtr = &entry.maxXfIdx;
+                maxXfBytesPtr = &entry.maxXfBytes;
+                sawXfIdxPtr = &entry.sawXfIdx;
+                sawIdxMask = entry.sawIdxMask;
+                sawXfMask = entry.sawXfMask;
+            } else {
+                missScratch.emplace(entry);
+                maxIdxPtr = &missScratch->maxIdx;
+                sawIdxPtr = &missScratch->sawIdx;
+                maxXfIdxPtr = &missScratch->maxXfIdx;
+                maxXfBytesPtr = &missScratch->maxXfBytes;
+                sawXfIdxPtr = &missScratch->sawXfIdx;
+            }
             dlVtxFmt = entry.dlVtxFmt;
             dlVtxFmtMixed = entry.dlVtxFmtMixed;
             dlHasNestedDl = entry.dlHasNestedDl;
@@ -1672,6 +1699,12 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 }
             }
         } else {
+            missScratch.emplace();
+            auto& maxIdx = missScratch->maxIdx;
+            auto& sawIdx = missScratch->sawIdx;
+            auto& maxXfIdx = missScratch->maxXfIdx;
+            auto& maxXfBytes = missScratch->maxXfBytes;
+            auto& sawXfIdx = missScratch->sawXfIdx;
             std::vector<DlCpWrite> cpWrites{};
             // The scan discovers the list's CP writes as it walks, so this path
             // cannot narrow the snapshot the way the cached one does.
@@ -1679,6 +1712,23 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             scanOk = ScanDisplayListMaxIndices(list, nbytes, maxIdx, sawIdx, maxXfIdx, maxXfBytes, sawXfIdx,
                                                &dlVtxFmt, &dlVtxFmtMixed, &dlHasNestedDl,
                                                &dlHasArrayStateWrites, &dlHasCpWrites, &cpWrites);
+            uint32_t computedSawIdxMask = 0;
+            for (int attr = 0; attr < 26; ++attr) {
+                if (sawIdx[attr]) computedSawIdxMask |= (1u << attr);
+            }
+            uint8_t computedSawXfMask = 0;
+            for (int attr = GX_POS_MTX_ARRAY; attr <= GX_LIGHT_ARRAY; ++attr) {
+                if (sawXfIdx[attr]) computedSawXfMask |= static_cast<uint8_t>(1u << (attr - GX_POS_MTX_ARRAY));
+            }
+            if (fastPath) {
+                sawIdxMask = computedSawIdxMask;
+                sawXfMask = computedSawXfMask;
+            }
+            maxIdxPtr = &maxIdx;
+            sawIdxPtr = &sawIdx;
+            maxXfIdxPtr = &maxXfIdx;
+            maxXfBytesPtr = &maxXfBytes;
+            sawXfIdxPtr = &sawXfIdx;
             needsFlatten = dlHasNestedDl || dlHasArrayStateWrites || dlHasCpWrites;
             bool flattenVerbatim = true;
             auto& flattened = FlattenDisplayListScratch();
@@ -1710,6 +1760,8 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 entry.maxXfIdx = maxXfIdx;
                 entry.maxXfBytes = maxXfBytes;
                 entry.sawXfIdx = sawXfIdx;
+                entry.sawIdxMask = computedSawIdxMask;
+                entry.sawXfMask = computedSawXfMask;
                 entry.dlVtxFmt = dlVtxFmt;
                 entry.dlVtxFmtMixed = dlVtxFmtMixed;
                 entry.dlHasNestedDl = dlHasNestedDl;
@@ -1736,9 +1788,9 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 ApplyAuroraVtxDesc();
                 ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
                 const bool flattenArraysOk =
-                    ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt, dlVtxFmtMixed);
+                    ApplyAuroraArraysForDisplayList(*maxIdxPtr, *sawIdxPtr, dlVtxFmt, dlVtxFmtMixed, sawIdxMask);
                 const bool flattenXfOk =
-                    ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
+                    ApplyAuroraIndexedXFArraysForDisplayList(*maxXfIdxPtr, *maxXfBytesPtr, *sawXfIdxPtr, sawXfMask);
                 flattenApplyOk = flattenArraysOk && flattenXfOk;
             }
             if (flattenApplyOk) {
@@ -1757,8 +1809,8 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             if (scanOk) {
                 ApplyAuroraVtxDesc();
                 ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
-                arraysOk = ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt, dlVtxFmtMixed);
-                xfOk = ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
+                arraysOk = ApplyAuroraArraysForDisplayList(*maxIdxPtr, *sawIdxPtr, dlVtxFmt, dlVtxFmtMixed, sawIdxMask);
+                xfOk = ApplyAuroraIndexedXFArraysForDisplayList(*maxXfIdxPtr, *maxXfBytesPtr, *sawXfIdxPtr, sawXfMask);
                 applyOk = arraysOk && xfOk;
             }
             if (applyOk) {

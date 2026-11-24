@@ -33,6 +33,14 @@ endif()
 
 function(mkw_apply_common_compile_options target)
     target_compile_options(${target} PRIVATE -O3 -ffast-math -w -pipe)
+    if(MKW_PLATFORM_ANDROID AND MKW_ANDROID_PERF_FLAGS)
+        # Crash tombstones unwind via .eh_frame (still emitted), simpleperf self time does not
+        # need x29; hidden visibility + -fno-semantic-interposition cut GOT indirection and .dynsym
+        # (JNI/SDL_main/api29_compat keep explicit default visibility).
+        target_compile_options(${target} PRIVATE
+            -fomit-frame-pointer -fno-semantic-interposition -fno-stack-protector
+            -fvisibility=hidden -fvisibility-inlines-hidden)
+    endif()
 endfunction()
 
 function(mkw_apply_translated_compile_options target)
@@ -41,6 +49,11 @@ function(mkw_apply_translated_compile_options target)
     # guest code only ever overruns guest memory, never the host stack.
     target_compile_options(${target} PRIVATE
         -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} -fno-slp-vectorize -fno-stack-protector -w -pipe)
+    if(MKW_PLATFORM_ANDROID AND MKW_ANDROID_PERF_FLAGS)
+        target_compile_options(${target} PRIVATE
+            -fomit-frame-pointer -fno-semantic-interposition
+            -fvisibility=hidden -fvisibility-inlines-hidden)
+    endif()
 endfunction()
 
 function(mkw_configure_object_target target)

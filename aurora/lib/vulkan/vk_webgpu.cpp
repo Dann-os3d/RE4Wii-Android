@@ -2313,6 +2313,7 @@ struct WGPUQueueImpl : Object {
 
 struct WGPUSurfaceImpl : Object {
   VkSurfaceKHR surface = VK_NULL_HANDLE;
+  void* nativeWindow = nullptr;
   WGPUDeviceImpl* dev = nullptr;
   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
   VkFormat format = VK_FORMAT_UNDEFINED;
@@ -3585,14 +3586,22 @@ WGPUSurface wgpuInstanceCreateSurface(WGPUInstance, const WGPUSurfaceDescriptor*
 #if defined(__ANDROID__)
   } else if (const auto* android = reinterpret_cast<const WGPUSurfaceSourceAndroidNativeWindow*>(
                  FindChain(descriptor->nextInChain, WGPUSType_SurfaceSourceAndroidNativeWindow))) {
+    surface->nativeWindow = android->window;
     const VkAndroidSurfaceCreateInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
         .window = static_cast<ANativeWindow*>(android->window),
     };
     const auto create = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
         AURORA_GET_INSTANCE_PROC_ADDR(g_vkInstance, "vkCreateAndroidSurfaceKHR"));
-    if (create == nullptr || create(g_vkInstance, &info, nullptr, &surface->surface) != VK_SUCCESS) {
-      Log("vkCreateAndroidSurfaceKHR failed");
+    const VkResult res = (create != nullptr && info.window != nullptr)
+                             ? create(g_vkInstance, &info, nullptr, &surface->surface)
+                             : VK_ERROR_INITIALIZATION_FAILED;
+    if (res != VK_SUCCESS) {
+      Log("vkCreateAndroidSurfaceKHR failed (VkResult %d, ANativeWindow=%p)", static_cast<int>(res),
+          android->window);
+    } else {
+      Log("surface: created VkSurfaceKHR=0x%llx for ANativeWindow=%p",
+          (unsigned long long)surface->surface, android->window);
     }
 #endif
   }
@@ -5436,7 +5445,8 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration* c
   if (capsResult != VK_SUCCESS) {
     // A lost window (Infinix X656, PowerVR 1.1.100) left caps unset and the swapchain was asked for
     // 1x2730761911. Drop the swapchain; acquire then reports Lost and aurora makes a new surface.
-    Log("swapchain: surface capabilities failed (VkResult %d), recreating the surface", static_cast<int>(capsResult));
+    Log("swapchain: surface capabilities failed (VkResult %d, window=%p), recreating the surface",
+        static_cast<int>(capsResult), surface->nativeWindow);
     surface->DestroySwapchain();
     surface->surfaceLost = true;
     surface->width = 0;
@@ -5474,9 +5484,24 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration* c
   // game layer on the GPU every frame (Redmi Note 12 Pro: SurfaceFlinger "CLIENT, ROT_90"). Instead
   // the swapchain takes the panel's orientation and aurora's final copy pass draws the picture
   // rotated (aurora_vk_surface_rotation). AURORA_VK_PRE_ROTATE=0 keeps the old behaviour.
-  static const bool preRotate = [] {
+  //
+  // Not on PowerVR before Android 11: Infinix X656 (GE8320, driver 1.1.100, Android 10) ran the game
+  // with every frame presented yet showed only black with a pre-rotated swapchain (currentExtent
+  // 1066x480, transform ROTATE_90, extent 480x1066), in 1.0 to 1.3 test. Samsung A04 (same GPU, driver
+  // 1.1.131, Android 14) shows the picture pre-rotated. AURORA_VK_PRE_ROTATE=1 forces it on.
+  static const bool preRotate = [dev] {
     const char* env = std::getenv("AURORA_VK_PRE_ROTATE");
-    return env == nullptr || env[0] != '0';
+    if (env != nullptr && env[0] != '\0') {
+      return env[0] != '0';
+    }
+#if defined(__ANDROID__)
+    if (dev->props.vendorID == 0x1010 && android_get_device_api_level() < 30) {
+      Log("swapchain: pre-rotation off (PowerVR on Android %d), the compositor rotates",
+          android_get_device_api_level());
+      return false;
+    }
+#endif
+    return true;
   }();
   int rotation = 0;
   switch (caps.currentTransform) {
@@ -5510,7 +5535,13 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration* c
   g_surfaceRotation.store(preRotated ? rotation : 0, std::memory_order_release);
   // PowerVR driver quirk (ARMSX2 GSGPUDriverProfile.cpp vk-powervr-old-swapchain-width): align
   // swapchain width to 32 pixels to avoid visual corruption on Imagination drivers.
-  if (dev->props.vendorID == 0x1010 && extent.width >= 64) {
+  const uint32_t minW = std::max(1u, caps.minImageExtent.width);
+  const uint32_t maxW = std::max(minW, caps.maxImageExtent.width);
+  const uint32_t minH = std::max(1u, caps.minImageExtent.height);
+  const uint32_t maxH = std::max(minH, caps.maxImageExtent.height);
+  extent.width = std::clamp(extent.width, minW, maxW);
+  extent.height = std::clamp(extent.height, minH, maxH);
+  if (dev->props.vendorID == 0x1010 && extent.width >= 64 && (extent.width & ~31u) >= minW) {
     extent.width &= ~31u;
   }
   extent.width = std::max(1u, extent.width);
@@ -5585,8 +5616,9 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration* c
     // instead of aborting while the window is being torn down or handed back.
     static int s_failures = 0;
     if (++s_failures <= 8 || s_failures % 120 == 0) {
-      Log("swapchain: create failed (VkResult %d, %ux%u), will retry (%d)", static_cast<int>(created), extent.width,
-          extent.height, s_failures);
+      Log("swapchain: create failed (VkResult %d, window=%p, %ux%u, mode=%d, old=%d), will retry (%d)",
+          static_cast<int>(created), surface->nativeWindow, extent.width, extent.height, static_cast<int>(mode),
+          old != VK_NULL_HANDLE ? 1 : 0, s_failures);
     }
     surface->swapchain = VK_NULL_HANDLE;
     surface->surfaceLost = created == VK_ERROR_SURFACE_LOST_KHR;
@@ -5599,6 +5631,12 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration* c
   surface->height = extent.height;
   uint32_t count = 0;
   vkGetSwapchainImagesKHR(dev->device, surface->swapchain, &count, nullptr);
+  Log("swapchain: configured window=%p config=%ux%u caps=%ux%u (%ux%u..%ux%u) transform=0x%x->0x%x rot=%d "
+      "extent=%ux%u images=%u mode=%d old=%d",
+      surface->nativeWindow, config->width, config->height, caps.currentExtent.width, caps.currentExtent.height,
+      caps.minImageExtent.width, caps.minImageExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height,
+      static_cast<unsigned>(caps.currentTransform), static_cast<unsigned>(transform), preRotated ? rotation : 0,
+      extent.width, extent.height, count, static_cast<int>(mode), old != VK_NULL_HANDLE ? 1 : 0);
   std::vector<VkImage> images(count);
   vkGetSwapchainImagesKHR(dev->device, surface->swapchain, &count, images.data());
   const VkSemaphoreCreateInfo semInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};

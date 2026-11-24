@@ -105,7 +105,8 @@ public sealed partial class CxxLinearCodeGenerator
         bool enableGpuFifoBurstCoalescing = true,
         Func<int, ulong?>? sda2DoubleAt = null,
         bool omitXerSoInCompare = false,
-        bool splitCr = false)
+        bool splitCr = false,
+        bool elideStackPreservedFprMask = false)
     {
         modOverridableCallTargets ??= new HashSet<uint>();
         nonReturningCallTargets ??= new HashSet<uint>();
@@ -137,6 +138,9 @@ public sealed partial class CxxLinearCodeGenerator
         func = GqrConstantPropagation.Specialize(
             func, gqrEntryConstants, gqrCalleeWriteMasks,
             gqrConstantsRequireRuntimeGuard);
+        var stackPreservedFprMask = elideStackPreservedFprMask
+            ? StackPreservedNonvolatileFprMask(func)
+            : 0u;
         // Call-free proven kernels amortize very small ranges. Ordinary functions
         // use the epoch-safe scalar form and a higher threshold to avoid adding
         // pointer locals for incidental field pairs.
@@ -167,7 +171,7 @@ public sealed partial class CxxLinearCodeGenerator
                 new SortedSet<int>(), new SortedSet<int>()),
             _guestAbiProvider);
         var leafPreservedFprMask = LeafStackPreservedFprMask(architecturalFunc);
-        var nonvolatileFprWriteMask = FunctionNonvolatileFprWriteMask(architecturalFunc) & ~leafPreservedFprMask;
+        var nonvolatileFprWriteMask = FunctionNonvolatileFprWriteMask(architecturalFunc) & ~(leafPreservedFprMask | stackPreservedFprMask);
         var preservesNonvolatileFprs = nonvolatileFprWriteMask == 0;
         var stackFacts = StackAddressFacts.Build(func);
         // Register residency supersedes the leaf register cache (localizes state via the

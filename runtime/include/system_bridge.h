@@ -26,13 +26,18 @@ using MkwJmpBuf = sigjmp_buf;
 
 // Global flag to suppress SEH reporting (caught by system_bridge)
 extern bool g_suppressSehReporting;
-// Jump buffer for SEH recovery
-extern thread_local MkwJmpBuf* g_sehJumpTarget;
+#if defined(__cpp_constinit)
+#define MKW_CONSTINIT constinit
+#else
+#define MKW_CONSTINIT
+#endif
+// Jump buffer for SEH recovery. `constinit` avoids weak _ZTH* TLS dynamic-init PLT stubs.
+extern MKW_CONSTINIT thread_local MkwJmpBuf* g_sehJumpTarget;
 // SEH details for the most recent trapped exception (used during ctor execution).
-extern thread_local uint32_t g_sehLastExceptionCode;
-extern thread_local uintptr_t g_sehLastExceptionAddress;
-extern thread_local uintptr_t g_sehLastAccessedAddress;
-extern thread_local uint32_t g_sehLastAccessType;
+extern MKW_CONSTINIT thread_local uint32_t g_sehLastExceptionCode;
+extern MKW_CONSTINIT thread_local uintptr_t g_sehLastExceptionAddress;
+extern MKW_CONSTINIT thread_local uintptr_t g_sehLastAccessedAddress;
+extern MKW_CONSTINIT thread_local uint32_t g_sehLastAccessType;
 
 void WriteFatalLog(std::string_view reason);
 void SetRuntimeExitCode(int code);

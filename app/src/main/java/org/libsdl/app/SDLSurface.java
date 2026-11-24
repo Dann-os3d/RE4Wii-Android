@@ -96,6 +96,18 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
     // surface is usable and treats the app as paused until told it is; SDL's stock glue has no
     // hook for that, so the surface callbacks below report it.
     public static native void auroraNativeSetSurfaceReady(boolean ready);
+    public static native void auroraNativeLogSurfaceEvent(String message);
+
+    public static void auroraLogSurfaceEvent(String message) {
+        Log.i("RE4", message);
+        if (SDLActivity.mBrokenLibraries) {
+            return;
+        }
+        try {
+            auroraNativeLogSurfaceEvent(message);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
 
     private static void auroraSetSurfaceReady(boolean ready) {
         if (SDLActivity.mBrokenLibraries) {
@@ -112,6 +124,8 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         Log.v("SDL", "surfaceCreated()");
+        auroraLogSurfaceEvent("surfaceCreated: view=" + getWidth() + "x" + getHeight()
+                + " rot=" + (mDisplay != null ? mDisplay.getRotation() : -1));
         SDLActivity.onNativeSurfaceCreated();
     }
 
@@ -119,6 +133,8 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.v("SDL", "surfaceDestroyed()");
+        auroraLogSurfaceEvent("surfaceDestroyed: prev=" + (int) mWidth + "x" + (int) mHeight
+                + " rot=" + (mDisplay != null ? mDisplay.getRotation() : -1));
         auroraSetSurfaceReady(false);
 
         // Transition to pause, if needed
@@ -202,6 +218,11 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
                 skip = false;
             }
         }
+
+        auroraLogSurfaceEvent("surfaceChanged: " + width + "x" + height + " fmt=" + format
+                + " view=" + getWidth() + "x" + getHeight() + " device=" + nDeviceWidth + "x" + nDeviceHeight
+                + " rot=" + (mDisplay != null ? mDisplay.getRotation() : -1)
+                + " reqOrient=" + requestedOrientation + " skip=" + skip);
 
         if (skip) {
            Log.v("SDL", "Skip .. Surface is not ready.");

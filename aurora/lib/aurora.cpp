@@ -812,6 +812,11 @@ std::mutex g_queueSubmitMutex;
 std::mutex g_surfaceMutex;
 std::atomic<bool> g_surfaceReconfigurePending{false};
 std::atomic<bool> g_surfaceRecreatePending{false};
+std::atomic<uint64_t> g_appliedSurfaceGeneration{0};
+
+bool surface_generation_changed() noexcept {
+  return window::surface_generation() != g_appliedSurfaceGeneration.load(std::memory_order_acquire);
+}
 
 void request_surface_reconfigure() noexcept {
   g_surfaceReconfigurePending.store(true, std::memory_order_release);
@@ -1092,6 +1097,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
               "running on {}",
               backend_name(requestedBackend), backend_name(selectedBackend));
   }
+  g_appliedSurfaceGeneration.store(window::surface_generation(), std::memory_order_release);
 
   // Initialize SDL_Renderer for ImGui when we can't use a Dawn backend
   if (webgpu::g_backendType == wgpu::BackendType::Null) {
@@ -1154,7 +1160,39 @@ std::optional<AcquiredSurfaceTexture> acquire_surface_texture() noexcept {
   }
 
   wgpu::SurfaceTexture surfaceTexture;
-  g_surface.GetCurrentTexture(&surfaceTexture);
+  static const uint32_t s_testSurfaceLostAt = [] {
+    const char* env = std::getenv("RE4_TEST_SURFACE_LOST");
+    if (env == nullptr || *env == '\0') {
+      return 0u;
+    }
+    const long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? static_cast<uint32_t>(v) : 0u;
+  }();
+  static const uint32_t s_testVsyncToggleAt = [] {
+    const char* env = std::getenv("RE4_TEST_VSYNC_TOGGLE");
+    if (env == nullptr || *env == '\0') {
+      return 0u;
+    }
+    const long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? static_cast<uint32_t>(v) : 0u;
+  }();
+  static std::atomic<uint32_t> s_testAcquireCount{0};
+  const uint32_t testAcquire =
+      (s_testSurfaceLostAt != 0 || s_testVsyncToggleAt != 0)
+          ? s_testAcquireCount.fetch_add(1, std::memory_order_relaxed) + 1
+          : 0u;
+  if (s_testVsyncToggleAt != 0 &&
+      (testAcquire == s_testVsyncToggleAt || testAcquire == s_testVsyncToggleAt + 60)) {
+    const bool nextVsync = !webgpu::vsync_enabled();
+    Log.warn("RE4_TEST_VSYNC_TOGGLE: toggling V-Sync {} on acquire #{}", nextVsync ? "on" : "off", testAcquire);
+    webgpu::request_vsync(nextVsync);
+  }
+  if (s_testSurfaceLostAt != 0 && testAcquire == s_testSurfaceLostAt) {
+    Log.warn("RE4_TEST_SURFACE_LOST: forcing surface Lost on acquire #{}", s_testSurfaceLostAt);
+    surfaceTexture.status = wgpu::SurfaceGetCurrentTextureStatus::Lost;
+  } else {
+    g_surface.GetCurrentTexture(&surfaceTexture);
+  }
   // Timeouts in a row (each waits up to 1 s) mean the swapchain has no free image left, or the
   // driver stopped returning them: rebuild it instead of timing out on every frame after.
   static int s_timeoutsInRow = 0;
@@ -1868,7 +1906,7 @@ bool begin_frame_impl(bool pumpEvents, ImGuiFramePolicy imguiPolicy, bool* imgui
     window::pump_events();
   }
   const bool surfaceReconfigurePending =
-      g_surfaceReconfigurePending.load(std::memory_order_acquire);
+      g_surfaceReconfigurePending.load(std::memory_order_acquire) || surface_generation_changed();
   const bool surfaceMutationRequired =
       surfaceReconfigurePending || webgpu::vsync_change_pending() || !window::is_presentable() || !g_surface ||
       window::native_resize_pending() ||
@@ -1891,28 +1929,31 @@ bool begin_frame_impl(bool pumpEvents, ImGuiFramePolicy imguiPolicy, bool* imgui
     if (window::is_paused()) {
       return false;
     }
+    const bool generationChanged = surface_generation_changed();
     const bool consumeSurfaceReconfigure =
         g_surfaceReconfigurePending.exchange(false, std::memory_order_acq_rel);
     const bool consumeSurfaceRecreate =
-        g_surfaceRecreatePending.exchange(false, std::memory_order_acq_rel);
-    if (!g_surface || consumeSurfaceReconfigure) {
-      // Reconfigure in place unless the surface was actually lost. See
+        g_surfaceRecreatePending.exchange(false, std::memory_order_acq_rel) || generationChanged;
+    // Apply any pending V-Sync mode before recreating/reconfiguring so we only build one swapchain.
+    const bool vsyncChanged = webgpu::take_vsync_change();
+    if (!g_surface || consumeSurfaceReconfigure || consumeSurfaceRecreate) {
+      const uint64_t targetGen = window::surface_generation();
+      // Reconfigure in place unless the surface was actually lost or destroyed. See
       // g_surfaceRecreatePending for why destroying a live surface here is fatal
       // while a capture overlay is attached.
-      webgpu::refresh_surface(consumeSurfaceRecreate);
-      if (!g_surface) {
+      if (!webgpu::refresh_surface(consumeSurfaceRecreate) || !g_surface) {
+        request_surface_recreate();
         return false;
       }
+      g_appliedSurfaceGeneration.store(targetGen, std::memory_order_release);
+    } else if (vsyncChanged) {
+      const auto size = window::get_window_size();
+      webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
     }
     if (window::native_resize_pending() ||
         !window::native_window_size_matches(webgpu::g_graphicsConfig.surfaceConfiguration.width,
                                             webgpu::g_graphicsConfig.surfaceConfiguration.height)) {
       window::sync_frame_buffer_size();
-    }
-    // A V-Sync change reconfigures the swapchain at this same ordered frame boundary.
-    if (webgpu::take_vsync_change()) {
-      const auto size = window::get_window_size();
-      webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
     }
   } else if (window::is_paused()) {
     return false;
@@ -2542,7 +2583,7 @@ bool begin_frame(bool pumpEvents = true) noexcept {
   // A surface mutation can legitimately fail preparation, and optimistic success would let GX/ImGui
   // record into a frame that was never begun, so join this path and return its real result.
   waitForSurfacePreparation =
-      !window::is_presentable() || !g_surface ||
+      !window::is_presentable() || !g_surface || surface_generation_changed() ||
       window::native_resize_pending() || window::is_paused() ||
       !window::native_window_size_matches(
           webgpu::g_graphicsConfig.surfaceConfiguration.width,
@@ -2636,8 +2677,9 @@ bool begin_frame_offloaded() noexcept {
   webgpu::fail_if_device_lost();
   window::pump_events();
   const bool surfaceChanging =
-      g_surfaceReconfigurePending.load(std::memory_order_acquire) || webgpu::vsync_change_pending() ||
-      !window::is_presentable() || !g_surface || window::native_resize_pending() || window::is_paused() ||
+      g_surfaceReconfigurePending.load(std::memory_order_acquire) || surface_generation_changed() ||
+      webgpu::vsync_change_pending() || !window::is_presentable() || !g_surface ||
+      window::native_resize_pending() || window::is_paused() ||
       !window::native_window_size_matches(webgpu::g_graphicsConfig.surfaceConfiguration.width,
                                           webgpu::g_graphicsConfig.surfaceConfiguration.height);
   if (surfaceChanging) {

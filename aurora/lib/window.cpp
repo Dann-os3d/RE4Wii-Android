@@ -67,6 +67,7 @@ std::atomic_bool g_surfaceReady = false;
 #else
 std::atomic_bool g_surfaceReady = true;
 #endif
+std::atomic<uint64_t> g_surfaceGeneration{0};
 bool g_lastPaused = false;
 bool g_gotFocus = false;
 #if defined(_WIN32)
@@ -229,14 +230,22 @@ bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
   switch (event->type) {
   case SDL_EVENT_WINDOW_RESIZED:
   case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    Log.info("SDL surface event {}: {}x{}",
+             event->type == SDL_EVENT_WINDOW_RESIZED ? "WINDOW_RESIZED" : "WINDOW_PIXEL_SIZE_CHANGED",
+             event->window.data1, event->window.data2);
+    g_nativeResizePending.store(true, std::memory_order_release);
+    break;
   case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    Log.info("SDL surface event WINDOW_DISPLAY_SCALE_CHANGED");
     g_nativeResizePending.store(true, std::memory_order_release);
     break;
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_APPLE)
   case SDL_EVENT_WINDOW_MINIMIZED:
+    Log.info("SDL surface event WINDOW_MINIMIZED");
     g_backgrounded.store(true, std::memory_order_relaxed);
     break;
   case SDL_EVENT_WINDOW_RESTORED:
+    Log.info("SDL surface event WINDOW_RESTORED");
     g_backgrounded.store(false, std::memory_order_relaxed);
     break;
   // A phone app is killed, never shut down, so the pipelines compiled while playing are
@@ -668,7 +677,21 @@ bool native_window_size_matches(uint32_t width, uint32_t height) noexcept {
   return size.native_fb_width == width && size.native_fb_height == height;
 }
 
-void set_surface_ready(bool ready) noexcept { g_surfaceReady.store(ready, std::memory_order_release); }
+void set_surface_ready(bool ready) noexcept {
+  const bool prev = g_surfaceReady.exchange(ready, std::memory_order_acq_rel);
+  if (!ready) {
+    // The ANativeWindow is being destroyed: advance the generation so aurora recreates the
+    // VkSurfaceKHR on the next frame even if surfaceDestroyed -> surfaceCreated finishes while
+    // begin_frame is not running (for example during boot ShaderWait).
+    g_surfaceGeneration.fetch_add(1, std::memory_order_acq_rel);
+  }
+  if (prev != ready) {
+    Log.info("Android surface ready: {} (gen {})", ready ? "true" : "false",
+             g_surfaceGeneration.load(std::memory_order_acquire));
+  }
+}
+
+uint64_t surface_generation() noexcept { return g_surfaceGeneration.load(std::memory_order_acquire); }
 
 SurfaceLock::SurfaceLock() noexcept {
 #if defined(SDL_PLATFORM_ANDROID)
@@ -904,5 +927,17 @@ void set_background_input(bool value) { SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACK
 extern "C" JNIEXPORT void JNICALL Java_org_libsdl_app_SDLSurface_auroraNativeSetSurfaceReady(JNIEnv*, jclass,
                                                                                              jboolean ready) {
   aurora::window::set_surface_ready(ready == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_libsdl_app_SDLSurface_auroraNativeLogSurfaceEvent(JNIEnv* env, jclass,
+                                                                                             jstring message) {
+  if (env == nullptr || message == nullptr) {
+    return;
+  }
+  const char* chars = env->GetStringUTFChars(message, nullptr);
+  if (chars != nullptr) {
+    aurora::window::Log.info("Java {}", chars);
+    env->ReleaseStringUTFChars(message, chars);
+  }
 }
 #endif

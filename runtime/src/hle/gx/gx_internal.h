@@ -161,6 +161,8 @@ struct TexObjSlot : TexObjMeta {
     uint32_t indexedSize = 0;
     bool inIntervalIndex = false;
     bool pendingIntervalUpdate = false;
+    // Set after GXLoadTexObj completes validation + host sync; cleared on any mutation or dirty range.
+    bool validatedForLoad = false;
 };
 
 struct TlutObjMeta {
@@ -341,9 +343,20 @@ bool IsPaletteTexFormat(uint32_t fmt);
 bool IsKnownTlutFormat(uint32_t fmt);
 bool ValidateTlutData(uint32_t objAddr, const TlutObjMeta& meta);
 
+inline bool GxFastPathEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("RE4_GX_FAST_PATH");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
+
 TexObjMeta& GetTexObjMeta(uint32_t addr);
 TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr);
 bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta);
+TexObjSlot* TryGetValidatedTexObjSlotForFastLoad(uint32_t addr) noexcept;
+void MarkTexObjValidatedForLoad(uint32_t addr) noexcept;
+bool TexObjMetaEquals(const TexObjMeta& lhs, const TexObjMeta& rhs) noexcept;
 // GXInitTlutObj's metadata write (call with g_tlutObjMutex held); keeps the flush index in step.
 TlutObjMeta& SetTlutObjMeta(uint32_t addr, uint32_t dataAddr, uint32_t format, uint16_t entries);
 GXTexObj* GetHostTexObj(uint32_t addr);

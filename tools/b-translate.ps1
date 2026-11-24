@@ -29,6 +29,7 @@ try {
         'generated/base_translation_sources.bin', '--no-function-files', '--prune-stale', '--threads', '10')
     if ($env:RE4_KEEP_XER_SO -ne '1') { $trArgs += '--omit-xer-so' }
     if ($env:RE4_SPLIT_CR -eq '1') { $trArgs += '--split-cr' }
+    elseif ($env:RE4_STRICT_FPR_GUARD -ne '1') { $trArgs += '--elide-stack-preserved-fpr-mask' }
     Step 'translate' $trArgs
     # The mod manifest is optional for now; a failure here is skipped.
     try { Step 'manifest' @('emit-base-manifest', '--project', $project, '--out', 'build/base', '--functions-dir', 'generated/functions',

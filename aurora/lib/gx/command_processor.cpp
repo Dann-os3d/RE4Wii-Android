@@ -613,7 +613,37 @@ struct PendingDrawsFlush {
     }
   }
 };
-thread_local int t_statDepth = 0;  // only the outermost of nested process()/raw draws counts
+// Single-owner fast path on aarch64 avoids tlsdesc_resolver_dynamic on every fifo::process() when
+// RE4_LOG_FPS is active (beta builds enable it by default). RE4_TLS_FAST_OWNER=0 restores thread_local.
+struct ProcessStatThreadState {
+  int depth = 0;       // only the outermost of nested process()/raw draws counts
+  uint32_t calls = 0;
+  bool sampled = false;  // the current outermost call is being timed
+};
+static std::atomic<uintptr_t> g_statStateOwner{0};
+static ProcessStatThreadState g_statStateOwned{};
+
+static ProcessStatThreadState& GetProcessStatThreadState() noexcept {
+#if defined(__aarch64__)
+  const uintptr_t tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+  if (tp != 0) {
+    uintptr_t owner = g_statStateOwner.load(std::memory_order_relaxed);
+    if (owner == tp) {
+      return g_statStateOwned;
+    }
+    static const bool fastOwner = [] {
+      const char* v = std::getenv("RE4_TLS_FAST_OWNER");
+      return v == nullptr || v[0] != '0';
+    }();
+    if (owner == 0 && fastOwner &&
+        g_statStateOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
+      return g_statStateOwned;
+    }
+  }
+#endif
+  static thread_local ProcessStatThreadState fallback{};
+  return fallback;
+}
 // Timed on Windows always (the slow-frame log splits a frame into GX and the rest), elsewhere only
 // while the runtime logs frame times (RE4_LOG_FPS): two clock reads per outermost call add up on a
 // phone. Read at first use: on Android the runtime sets the variable from a property after startup.
@@ -654,19 +684,21 @@ static inline uint64_t stat_now_ns() {
 // phones (erratum 1188873) the kernel traps every counter read from user space, and timing each of the
 // ~10,000 calls a battle frame cost 13% of the game thread. Over a 2 s log window the estimate holds.
 constexpr uint32_t kStatSampleEvery = 16;
-thread_local uint32_t t_statCalls = 0;
-thread_local bool t_statSampled = false;  // the current outermost call is being timed
 
 struct ProcessTimer {
   uint64_t start = 0;
+  ProcessStatThreadState* st = nullptr;
   ProcessTimer() {
-    if (StatTiming() && t_statDepth++ == 0) {
-      t_statSampled = ++t_statCalls % kStatSampleEvery == 0;
-      if (t_statSampled) start = stat_now_ns();
+    if (StatTiming()) {
+      st = &GetProcessStatThreadState();
+      if (st->depth++ == 0) {
+        st->sampled = ++st->calls % kStatSampleEvery == 0;
+        if (st->sampled) start = stat_now_ns();
+      }
     }
   }
   ~ProcessTimer() {
-    if (StatTiming() && --t_statDepth == 0 && t_statSampled) {
+    if (st != nullptr && --st->depth == 0 && st->sampled) {
       const uint64_t elapsed = (stat_now_ns() - start) * kStatSampleEvery;
       g_statProcessTotalNanos.fetch_add(elapsed, std::memory_order_relaxed);
       g_statProcessNanos.fetch_add(elapsed,
@@ -698,7 +730,7 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
   ZoneScoped;
   ProcessTimer timer;
   // Everything decoded here mutates renderer state (GX state, the recorded command lists and the mapped staging buffers), so take the renderer GPU mutex once for the whole drain rather than once per draw command.
-  const bool timeLock = StatTiming() && t_statDepth == 1 && t_statSampled;
+  const bool timeLock = timer.st != nullptr && timer.st->depth == 1 && timer.st->sampled;
   const uint64_t lockStart = timeLock ? stat_now_ns() : 0;
   std::lock_guard gpuLock(aurora::renderer_gpu_mutex());
   PendingDrawsFlush drawsFlush;  // destroyed before gpuLock releases

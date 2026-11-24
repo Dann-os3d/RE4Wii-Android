@@ -581,6 +581,11 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
         // aux-out shadow.
         AxDspHle::JoinMixWorker();
 
+        static const bool s_clockOptOff = [] {
+            const char* v = std::getenv("RE4_CLOCK_OPT");
+            return v != nullptr && v[0] == '0';
+        }();
+        const bool timeTick = s_clockOptOff || VI_HLE_IdleTimingEnabled();
         if (!EnsureAudioBackend(sampleRate)) {
             std::lock_guard<std::mutex> lock(g_ai.mutex);
             if (!g_ai.loggedBackendFailure) {
@@ -588,10 +593,12 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
                 ReportAudioProblem("Audio", "audio backend unavailable; dropping samples");
             }
         } else {
-            const auto pushStart = std::chrono::steady_clock::now();
+            const auto pushStart = timeTick ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool pushed = PushAudioBlock(startAddr, length);
-            g_tickPushNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - pushStart).count()), std::memory_order_relaxed);
+            if (timeTick) {
+                g_tickPushNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - pushStart).count()), std::memory_order_relaxed);
+            }
             if (!pushed) {
                 std::lock_guard<std::mutex> lock(g_ai.mutex);
                 if (!g_ai.loggedAccessFailure) {
@@ -613,13 +620,15 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
                     ReportAudioProblem("Audio", "AI DMA callback not registered; skipping");
                 }
             } else {
-                const auto callbackStart = std::chrono::steady_clock::now();
+                const auto callbackStart = timeTick ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 Memory::TryWrite32(kAICallbackBusyAddr, 1);
                 InvokeIndirectCpu(callback, cpu);
                 Memory::TryWrite32(kAICallbackBusyAddr, 0);
                 AxDspHle::ServiceDeferredCallbacks();
-                g_tickCallbackNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - callbackStart).count()), std::memory_order_relaxed);
+                if (timeTick) {
+                    g_tickCallbackNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - callbackStart).count()), std::memory_order_relaxed);
+                }
             }
         }
         g_tickBlocks.fetch_add(1, std::memory_order_relaxed);

@@ -13,6 +13,7 @@
 #include "runtime_log.h"
 #include "hle/net/network.h"
 #include "generated/RuntimeConfig.h"
+#include "hle/guest_thread_state.h"
 #include "os_internal.h"
 
 extern "C" void func_8017F9F8(CpuContext* ctx);
@@ -29,11 +30,13 @@ namespace {
 //   0x14 = next
 constexpr uint32_t kAlarmPrevOffset = 0x10u;
 constexpr uint32_t kAlarmNextOffset = 0x14u;
-thread_local int g_alarmProcessDepth = 0;
+struct AlarmProcessDepthState { int depth = 0; };
+GuestThreadState<AlarmProcessDepthState> g_alarmProcessDepth;
 
 struct AlarmProcessScope {
-    AlarmProcessScope() { ++g_alarmProcessDepth; }
-    ~AlarmProcessScope() { --g_alarmProcessDepth; }
+    int& depth;
+    AlarmProcessScope() : depth(g_alarmProcessDepth.Get().depth) { ++depth; }
+    ~AlarmProcessScope() { --depth; }
 };
 
 // Translated code can leave r13 pointing somewhere else, and the alarm queue is
@@ -150,7 +153,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
         return false;
     }
 
-    if (g_alarmProcessDepth != 0) {
+    if (g_alarmProcessDepth.Get().depth != 0) {
         return false;
     }
 

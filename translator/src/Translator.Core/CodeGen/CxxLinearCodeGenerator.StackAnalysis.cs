@@ -535,4 +535,448 @@ public sealed partial class CxxLinearCodeGenerator
         var rightEnd = rightOffset + rightSize;
         return leftOffset < rightEnd && rightOffset < leftEnd;
     }
+
+    /// <summary>
+    /// Computes the bitmask of nonvolatile FPRs (f14..f31) that a function (leaf or non-leaf)
+    /// proves it preserves across its guest stack frame: saved at entry before first write to a
+    /// fixed r1-relative slot, never overwritten by another stack store, and restored from that
+    /// exact slot after the last call on every return path.
+    /// </summary>
+    private static uint StackPreservedNonvolatileFprMask(IrFunction func)
+    {
+        if (func.Blocks.Count == 0)
+            return 0;
+
+        var blockIndexByLabel = new Dictionary<string, int>(func.Blocks.Count, StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < func.Blocks.Count; i++)
+            blockIndexByLabel[func.Blocks[i].Label] = i;
+
+        if (!blockIndexByLabel.TryGetValue(func.EntryLabel, out var entryIdx))
+            return 0;
+
+        var returnBlocks = new List<(int BlockIndex, int ReturnIndex)>();
+        var preds = new List<int>[func.Blocks.Count];
+        for (var i = 0; i < func.Blocks.Count; i++)
+            preds[i] = new List<int>();
+
+        // Validate CFG exits (no unstructured indirect jumps) and collect predecessors/returns.
+        for (var bi = 0; bi < func.Blocks.Count; bi++)
+        {
+            var block = func.Blocks[bi];
+            var terminated = false;
+            for (var ii = 0; ii < block.Instructions.Count; ii++)
+            {
+                switch (block.Instructions[ii])
+                {
+                    case IrIndirectJump:
+                        return 0;
+                    case IrReturn:
+                        returnBlocks.Add((bi, ii));
+                        terminated = true;
+                        break;
+                    case IrJump jmp:
+                        if (blockIndexByLabel.TryGetValue(jmp.TargetLabel, out var jt))
+                            preds[jt].Add(bi);
+                        terminated = true;
+                        break;
+                    case IrBranch br:
+                        if (blockIndexByLabel.TryGetValue(br.TrueLabel, out var tt))
+                            preds[tt].Add(bi);
+                        if (blockIndexByLabel.TryGetValue(br.FalseLabel, out var ft))
+                            preds[ft].Add(bi);
+                        terminated = true;
+                        break;
+                    case IrJumpTable jtTbl:
+                        foreach (var jtCase in jtTbl.Cases)
+                        {
+                            if (blockIndexByLabel.TryGetValue(jtCase.TargetLabel, out var ti))
+                                preds[ti].Add(bi);
+                        }
+                        terminated = true;
+                        break;
+                }
+            }
+            if (!terminated)
+            {
+                if (bi + 1 >= func.Blocks.Count)
+                    return 0;
+                preds[bi + 1].Add(bi);
+            }
+        }
+
+        if (returnBlocks.Count == 0)
+            return 0;
+
+        // Walk the unconditional entry prologue chain (stops at first branch, call, return, or cycle).
+        var prologueBlocks = new List<int>();
+        var prologueVisited = new HashSet<int>();
+        var cur = entryIdx;
+        while (prologueVisited.Add(cur))
+        {
+            prologueBlocks.Add(cur);
+            var block = func.Blocks[cur];
+            var next = -1;
+            var hitBarrier = false;
+            foreach (var insn in block.Instructions)
+            {
+                if (insn is IrBranch or IrJumpTable or IrReturn or IrIndirectCall)
+                {
+                    hitBarrier = true;
+                    break;
+                }
+                if (insn is IrCall call && !string.Equals(call.Target, "PPC_PsqSt", StringComparison.Ordinal))
+                {
+                    hitBarrier = true;
+                    break;
+                }
+                if (insn is IrJump jmp)
+                {
+                    if (blockIndexByLabel.TryGetValue(jmp.TargetLabel, out var jt))
+                        next = jt;
+                    hitBarrier = true;
+                    break;
+                }
+            }
+            if (!hitBarrier && cur + 1 < func.Blocks.Count)
+                next = cur + 1;
+            if (next < 0)
+                break;
+            cur = next;
+        }
+
+        // Verify r1 frame discipline: at most one constant r1 frame decrement in the entry prologue,
+        // and any other r1 definition must be a constant restore in a return block after all loads.
+        string? entryR1Name = null;
+        string? frameR1Name = null;
+        int frameDelta = 0;
+        var epilogueR1Defs = new HashSet<InstructionKey>();
+        foreach (var (rbi, rii) in returnBlocks)
+        {
+            var rblock = func.Blocks[rbi];
+            for (var ii = rii - 1; ii >= 0; ii--)
+            {
+                var insn = rblock.Instructions[ii];
+                if (insn is IrLoad or IrCall or IrIndirectCall)
+                    break;
+                if (insn is IrBinary bin &&
+                    GetRegisterBaseName(bin.Destination).Equals("r1", StringComparison.OrdinalIgnoreCase))
+                {
+                    epilogueR1Defs.Add(new InstructionKey(rblock.Label, ii));
+                }
+            }
+        }
+
+        var prologueBlockSet = new HashSet<int>(prologueBlocks);
+        for (var bi = 0; bi < func.Blocks.Count; bi++)
+        {
+            var block = func.Blocks[bi];
+            for (var ii = 0; ii < block.Instructions.Count; ii++)
+            {
+                var insn = block.Instructions[ii];
+                var definesR1 = false;
+                foreach (var def in IrRegisterDataFlow.Definitions(insn))
+                {
+                    if (GetRegisterBaseName(def).Equals("r1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        definesR1 = true;
+                        break;
+                    }
+                }
+                if (!definesR1)
+                    continue;
+
+                if (epilogueR1Defs.Contains(new InstructionKey(block.Label, ii)))
+                    continue;
+
+                if (prologueBlockSet.Contains(bi) &&
+                    frameR1Name is null &&
+                    insn is IrBinary bin &&
+                    bin.Left.Kind == "register" &&
+                    bin.Left.RegisterName is { } srcR1 &&
+                    GetRegisterBaseName(srcR1).Equals("r1", StringComparison.OrdinalIgnoreCase) &&
+                    TryGetIntConstant(bin.Right, out var deltaConst) &&
+                    bin.Op is "add" or "sub")
+                {
+                    var signedDelta = bin.Op == "add" ? deltaConst : -deltaConst;
+                    if (signedDelta <= 0)
+                    {
+                        entryR1Name = srcR1;
+                        frameR1Name = bin.Destination;
+                        frameDelta = signedDelta;
+                        continue;
+                    }
+                }
+
+                // Dynamic or non-standard stack pointer modification: stay conservative.
+                return 0;
+            }
+        }
+
+        // Build exact frame-relative offsets for SSA names derived from entryR1 / frameR1.
+        var regOffsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (frameR1Name is not null && entryR1Name is not null)
+        {
+            regOffsets[frameR1Name] = 0;
+            regOffsets[entryR1Name] = -frameDelta;
+        }
+        else
+        {
+            regOffsets["r1"] = 0;
+            regOffsets["r1_0"] = 0;
+        }
+
+        bool TryResolveReg(string? reg, out int off)
+        {
+            if (string.IsNullOrWhiteSpace(reg))
+            {
+                off = 0;
+                return false;
+            }
+            if (regOffsets.TryGetValue(reg, out off))
+                return true;
+            if (frameR1Name is null && GetRegisterBaseName(reg).Equals("r1", StringComparison.OrdinalIgnoreCase))
+            {
+                off = 0;
+                return true;
+            }
+            return false;
+        }
+
+        bool TryResolveAddr(IrAddress addr, out int off)
+        {
+            if (TryResolveReg(addr.Base, out var b))
+            {
+                off = checked(b + addr.Offset);
+                return true;
+            }
+            off = 0;
+            return false;
+        }
+
+        bool TryResolveVal(IrValue val, out int off)
+        {
+            if (val.Kind == "register" && TryResolveReg(val.RegisterName, out off))
+                return true;
+            off = 0;
+            return false;
+        }
+
+        foreach (var block in func.Blocks)
+        {
+            foreach (var insn in block.Instructions)
+            {
+                if (insn is IrAssign assign &&
+                    !epilogueR1Defs.Contains(default) &&
+                    !GetRegisterBaseName(assign.Destination).Equals("r1", StringComparison.OrdinalIgnoreCase) &&
+                    TryResolveVal(assign.Value, out var aOff))
+                {
+                    regOffsets[assign.Destination] = aOff;
+                }
+                else if (insn is IrBinary bin &&
+                    !GetRegisterBaseName(bin.Destination).Equals("r1", StringComparison.OrdinalIgnoreCase) &&
+                    TryResolveVal(bin.Left, out var bOff) &&
+                    TryGetIntConstant(bin.Right, out var c) &&
+                    bin.Op is "add" or "sub")
+                {
+                    regOffsets[bin.Destination] = checked(bin.Op == "add" ? bOff + c : bOff - c);
+                }
+            }
+        }
+
+        // Collect entry-prologue saves (before first write to each nonvolatile FPR, before any call/branch).
+        var savedSlots = new Dictionary<int, (int Offset, InstructionKey StoreKey)>();
+        var pairedSaved = new Dictionary<int, InstructionKey>();
+        var definedBeforeSave = new HashSet<int>();
+        foreach (var bi in prologueBlocks)
+        {
+            var block = func.Blocks[bi];
+            var stopBlock = false;
+            for (var ii = 0; ii < block.Instructions.Count; ii++)
+            {
+                var insn = block.Instructions[ii];
+                if (insn is IrBranch or IrJumpTable or IrReturn or IrIndirectCall)
+                {
+                    stopBlock = true;
+                    break;
+                }
+                if (insn is IrCall call)
+                {
+                    if (string.Equals(call.Target, "PPC_PsqSt", StringComparison.Ordinal) &&
+                        call.Arguments.Count >= 4 &&
+                        TryResolveVal(call.Arguments[0], out var psqOff) &&
+                        call.Arguments[1].Kind == "register" &&
+                        TryParseNonvolatileFpr(call.Arguments[1].RegisterName, out var psqFpr) &&
+                        TryGetIntConstant(call.Arguments[2], out var w) && w == 0 &&
+                        TryGetIntConstant(call.Arguments[3], out var q) && q == 0 &&
+                        savedSlots.TryGetValue(psqFpr, out var scalarSave) &&
+                        psqOff == scalarSave.Offset + 8 &&
+                        !definedBeforeSave.Contains(psqFpr))
+                    {
+                        pairedSaved[psqFpr] = new InstructionKey(block.Label, ii);
+                        continue;
+                    }
+                    stopBlock = true;
+                    break;
+                }
+                if (insn is IrStore store &&
+                    store.SizeBytes == 8 &&
+                    store.Source.Kind == "register" &&
+                    TryParseNonvolatileFpr(store.Source.RegisterName, out var fpr) &&
+                    !definedBeforeSave.Contains(fpr) &&
+                    !savedSlots.ContainsKey(fpr) &&
+                    TryResolveAddr(store.Address, out var off))
+                {
+                    savedSlots[fpr] = (off, new InstructionKey(block.Label, ii));
+                }
+                foreach (var def in IrRegisterDataFlow.Definitions(insn))
+                {
+                    if (TryParseNonvolatileFpr(def, out var defFpr))
+                        definedBeforeSave.Add(defFpr);
+                }
+            }
+            if (stopBlock)
+                break;
+        }
+
+        if (savedSlots.Count == 0)
+            return 0;
+
+        // Collect all stack writes across the whole function to reject overlapping stores into saved slots.
+        var stackWrites = new List<(InstructionKey Key, int Offset, int Size)>();
+        foreach (var block in func.Blocks)
+        {
+            for (var ii = 0; ii < block.Instructions.Count; ii++)
+            {
+                var key = new InstructionKey(block.Label, ii);
+                switch (block.Instructions[ii])
+                {
+                    case IrStore st when TryResolveAddr(st.Address, out var sOff):
+                        stackWrites.Add((key, sOff, st.SizeBytes));
+                        break;
+                    case IrCall c when string.Equals(c.Target, "PPC_PsqSt", StringComparison.Ordinal) &&
+                                       c.Arguments.Count >= 3 &&
+                                       TryResolveVal(c.Arguments[0], out var pOff):
+                        var pSize = TryGetIntConstant(c.Arguments[2], out var pw) && pw == 1 ? 4 : 8;
+                        stackWrites.Add((key, pOff, pSize));
+                        break;
+                }
+            }
+        }
+
+        // Remove any candidate whose saved slot is written anywhere else in the function.
+        var candidates = new Dictionary<int, (int Offset, bool HasPaired)>();
+        foreach (var (fpr, (offset, storeKey)) in savedSlots)
+        {
+            var hasPaired = pairedSaved.TryGetValue(fpr, out var psqKey);
+            var size = hasPaired ? 16 : 8;
+            var overlapped = false;
+            foreach (var (wKey, wOff, wSize) in stackWrites)
+            {
+                if (wKey == storeKey || (hasPaired && wKey == psqKey))
+                    continue;
+                if (RangesOverlap(offset, size, wOff, wSize))
+                {
+                    overlapped = true;
+                    break;
+                }
+            }
+            if (!overlapped)
+                candidates[fpr] = (offset, hasPaired);
+        }
+
+        if (candidates.Count == 0)
+            return 0;
+
+        // Every return path must restore each candidate FPR from its exact saved slot after the last call.
+        uint preservedMask = 0;
+        foreach (var (fpr, (offset, hasPaired)) in candidates)
+        {
+            var restoredOnAllReturns = true;
+            foreach (var (rbi, rii) in returnBlocks)
+            {
+                var foundScalarLoad = false;
+                var foundPsqLoad = !hasPaired;
+                var clobbered = false;
+                var visitedBack = new HashSet<int>();
+                var bIdx = rbi;
+                var startInsn = rii - 1;
+
+                while (visitedBack.Add(bIdx))
+                {
+                    var block = func.Blocks[bIdx];
+                    for (var ii = startInsn; ii >= 0; ii--)
+                    {
+                        var insn = block.Instructions[ii];
+                        if (insn is IrIndirectCall)
+                        {
+                            clobbered = true;
+                            break;
+                        }
+                        if (insn is IrCall call)
+                        {
+                            if (hasPaired && foundScalarLoad && !foundPsqLoad &&
+                                string.Equals(call.Target, "PPC_PsqL", StringComparison.Ordinal) &&
+                                call.Arguments.Count >= 3 &&
+                                TryParseNonvolatileFpr(call.Destination, out var pf) && pf == fpr &&
+                                TryResolveVal(call.Arguments[0], out var pOff) && pOff == offset + 8 &&
+                                TryGetIntConstant(call.Arguments[1], out var pw) && pw == 0 &&
+                                TryGetIntConstant(call.Arguments[2], out var pq) && pq == 0)
+                            {
+                                foundPsqLoad = true;
+                                break;
+                            }
+                            clobbered = true;
+                            break;
+                        }
+                        if (!foundScalarLoad &&
+                            insn is IrLoad ld &&
+                            ld.SizeBytes == 8 &&
+                            TryParseNonvolatileFpr(ld.Destination, out var lf) && lf == fpr &&
+                            TryResolveAddr(ld.Address, out var lOff) && lOff == offset)
+                        {
+                            foundScalarLoad = true;
+                            if (foundPsqLoad)
+                                break;
+                            continue;
+                        }
+                        foreach (var def in IrRegisterDataFlow.Definitions(insn))
+                        {
+                            if (TryParseNonvolatileFpr(def, out var df) && df == fpr)
+                            {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                        if (clobbered)
+                            break;
+                    }
+
+                    if ((foundScalarLoad && foundPsqLoad) || clobbered)
+                        break;
+
+                    // Continue walking backwards into a unique unconditional predecessor if needed.
+                    if (preds[bIdx].Count != 1)
+                        break;
+                    var predIdx = preds[bIdx][0];
+                    var predBlock = func.Blocks[predIdx];
+                    var hasCondBranch = predBlock.Instructions.Any(static i => i is IrBranch or IrJumpTable);
+                    if (hasCondBranch)
+                        break;
+                    bIdx = predIdx;
+                    startInsn = predBlock.Instructions.Count - 1;
+                }
+
+                if (!(foundScalarLoad && foundPsqLoad) || clobbered)
+                {
+                    restoredOnAllReturns = false;
+                    break;
+                }
+            }
+
+            if (restoredOnAllReturns)
+                preservedMask |= 1u << fpr;
+        }
+
+        return preservedMask;
+    }
 }

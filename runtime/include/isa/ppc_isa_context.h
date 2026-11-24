@@ -76,6 +76,17 @@ inline uintptr_t HostThreadPointer() noexcept
 #endif
 }
 
+// Kill switch for single-owner HostThreadPointer() TLS fast paths (RE4_TLS_FAST_OWNER=0 restores
+// pure thread_local access). Checked only once on first owner claim, so zero cost on the hot path.
+inline bool MkwTlsFastOwnerEnabled() noexcept
+{
+    static const bool enabled = [] {
+        const char* v = std::getenv("RE4_TLS_FAST_OWNER");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
+
 // Moves the ambient mark from one context to the next on this thread. A context is marked with this
 // thread only while it is this thread's g_currentCpuContext, so a match below is always right; a miss
 // (another thread used the context since) falls back to the TLS read.

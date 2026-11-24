@@ -170,7 +170,19 @@ public final class GameActivity extends SDLActivity
      */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        org.libsdl.app.SDLSurface.auroraLogSurfaceEvent("setOrientationBis: w=" + w + " h=" + h
+                + " resizable=" + resizable + " hint=" + hint);
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        final int rot = getWindowManager() != null && getWindowManager().getDefaultDisplay() != null
+                ? getWindowManager().getDefaultDisplay().getRotation() : -1;
+        org.libsdl.app.SDLSurface.auroraLogSurfaceEvent("onConfigurationChanged: orientation="
+                + newConfig.orientation + " dp=" + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp
+                + " rot=" + rot);
     }
 
     private static void notePrepareError(StringBuilder errors, String step, Exception e) {

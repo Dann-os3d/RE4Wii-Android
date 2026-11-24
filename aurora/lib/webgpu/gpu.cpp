@@ -869,26 +869,71 @@ static wgpu::BackendType to_wgpu_backend(AuroraBackend backend) {
   }
 }
 
+static const void* g_surfaceNativeHandle = nullptr;
+
 static bool create_surface() {
+  if (!window::is_presentable()) {
+    release_surface();
+    Log.warn("Deferring surface creation: window is not presentable");
+    return false;
+  }
   SDL_Window* window = window::get_sdl_window();
   if (window == nullptr) {
+    release_surface();
     Log.error("Failed to create surface: no window");
     return false;
   }
   const auto chainedDescriptor = utils::SetupWindowAndGetSurfaceDescriptor(window);
   if (!chainedDescriptor) {
-    Log.error("Failed to create surface descriptor for current window");
+    release_surface();
+    Log.warn("Deferring surface creation: current SDL window has no native surface handle");
     return false;
   }
-  const wgpu::SurfaceDescriptor surfaceDescriptor{
-      .nextInChain = chainedDescriptor.get(),
-      .label = "Surface",
-  };
-  release_surface();
-  g_surface = g_instance.CreateSurface(&surfaceDescriptor);
-  if (!g_surface) {
-    Log.error("Failed to create surface");
-    return false;
+  const void* nativeHandle = nullptr;
+#if defined(SDL_PLATFORM_ANDROID)
+  nativeHandle = static_cast<const wgpu::SurfaceSourceAndroidNativeWindow*>(chainedDescriptor.get())->window;
+#elif defined(SDL_PLATFORM_WIN32)
+  nativeHandle = static_cast<const wgpu::SurfaceSourceWindowsHWND*>(chainedDescriptor.get())->hwnd;
+#endif
+  const auto size = window::get_window_size();
+  // On Dawn Vulkan, recreating a second wgpu::Surface for an unchanged native window handle
+  // fails vkCreateSwapchainKHR with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR; when the native window
+  // handle has not changed, unconfigure+reconfigure the existing wgpu::Surface so Dawn passes
+  // oldSwapchain cleanly. On Aurora's Vulkan backend (vk_webgpu.cpp) or whenever the native
+  // handle changed (Android SurfaceView replaced), destroy the old swapchain + VkSurfaceKHR
+  // first and create a brand-new surface.
+  const bool reuseDawnSurface =
+      !vulkan_backend_active() && g_surface && nativeHandle != nullptr && nativeHandle == g_surfaceNativeHandle;
+  if (reuseDawnSurface) {
+    Log.info("Reconfiguring existing Dawn surface (same nativeWindow={} window={}x{} pixel={}x{} gen={})",
+             nativeHandle, size.width, size.height, size.native_fb_width, size.native_fb_height,
+             window::surface_generation());
+  } else {
+    release_surface();
+    Log.info("Creating surface: nativeWindow={} window={}x{} pixel={}x{} gen={}", nativeHandle, size.width,
+             size.height, size.native_fb_width, size.native_fb_height, window::surface_generation());
+    const wgpu::SurfaceDescriptor surfaceDescriptor{
+        .nextInChain = chainedDescriptor.get(),
+        .label = "Surface",
+    };
+    g_surface = g_instance.CreateSurface(&surfaceDescriptor);
+    if (!g_surface) {
+      Log.error("Failed to create surface for nativeWindow={}", nativeHandle);
+      return false;
+    }
+    g_surfaceNativeHandle = nativeHandle;
+  }
+  if (g_adapter) {
+    wgpu::SurfaceCapabilities caps{};
+    const wgpu::Status capStatus = g_surface.GetCapabilities(g_adapter, &caps);
+    if (capStatus != wgpu::Status::Success || caps.formatCount == 0 || caps.presentModeCount == 0) {
+      Log.warn("Recreated surface capabilities query failed (status {}, formats {}, modes {})",
+               magic_enum::enum_name(capStatus), caps.formatCount, caps.presentModeCount);
+      release_surface();
+      return false;
+    }
+    g_surfaceCapabilities = std::move(caps);
+    g_graphicsConfig.surfaceConfiguration.presentMode = best_present_mode();
   }
   return true;
 }
@@ -1488,16 +1533,43 @@ void shutdown() {
 }
 
 void release_surface() noexcept {
-  const bool hadSurface = static_cast<bool>(g_surface);
-  if (g_surface) {
-    g_surface.Unconfigure();
+  g_surfaceNativeHandle = nullptr;
+  if (!g_surface) {
+    return;
   }
-  g_surface = {};
-  if (hadSurface && g_instance && g_device && g_queue) {
+  const auto flushGpu = []() {
+    if (!g_instance || !g_device || !g_queue) {
+      return;
+    }
+    if (!vulkan_backend_active()) {
+      const wgpu::BufferDescriptor srcDesc{
+          .label = "Surface release src",
+          .usage = wgpu::BufferUsage::CopySrc,
+          .size = 4,
+      };
+      const wgpu::BufferDescriptor dstDesc{
+          .label = "Surface release dst",
+          .usage = wgpu::BufferUsage::CopyDst,
+          .size = 4,
+      };
+      const wgpu::Buffer src = g_device.CreateBuffer(&srcDesc);
+      const wgpu::Buffer dst = g_device.CreateBuffer(&dstDesc);
+      const wgpu::CommandEncoder encoder = g_device.CreateCommandEncoder();
+      encoder.CopyBufferToBuffer(src, 0, dst, 0, 4);
+      const wgpu::CommandBuffer cmd = encoder.Finish();
+      g_queue.Submit(1, &cmd);
+    }
     const auto future = g_queue.OnSubmittedWorkDone(
         wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
     g_instance.WaitAny(future, 1000000000);
-  }
+    if (!vulkan_backend_active()) {
+      wgpuDeviceTick(g_device.Get());
+    }
+    g_instance.ProcessEvents();
+  };
+  g_surface.Unconfigure();
+  flushGpu();
+  g_surface = {};
 }
 
 bool refresh_surface(bool recreate) {
@@ -1522,15 +1594,22 @@ bool refresh_surface(bool recreate) {
     native_width = size.native_fb_width;
     native_height = size.native_fb_height;
   }
-  if (width != 0 && height != 0) {
-    resize_swapchain(width, height, native_width, native_height, true);
+  if (width == 0 || height == 0 || native_width == 0 || native_height == 0) {
+    Log.warn("Deferring surface configure: zero window size {}x{} (native {}x{})", width, height, native_width,
+             native_height);
+    return false;
   }
+  resize_swapchain(width, height, native_width, native_height, true);
   return true;
 }
 
 void request_vsync(bool enabled) noexcept {
   if (!g_initialized.load(std::memory_order_acquire)) {
     g_vsyncEnabled.store(enabled, std::memory_order_release);  // the first configuration picks it up
+    return;
+  }
+  if (g_vsyncRequest.load(std::memory_order_acquire) < 0 &&
+      g_vsyncEnabled.load(std::memory_order_acquire) == enabled) {
     return;
   }
   g_vsyncRequest.store(enabled ? 1 : 0, std::memory_order_release);
@@ -1546,7 +1625,7 @@ bool take_vsync_change() noexcept {
     return false;
   }
   g_vsyncEnabled.store(request == 1, std::memory_order_release);
-  if (!g_surface || !g_device) {
+  if (!g_device) {
     return false;
   }
   const auto mode = best_present_mode();
@@ -1555,7 +1634,7 @@ bool take_vsync_change() noexcept {
   }
   Log.info("Present mode {} (V-Sync {})", magic_enum::enum_name(mode), request == 1 ? "on" : "off");
   g_graphicsConfig.surfaceConfiguration.presentMode = mode;
-  return true;
+  return static_cast<bool>(g_surface);
 }
 
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, uint32_t native_height, bool force) {
@@ -1609,10 +1688,15 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, ui
     g_graphicsConfig.surfaceConfiguration.height = native_height;
     auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
     surfaceConfiguration.device = g_device;
-    // Only the swapchain is narrower; the present pass keeps the native size and the right edge clips.
-    if (g_alignSwapchainWidth32 && surfaceConfiguration.width >= 64) {
+    // Dawn has no pre-rotation; align its swapchain width to 32 for PowerVR. Aurora's Vulkan
+    // backend aligns extent.width after swapping axes for pre-rotation (vk_webgpu.cpp).
+    if (!vulkan_backend_active() && g_alignSwapchainWidth32 && surfaceConfiguration.width >= 64) {
       surfaceConfiguration.width &= ~31u;
     }
+    Log.info("Configuring surface: native={}x{} config={}x{} presentMode={} format={} force={}", native_width,
+             native_height, surfaceConfiguration.width, surfaceConfiguration.height,
+             magic_enum::enum_name(surfaceConfiguration.presentMode),
+             magic_enum::enum_name(surfaceConfiguration.format), force);
     g_surface.Configure(&surfaceConfiguration);
   }
   if (!sizeChanged) {

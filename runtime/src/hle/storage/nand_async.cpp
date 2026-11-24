@@ -55,7 +55,10 @@ static void DispatchNandCallback(CpuContext* cpu, uint32_t callbackPtr, int32_t 
 // load per Mii as its own completion callback, and a database fattened by online play
 // nested hundreds of frames deep and crashed at boot. Hardware is iterative via the IPC
 // interrupt, so a nested drain refuses here and the outermost loop dispatches the queue flat.
-static thread_local int g_nandCallbackDrainDepth = 0;
+#include "hle/guest_thread_state.h"
+
+struct NandDrainDepthState { int depth = 0; };
+static GuestThreadState<NandDrainDepthState> g_nandCallbackDrainDepth;
 
 bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess);
 
@@ -69,7 +72,7 @@ static void InvokeNandCallback(uint32_t callbackPtr, int32_t result, uint32_t co
         g_pendingNandCallbacks.push_back({callbackPtr, result, commandBlock});
     }
 
-    if (g_nandCallbackDrainDepth == 0) {
+    if (g_nandCallbackDrainDepth.Get().depth == 0) {
         NandProcessPendingCallbacks(nullptr, 64);
     }
 }
@@ -82,13 +85,15 @@ bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess) {
     if (maxToProcess <= 0) {
         return false;
     }
-    if (g_nandCallbackDrainDepth != 0) {
+    int& drainDepth = g_nandCallbackDrainDepth.Get().depth;
+    if (drainDepth != 0) {
         return false;
     }
     struct DrainScope {
-        DrainScope() { ++g_nandCallbackDrainDepth; }
-        ~DrainScope() { --g_nandCallbackDrainDepth; }
-    } drainScope;
+        int& depth;
+        explicit DrainScope(int& d) : depth(d) { ++depth; }
+        ~DrainScope() { --depth; }
+    } drainScope(drainDepth);
 
     // Host-side NAND work finishes immediately. Drain a generous chunk of the guest
     // callback queue in one pump so multi-step chains (open -> read -> close -> user cb)

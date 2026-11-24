@@ -72,8 +72,12 @@ void ServicePendingInterruptsOnEnable()
         return;
     }
     // Battles call OSRestoreInterrupts tens of thousands of times a frame; a clock read on each was
-    // several percent of the frame on a phone. A polling loop still reaches the clock within 16 calls.
-    if ((++st.calls & 15u) != 0) {
+    // several percent of the frame on a phone. A polling loop still reaches the clock within 64 calls.
+    static const uint32_t kStrideMask = [] {
+        const char* v = std::getenv("RE4_CLOCK_OPT");
+        return (v != nullptr && v[0] == '0') ? 15u : 63u;
+    }();
+    if ((++st.calls & kStrideMask) != 0) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();

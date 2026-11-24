@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <sstream>
@@ -291,6 +292,7 @@ struct KnownNativeCpuCall {
 template <uint32_t Target>
 struct KnownTypedNativeCpuCall {
     static constexpr bool kAvailable = false;
+    static constexpr bool kPreservesNonvolatileGprs = false;
 };
 
 #include "native_cpu_calls.inc"
@@ -315,7 +317,8 @@ struct IndirectResolvedDispatchMemoTable {
 };
 inline std::atomic<uintptr_t> g_indirectResolvedDispatchOwner{0};
 inline IndirectResolvedDispatchMemoTable g_indirectResolvedDispatchOwned{};
-inline thread_local IndirectResolvedDispatchMemoTable g_indirectResolvedDispatchFallback{};
+// Heap-allocated lazily so the 8 KiB fallback table stays out of PT_TLS (.tbss) on every thread.
+inline thread_local std::unique_ptr<IndirectResolvedDispatchMemoTable> g_indirectResolvedDispatchFallback{};
 
 inline IndirectResolvedDispatchMemoEntry* IndirectResolvedDispatchMemo() noexcept {
 #if defined(__aarch64__)
@@ -325,13 +328,16 @@ inline IndirectResolvedDispatchMemoEntry* IndirectResolvedDispatchMemo() noexcep
         if (owner == tp) {
             return g_indirectResolvedDispatchOwned.entries;
         }
-        if (owner == 0 &&
+        if (owner == 0 && MkwTlsFastOwnerEnabled() &&
             g_indirectResolvedDispatchOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
             return g_indirectResolvedDispatchOwned.entries;
         }
     }
 #endif
-    return g_indirectResolvedDispatchFallback.entries;
+    if (!g_indirectResolvedDispatchFallback) {
+        g_indirectResolvedDispatchFallback = std::make_unique<IndirectResolvedDispatchMemoTable>();
+    }
+    return g_indirectResolvedDispatchFallback->entries;
 }
 
 struct IndirectRawDispatchMemoEntry {
@@ -344,7 +350,7 @@ struct IndirectRawDispatchMemoTable {
 };
 inline std::atomic<uintptr_t> g_indirectRawDispatchOwner{0};
 inline IndirectRawDispatchMemoTable g_indirectRawDispatchOwned{};
-inline thread_local IndirectRawDispatchMemoTable g_indirectRawDispatchFallback{};
+inline thread_local std::unique_ptr<IndirectRawDispatchMemoTable> g_indirectRawDispatchFallback{};
 
 inline IndirectRawDispatchMemoEntry* IndirectRawDispatchMemo() noexcept {
 #if defined(__aarch64__)
@@ -354,13 +360,16 @@ inline IndirectRawDispatchMemoEntry* IndirectRawDispatchMemo() noexcept {
         if (owner == tp) {
             return g_indirectRawDispatchOwned.entries;
         }
-        if (owner == 0 &&
+        if (owner == 0 && MkwTlsFastOwnerEnabled() &&
             g_indirectRawDispatchOwner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
             return g_indirectRawDispatchOwned.entries;
         }
     }
 #endif
-    return g_indirectRawDispatchFallback.entries;
+    if (!g_indirectRawDispatchFallback) {
+        g_indirectRawDispatchFallback = std::make_unique<IndirectRawDispatchMemoTable>();
+    }
+    return g_indirectRawDispatchFallback->entries;
 }
 
 class TranslatedFunctionRegistry {
@@ -624,12 +633,21 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
     }
 
     if constexpr (KnownTypedNativeCpuCall<Target>::kAvailable) {
-        PpcNonvolatileGprGuard gprGuard(cpu);
-        if (!IsCurrentCpuContext(cpu)) {
-            CpuContextScope scope(cpu);
-            KnownTypedNativeCpuCall<Target>::Invoke(cpu);
+        if constexpr (KnownTypedNativeCpuCall<Target>::kPreservesNonvolatileGprs) {
+            if (!IsCurrentCpuContext(cpu)) {
+                CpuContextScope scope(cpu);
+                KnownTypedNativeCpuCall<Target>::Invoke(cpu);
+            } else {
+                KnownTypedNativeCpuCall<Target>::Invoke(cpu);
+            }
         } else {
-            KnownTypedNativeCpuCall<Target>::Invoke(cpu);
+            PpcNonvolatileGprGuard gprGuard(cpu);
+            if (!IsCurrentCpuContext(cpu)) {
+                CpuContextScope scope(cpu);
+                KnownTypedNativeCpuCall<Target>::Invoke(cpu);
+            } else {
+                KnownTypedNativeCpuCall<Target>::Invoke(cpu);
+            }
         }
         return;
     }

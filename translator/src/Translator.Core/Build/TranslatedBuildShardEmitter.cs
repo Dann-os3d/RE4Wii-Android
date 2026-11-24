@@ -244,6 +244,7 @@ public static partial class TranslatedBuildShardEmitter
 
         var extraRetroSources = ReadRetroExtraSources(options.RetroCppDirectory, modRecords);
         var cmakeManifestPath = Path.Combine(outputRoot, "shards.cmake");
+        WriteTranslationModeHeader(Path.Combine(outputRoot, "translation_mode.h"), metadata.SplitCr);
         WriteCMakeManifest(
             cmakeManifestPath,
             outputRoot,
@@ -1074,6 +1075,20 @@ public static partial class TranslatedBuildShardEmitter
         AppendCMakeList(output, "MKW_RETRO_REGISTRATION_SOURCES", rrRegistration);
         AppendCMakeList(output, "MKW_RETRO_EXTRA_SOURCES", retroExtras);
         output.AppendLine($"set(MKW_HAVE_RETRO_REWIND_SHARDS {(modCount > 0 ? "ON" : "OFF")})");
+        WriteIfChanged(path, output.ToString());
+    }
+
+    private static void WriteTranslationModeHeader(string path, bool splitCr)
+    {
+        var label = splitCr ? "T2 (split CR)" : "T1 (packed CR)";
+        var output = new StringBuilder();
+        output.AppendLine("// Translator-owned translation mode marker; do not edit.");
+        output.AppendLine("#pragma once");
+        output.AppendLine();
+        output.AppendLine("namespace RuntimeConfig {");
+        output.AppendLine($"inline constexpr bool kSplitCr = {Bool(splitCr)};");
+        output.AppendLine($"inline constexpr const char* kTranslationModeLabel = \"{label}\";");
+        output.AppendLine("} // namespace RuntimeConfig");
         WriteIfChanged(path, output.ToString());
     }
 

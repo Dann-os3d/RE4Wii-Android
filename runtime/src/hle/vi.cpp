@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
@@ -517,14 +518,40 @@ std::chrono::microseconds IntervalForFormat(uint32_t tvFormat) {
 // presenter spin window). Larger windows burn a core for no visible gain.
 constexpr std::chrono::microseconds kFinalSpinWindow{500};
 
+inline bool ViClockOptEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("RE4_CLOCK_OPT");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
+
+inline std::chrono::microseconds RetraceSpinBudget(std::chrono::microseconds requested) noexcept {
+    static const int s_spinOverrideUs = [] {
+        const char* v = std::getenv("RE4_RETRACE_SPIN_US");
+        if (v != nullptr && v[0] != '\0') {
+            return std::max(0, std::atoi(v));
+        }
+        // Android keeps the full requested spin because spin 0 skipped frames on Redmi
+        // (18/40 vs 2/38 10 s windows); RE4_RETRACE_SPIN_US=0 turns it off for A/B tests.
+        return -1;
+    }();
+    if (s_spinOverrideUs >= 0) {
+        return std::min(requested, std::chrono::microseconds(s_spinOverrideUs));
+    }
+    return requested;
+}
+
 void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false,
                          std::chrono::microseconds spinWindow = 750us) {
     const auto now = Clock::now();
     if (now >= deadline) {
         return;
     }
+    const auto effectiveSpin = finishWithSpin ? RetraceSpinBudget(spinWindow) : std::chrono::microseconds{0};
+    const bool doSpin = finishWithSpin && effectiveSpin.count() > 0;
     const auto timerDeadline =
-        finishWithSpin && deadline - now > spinWindow ? deadline - spinWindow : deadline;
+        doSpin && deadline - now > effectiveSpin ? deadline - effectiveSpin : deadline;
 #if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -546,13 +573,27 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
         due.QuadPart = -std::max<int64_t>(remaining100ns.count(), 1);
         if (SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0) != FALSE) {
             WaitForSingleObject(timer.handle, INFINITE);
-            if (!finishWithSpin) {
+            if (!doSpin) {
+                return;
+            }
+        }
+    }
+#elif defined(__linux__)
+    {
+        const int64_t targetNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            (doSpin ? timerDeadline : deadline).time_since_epoch()).count();
+        if (targetNs > 0) {
+            timespec ts{};
+            ts.tv_sec = static_cast<time_t>(targetNs / 1000000000LL);
+            ts.tv_nsec = static_cast<long>(targetNs % 1000000000LL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+            if (!doSpin) {
                 return;
             }
         }
     }
 #endif
-    if (!finishWithSpin) {
+    if (!doSpin) {
         std::this_thread::sleep_until(deadline);
         return;
     }
@@ -565,6 +606,8 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
     while (Clock::now() < deadline) {
 #if defined(_WIN32)
         YieldProcessor();
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
 #endif
     }
 }
@@ -1211,8 +1254,10 @@ void VI_HLE_WaitForNextRetracePoll() {
     SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, retraceIsNext,
                         kFinalSpinWindow);
     g_retracePollSleeps.fetch_add(1, std::memory_order_relaxed);
-    g_retracePollSleepNanos.fetch_add(static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - now).count()), std::memory_order_relaxed);
+    if (!ViClockOptEnabled() || VI_HLE_IdleTimingEnabled()) {
+        g_retracePollSleepNanos.fetch_add(static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - now).count()), std::memory_order_relaxed);
+    }
 }
 
 namespace {

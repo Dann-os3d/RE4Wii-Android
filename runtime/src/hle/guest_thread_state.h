@@ -22,7 +22,8 @@ public:
             if (owner == tp) {
                 return m_owned;
             }
-            if (owner == 0 && m_owner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
+            if (owner == 0 && MkwTlsFastOwnerEnabled() &&
+                m_owner.compare_exchange_strong(owner, tp, std::memory_order_relaxed)) {
                 return m_owned;
             }
         }

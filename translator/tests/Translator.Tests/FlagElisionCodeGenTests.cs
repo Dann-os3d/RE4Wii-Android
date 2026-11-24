@@ -895,6 +895,81 @@ public class FlagElisionCodeGenTests
         Assert.Contains("extern \"C\" void func_helper_target(CpuContext* ctx);", code, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void NonLeafStackSavedAndRestoredFprClearsNonvolatileFprWriteMask()
+    {
+        var function = new IrFunction("nonleaf_fpr_saved", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrStore(new IrAddress("r1", -48), IrValue.Register("r1"), 4),
+                new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(-48), "add"),
+                new IrStore(new IrAddress("r1", 40), IrValue.Register("f31"), 8),
+                new IrAssign("f31", IrValue.Register("f1")),
+                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
+                new IrLoad("f31", new IrAddress("r1", 40), 8),
+                new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(48), "add"),
+                new IrReturn(null)
+            })
+        });
+
+        var strict = new CxxLinearCodeGenerator().EmitWithFacts(
+            0x80001000u,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            elideStackPreservedFprMask: false);
+        Assert.NotNull(strict.Registration);
+        Assert.Equal(0x80000000u, strict.Registration!.NonvolatileFprWriteMask);
+
+        var elided = new CxxLinearCodeGenerator().EmitWithFacts(
+            0x80001000u,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            elideStackPreservedFprMask: true);
+        Assert.NotNull(elided.Registration);
+        Assert.Equal(0u, elided.Registration!.NonvolatileFprWriteMask);
+        Assert.True(elided.Registration.PreservesNonvolatileFprs);
+    }
+
+    [Fact]
+    public void NonLeafUnrestoredFprOnOneReturnPathKeepsNonvolatileFprWriteMask()
+    {
+        var function = new IrFunction("nonleaf_fpr_partial", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(-48), "add"),
+                new IrStore(new IrAddress("r1", 40), IrValue.Register("f31"), 8),
+                new IrAssign("f31", IrValue.Register("f1")),
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrBranch("beq", "early_ret", "normal_ret", "cr0")
+            }),
+            new IrBasicBlock("early_ret", new IrInstruction[]
+            {
+                new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(48), "add"),
+                new IrReturn(null)
+            }),
+            new IrBasicBlock("normal_ret", new IrInstruction[]
+            {
+                new IrLoad("f31", new IrAddress("r1", 40), 8),
+                new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(48), "add"),
+                new IrReturn(null)
+            })
+        });
+
+        var elided = new CxxLinearCodeGenerator().EmitWithFacts(
+            0x80001000u,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            elideStackPreservedFprMask: true);
+        Assert.NotNull(elided.Registration);
+        Assert.Equal(0x80000000u, elided.Registration!.NonvolatileFprWriteMask);
+        Assert.False(elided.Registration.PreservesNonvolatileFprs);
+    }
+
     private static int CountOccurrences(string text, string value)
     {
         var count = 0;

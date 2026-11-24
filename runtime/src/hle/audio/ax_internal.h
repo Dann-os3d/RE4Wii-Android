@@ -5,6 +5,7 @@
 
 #include "ax_mix_kernels.h"
 #include "isa/big_endian.h"
+#include "isa/ppc_isa_context.h"
 #include "memory.h"
 
 #include <algorithm>
@@ -61,6 +62,18 @@ extern std::atomic<uint8_t*> g_mixMem2;
 // fallback behaviour they had before (Memory::Read*/Write*, which materializes
 // deferred reads and reports access violations); the worker instead fails safe.
 extern thread_local bool t_onMixWorker;
+extern std::atomic<uintptr_t> g_mixWorkerTp;
+
+inline bool IsOnMixWorker() noexcept {
+#if defined(__aarch64__)
+    const uintptr_t tp = HostThreadPointer();
+    const uintptr_t workerTp = g_mixWorkerTp.load(std::memory_order_relaxed);
+    if (tp != 0 && workerTp != 0) {
+        return tp == workerTp;
+    }
+#endif
+    return t_onMixWorker;
+}
 
 void ReportMixAddressOutOfRange(uint32_t addr, size_t bytes);
 
@@ -136,7 +149,7 @@ inline T MixReadBE(uint32_t addr) {
             return MemoryInline::ByteSwap32(value);
         }
     }
-    if (t_onMixWorker) {
+    if (IsOnMixWorker()) {
         ReportMixAddressOutOfRange(addr, sizeof(T));
         return 0;
     }
@@ -156,7 +169,7 @@ inline void MixWrite16(uint32_t addr, uint16_t value) {
         BigEndian::Write16(host, value);
         return;
     }
-    if (t_onMixWorker) {
+    if (IsOnMixWorker()) {
         ReportMixAddressOutOfRange(addr, sizeof(uint16_t));
         return;
     }
@@ -167,7 +180,7 @@ inline bool MixContains(uint32_t addr, size_t bytes) {
     if (MixResolveRange(addr, bytes) != nullptr) {
         return true;
     }
-    return t_onMixWorker ? false : Memory::Contains(addr, bytes);
+    return IsOnMixWorker() ? false : Memory::Contains(addr, bytes);
 }
 
 uint32_t ReadGuestU32OrZero(uint32_t addr);

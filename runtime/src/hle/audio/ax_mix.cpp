@@ -5,6 +5,7 @@
 #include "abi_bridge.h"
 #include "audio_backend.h"
 #include "ax_mix_kernels.h"
+#include "hle_stubs.h"
 #include "isa/big_endian.h"
 #include "memory.h"
 #include "music_attenuation.h"
@@ -124,16 +125,27 @@ public:
         ConfigureFromTaskLocked(taskPtr);
     }
 
+    static bool ClockOptEnabled() noexcept {
+        static const bool enabled = [] {
+            const char* v = std::getenv("RE4_CLOCK_OPT");
+            return v == nullptr || v[0] != '0';
+        }();
+        return enabled;
+    }
+
     void JoinMix() {
         if (m_mixThread.joinable()) {
-            const auto start = std::chrono::steady_clock::now();
+            const bool timeWait = !ClockOptEnabled() || VI_HLE_IdleTimingEnabled();
+            const auto start = timeWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::unique_lock<std::mutex> lock(m_mixMutex);
             if (m_mixPending && !m_mixBusy) {
                 m_mixWake.notify_one();  // queued while the worker polls: no need to wait out its slice
             }
             m_mixIdle.wait(lock, [this] { return !m_mixPending && !m_mixBusy; });
-            g_mixWaitNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+            if (timeWait) {
+                g_mixWaitNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+            }
         }
         PublishAuxOutputs();
     }
@@ -2269,6 +2281,11 @@ private:
 
     void MixWorkerMain() {
         t_onMixWorker = true;
+#if defined(__aarch64__)
+        if (MkwTlsFastOwnerEnabled()) {
+            g_mixWorkerTp.store(HostThreadPointer(), std::memory_order_relaxed);
+        }
+#endif
         auto lastMixEnd = std::chrono::steady_clock::time_point{};
         for (;;) {
             {
@@ -2283,13 +2300,17 @@ private:
                     }
                 }
                 if (!m_mixPending) {
+#if defined(__aarch64__)
+                    g_mixWorkerTp.store(0, std::memory_order_relaxed);
+#endif
                     return;
                 }
                 m_mixPending = false;
                 m_mixBusy = true;
             }
 
-            const auto mixStart = std::chrono::steady_clock::now();
+            const bool timeMix = !ClockOptEnabled() || VI_HLE_IdleTimingEnabled();
+            const auto mixStart = timeMix ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             try {
                 ExecuteCommandList(m_mixLayout, m_mixCmdListSize);
             } catch (const std::exception& error) {
@@ -2298,13 +2319,16 @@ private:
                 ReportMixWorkerFailure("unknown exception");
             }
 
-            g_mixNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - mixStart).count()), std::memory_order_relaxed);
+            const auto mixEnd = (timeMix || MixPollEnabled()) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (timeMix) {
+                g_mixNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    mixEnd - mixStart).count()), std::memory_order_relaxed);
+            }
             g_mixes.fetch_add(1, std::memory_order_relaxed);
 #if defined(__linux__)
             g_mixCpu.store(sched_getcpu(), std::memory_order_relaxed);
 #endif
-            lastMixEnd = std::chrono::steady_clock::now();
+            lastMixEnd = mixEnd;
             {
                 std::lock_guard<std::mutex> lock(m_mixMutex);
                 m_mixBusy = false;
