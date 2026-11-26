@@ -1367,8 +1367,18 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
       vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR0));
     } else if (tcg.src == GX_TG_COLOR1) {
       vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR1));
-    } else
-      UNLIKELY FATAL("unhandled tcg src {}", underlying(tcg.src));
+    } else if (tcg.src >= GX_TG_TEXCOORD0 && tcg.src <= GX_TG_TEXCOORD6) {
+      // Ported from Aurora 0857ad8: reference an earlier computed texcoord when available.
+      const int srcIdx = tcg.src - GX_TG_TEXCOORD0;
+      if (srcIdx < i && info.sampledTexCoords.test(srcIdx)) {
+        vtxXfrAttrs += fmt::format("\n    var tc{} = tc{};", i, srcIdx);
+      } else {
+        vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f(0.0, 0.0, 1.0, 1.0);", i);
+      }
+    } else {
+      // Ported from Aurora 5ffb07e: texgen was never configured.
+      vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f(0.0, 0.0, 1.0, 1.0);", i);
+    }
     if (tcg.inputFormAB11) {
       vtxXfrAttrs += fmt::format("\n    tc{}.z = 1.0;", i);
     }

@@ -1483,7 +1483,7 @@ void PADSerializeMappings() {
     const char* openMode = std::filesystem::exists(filePath) ? "r+b" : "wb";
     SDL_IOStream* file = SDL_IOFromFile(filePathStr.c_str(), openMode);
     if (file == nullptr) {
-      return;
+      continue;
     }
     SDL_SeekIO(file, 0, SDL_IO_SEEK_SET);
 
@@ -1497,7 +1497,8 @@ void PADSerializeMappings() {
     const int64_t dataStart = SDL_TellIO(file) + 31 & ~31;
     if (dataStart == -1) {
       aurora::input::Log.warn("Unable to seek in controller bindings! Path: \"{}\"", filePathStr);
-      return;
+      SDL_CloseIO(file);
+      continue;
     }
     SDL_SeekIO(file, dataStart, SDL_IO_SEEK_SET);
     if (controller.m_isGameCube) {
