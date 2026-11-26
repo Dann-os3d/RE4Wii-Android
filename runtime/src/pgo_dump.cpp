@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -35,9 +36,24 @@ struct PgoDumper {
             __llvm_profile_set_filename(path.c_str());
             int seconds = 30;
             if (const char* v = std::getenv("RE4_PGO_DUMP")) seconds = std::max(5, std::atoi(v));
-            for (;;) {
+            std::fprintf(stderr, "[pgo] profile dump every %d s to %s\n", seconds, path.c_str());
+            for (int n = 1;; ++n) {
                 std::this_thread::sleep_for(std::chrono::seconds(seconds));
-                __llvm_profile_write_file();
+                // The profile runtime opens the file for append (it truncates only once, at
+                // start-up), so every dump used to add a whole cumulative copy and llvm-profdata
+                // summed them all (2026-11-26: 42 copies, 776 MB). Truncate first: the file then
+                // holds one profile, the session so far.
+                if (std::FILE* f = std::fopen(path.c_str(), "wb")) std::fclose(f);
+                const int rc = __llvm_profile_write_file();
+                long bytes = -1;
+                if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+                    std::fseek(f, 0, SEEK_END);
+                    bytes = std::ftell(f);
+                    std::fclose(f);
+                }
+                std::fprintf(stderr, "[pgo] dump %d (%d s): rc %d, %.1f MB\n", n, n * seconds, rc,
+                             bytes / (1024.0 * 1024.0));
+                std::fflush(stderr);
             }
         }).detach();
     }
