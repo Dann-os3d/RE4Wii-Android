@@ -146,7 +146,8 @@ final class TouchControlsView extends View {
     private int held;
     private Listener listener;
     private float opacity = 0.6f;
-    private boolean controlsVisible = true;
+    private final TouchShowRule showRule = new TouchShowRule();
+    private boolean controllerConnected;
     private final android.util.SparseBooleanArray freeTaps = new android.util.SparseBooleanArray();
     private boolean menuMode;  // the game's menus are up: no controller, taps go to the game
     private boolean haptics = true;
@@ -235,7 +236,9 @@ final class TouchControlsView extends View {
 
     private boolean touchCamera = false;
     private boolean invertCamera = true;
+    private boolean invertCameraY;
     void setInvertCamera(boolean on) { invertCamera = on; }
+    void setInvertCameraY(boolean on) { invertCameraY = on; }
     /** Settings > Controls > Camera Sensitivity: how far a drag turns the camera. */
     private float cameraSensitivity = 1f;
     void setCameraSensitivity(float s) { cameraSensitivity = Math.max(0.25f, s); }
@@ -300,10 +303,23 @@ final class TouchControlsView extends View {
 
     private boolean rightStickShown() { return !touchCamera; }
 
-    void setControlsVisible(boolean visible) {
-        controlsVisible = visible;
-        release();
-        invalidate();
+    void setTouchShowMode(int mode) {
+        final boolean wasShown = showsControls();
+        showRule.setMode(mode);
+        if (wasShown != showsControls()) {
+            release();
+            invalidate();
+        }
+    }
+
+    void setControllerConnected(boolean connected) {
+        final boolean wasShown = showsControls();
+        controllerConnected = connected;
+        showRule.setControllerConnected(connected);
+        if (wasShown != showsControls()) {
+            release();
+            invalidate();
+        }
     }
 
     /**
@@ -317,27 +333,31 @@ final class TouchControlsView extends View {
         invalidate();
     }
 
-    private boolean showsControls() { return editing || (controlsVisible && !menuMode && !gamepadHidden); }
+    private boolean showsControls() { return editing || (!menuMode && !kbmMode && showRule.shown(controllerConnected)); }
 
-    // Touch Controls Auto: a gamepad in use hides them, the next touch on the screen shows them again
-    // (that touch does nothing else).
-    private boolean autoHide;
-    private boolean gamepadHidden;
-
-    void setAutoHide(boolean on) {
-        autoHide = on;
-        if (!on && gamepadHidden) {
-            gamepadHidden = false;
-            invalidate();
-        }
-    }
-
-    /** A gamepad button or stick was used. */
-    void gamepadUsed() {
-        if (!autoHide || gamepadHidden || editing) return;
-        gamepadHidden = true;
+    /** Physical keyboard / mouse detected: hide touch buttons (like gamepad Auto hide) until touched. */
+    private boolean kbmMode;
+    void setKbmMode(boolean on) {
+        if (kbmMode == on) return;
+        kbmMode = on;
         release();
         invalidate();
+    }
+
+    /** Whether screen coordinate (x, y) lies on the settings gear button. */
+    boolean isOnMenuGear(float x, float y) {
+        return button(MENU).hit(x, y);
+    }
+
+    /** A controller button, stick, trigger or hat was used. */
+    void gamepadUsed() {
+        if (editing) return;
+        final boolean wasShown = showsControls();
+        showRule.controller();
+        if (wasShown && !showsControls()) {
+            release();
+            invalidate();
+        }
     }
 
     // Knife by Swipe: a quick swipe on the picture, off the controls, readies the knife and slashes.
@@ -356,6 +376,16 @@ final class TouchControlsView extends View {
     // Mouse: its clicks go past the controls to the game (SDL), which captures it for aiming.
     private boolean mousePassThrough;
     void setMousePassThrough(boolean on) { mousePassThrough = on; }
+
+    /** The F10 window is up (GameActivity.pollF10): nothing drawn, every touch and click goes to it. */
+    private boolean overlayOpen;
+    void setOverlayOpen(boolean on) {
+        if (overlayOpen == on) return;
+        overlayOpen = on;
+        release();
+        invalidate();
+    }
+    boolean overlayOpen() { return overlayOpen; }
 
     /** Restores a layout saved from the editor ("" or garbage: the default one). */
     void setLayout(String layout) {
@@ -825,12 +855,12 @@ final class TouchControlsView extends View {
             editTouch(e);
             return true;
         }
+        if (overlayOpen && !editing) return false;
         if (mousePassThrough && e.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) return false;
         final int action = e.getActionMasked();
-        if (gamepadHidden) {
+        if (!menuMode && showRule.mode() == TouchShowRule.AUTO && !showRule.shown(controllerConnected)) {
             if (action == MotionEvent.ACTION_DOWN) {
-                gamepadHidden = false;
-                invalidate();
+                if (showRule.touch()) invalidate();
             }
             return true;  // the touch that brings them back presses nothing
         }
@@ -1021,7 +1051,8 @@ final class TouchControlsView extends View {
                 cameraAnchorY = y - Math.signum(oy) * range;
                 oy = y - cameraAnchorY;
             }
-            if (listener != null) listener.onTouchLook(yaw, -oy / range, true);
+            final float pitch = (invertCameraY ? oy : -oy) / range;
+            if (listener != null) listener.onTouchLook(yaw, pitch, true);
             cameraLastX = x;
             cameraLastY = y;
             cameraLastTime = now;
@@ -1052,7 +1083,7 @@ final class TouchControlsView extends View {
             // The camera moves the finger's way whatever Invert Camera says (on by default, it
             // reversed the hold and read as the camera jumping the wrong way, Beta 7 report).
             rightStick.valueX = tx;
-            rightStick.valueY = ty;
+            rightStick.valueY = invertCameraY ? -ty : ty;
             cameraLastX = x;
             cameraLastY = y;
             cameraLastTime = now;
@@ -1188,8 +1219,14 @@ final class TouchControlsView extends View {
                 listener.onTouchSticks(ax, -ay, 0f, zoom);
                 return;
             }
-            listener.onTouchSticks(leftStick.valueX, -leftStick.valueY, flip * rightStick.valueX,
-                    -rightStick.valueY);
+            final boolean physicalStick = rightStick.finger >= 0;
+            final float rx = physicalStick
+                    ? Math.max(-1f, Math.min(1f, flip * rightStick.valueX * cameraSensitivity))
+                    : rightStick.valueX;
+            final float ry = physicalStick
+                    ? Math.max(-1f, Math.min(1f, (invertCameraY ? rightStick.valueY : -rightStick.valueY) * cameraSensitivity))
+                    : -rightStick.valueY;
+            listener.onTouchSticks(leftStick.valueX, -leftStick.valueY, rx, ry);
         }
     }
 
@@ -1242,6 +1279,7 @@ final class TouchControlsView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         lastDrawMs = android.os.SystemClock.uptimeMillis();
+        if (overlayOpen && !editing) return;  // F10 is up: its window takes the screen
         if (!showsControls()) {
             // Only the gear, kept readable: the way back to the menu.
             icons.setOpacity(Math.max(opacity, 0.47f));

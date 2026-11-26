@@ -24,30 +24,31 @@ struct Default {
 const std::array<Default, kActionCount>& Defaults() {
     static const std::array<Default, kActionCount> defaults = {{
         // RE4 reads the Classic Controller as a GameCube pad (0x80129D34): a=A, b=B, x=X, y and -=Y,
-        // L=L, R=R, ZL and ZR=Z, +=START. Left hand: WASD, Shift, Space; right hand: J K L; arrows: camera.
-        {"up", "D-pad Up", {SDL_SCANCODE_KP_8}},
-        {"down", "D-pad Down", {SDL_SCANCODE_KP_2}},
-        {"left", "D-pad Left", {SDL_SCANCODE_KP_4}},
-        {"right", "D-pad Right", {SDL_SCANCODE_KP_6}},
-        {"classic_a", "A: Action / Fire", {SDL_SCANCODE_SPACE, SDL_SCANCODE_J}},
+        // L=L, R=R, ZL and ZR=Z, +=START. CubeEvil4's keyboard layout: WASD move, E action, Shift run, C knife,
+        // Q Ashley, Tab inventory, M map, Esc options, I J K L camera; arrows D-pad, Enter A (FixedHeld).
+        {"up", "D-pad Up", {SDL_SCANCODE_UP, SDL_SCANCODE_KP_8}},
+        {"down", "D-pad Down", {SDL_SCANCODE_DOWN, SDL_SCANCODE_KP_2}},
+        {"left", "D-pad Left", {SDL_SCANCODE_LEFT, SDL_SCANCODE_KP_4}},
+        {"right", "D-pad Right", {SDL_SCANCODE_RIGHT, SDL_SCANCODE_KP_6}},
+        {"classic_a", "A: Action / Fire", {SDL_SCANCODE_SPACE, SDL_SCANCODE_E}},
         {"classic_b", "B: Run / Cancel", {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_BACKSPACE}},
         {"classic_x", "X: Ashley", {SDL_SCANCODE_Q}},
-        {"classic_y", "Y: Inventory", {SDL_SCANCODE_TAB, SDL_SCANCODE_I}},
-        {"classic_l", "L: Ready Knife", {SDL_SCANCODE_L, SDL_SCANCODE_C}},
-        {"classic_r", "R: Ready Weapon", {SDL_SCANCODE_K, SDL_SCANCODE_RSHIFT}},
+        {"classic_y", "Y: Inventory", {SDL_SCANCODE_TAB}},
+        {"classic_l", "L: Ready Knife", {SDL_SCANCODE_C}},
+        {"classic_r", "R: Ready Weapon", {SDL_SCANCODE_RSHIFT}},
         {"classic_zl", "ZL: Map", {SDL_SCANCODE_N}},
         {"classic_zr", "ZR: Map", {SDL_SCANCODE_M}},
-        {"plus", "+: Pause / Skip", {SDL_SCANCODE_RETURN, SDL_SCANCODE_ESCAPE}},
+        {"plus", "+: Pause / Skip", {SDL_SCANCODE_ESCAPE}},
         {"minus", "-: Inventory", {SDL_SCANCODE_MINUS}},
         {"classic_home", "Home", {SDL_SCANCODE_H}},
         {"lstick_up", "Move Up", {SDL_SCANCODE_W}},
         {"lstick_down", "Move Down", {SDL_SCANCODE_S}},
         {"lstick_left", "Move Left", {SDL_SCANCODE_A}},
         {"lstick_right", "Move Right", {SDL_SCANCODE_D}},
-        {"rstick_up", "Camera Up", {SDL_SCANCODE_UP}},
-        {"rstick_down", "Camera Down", {SDL_SCANCODE_DOWN}},
-        {"rstick_left", "Camera Left", {SDL_SCANCODE_LEFT}},
-        {"rstick_right", "Camera Right", {SDL_SCANCODE_RIGHT}},
+        {"rstick_up", "Camera Up", {SDL_SCANCODE_I}},
+        {"rstick_down", "Camera Down", {SDL_SCANCODE_K}},
+        {"rstick_left", "Camera Left", {SDL_SCANCODE_J}},
+        {"rstick_right", "Camera Right", {SDL_SCANCODE_L}},
         {"reload", "Reload (R + B)", {SDL_SCANCODE_R}},
     }};
     return defaults;
@@ -171,6 +172,19 @@ std::string KeyLabel(int action) {
     return text.empty() ? "None" : text;
 }
 
+// Like CubeEvil4's fixed keys: Enter and Keypad Enter confirm (A) in every menu while no action has them.
+static bool FixedHeldLocked(int action, const bool* keys, int count) {
+    if (action != kA) return false;
+    for (const SDL_Scancode fixed : {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER}) {
+        if (fixed >= count || !keys[fixed]) continue;
+        const bool bound = std::any_of(g_codes.begin(), g_codes.end(), [&](const std::vector<SDL_Scancode>& codes) {
+            return std::find(codes.begin(), codes.end(), fixed) != codes.end();
+        });
+        if (!bound) return true;
+    }
+    return false;
+}
+
 bool Held(int action) {
     std::lock_guard<std::mutex> lock(g_mutex);
     LoadLocked();
@@ -186,7 +200,7 @@ bool Held(int action) {
             return true;
         }
     }
-    return false;
+    return keys != nullptr && FixedHeldLocked(action, keys, count);
 }
 
 void SetMouseButtons(uint32_t mask) { g_mouseButtons.store(mask, std::memory_order_relaxed); }
@@ -316,14 +330,21 @@ void ResetDefaults() {
     }
 }
 
-void SetFromApp(const std::string& text) {
+void ImportFromApp(const std::string& text) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    for (int i = 0; i < kActionCount; ++i) {
+        if (!RuntimeConfigFile::KeyboardBinding(Defaults()[i].key).empty()) {
+            return;  // F10 already saved keys
+        }
+    }
+    if (text.empty()) {
+        return;  // the default layout: nothing to move
+    }
     g_loaded = true;
     for (int i = 0; i < kActionCount; ++i) {
         g_codes[i] = Defaults()[i].codes;
     }
     size_t start = 0;
-    int set = 0;
     while (start < text.size()) {
         size_t end = text.find('|', start);
         if (end == std::string::npos) end = text.size();
@@ -336,16 +357,13 @@ void SetFromApp(const std::string& text) {
             if (key != Defaults()[i].key) continue;
             g_codes[i] = Parse(entry.substr(eq + 1));
             if (g_codes[i].size() > kKeysPerAction) g_codes[i].resize(kKeysPerAction);
-            ++set;
             break;
         }
     }
-    static std::string s_last = "\x01";
-    if (s_last != text) {
-        s_last = text;
-        RT_LOGF(RT_TAG_RUNTIME, "keyboard keys: %s\n", text.empty() ? "default layout" : "set by the player");
-        (void)set;
+    for (int i = 0; i < kActionCount; ++i) {
+        SaveLocked(i);
     }
+    RT_LOGF(RT_TAG_RUNTIME, "keyboard keys: moved from the app's settings to Config.toml [keyboard]\n");
 }
 
 } // namespace Keybinds

@@ -39,6 +39,9 @@ enum TouchButton : uint32_t {
 void SetTouchState(uint32_t touchButtons);
 // The on-screen sticks, -1..1 with +y up.
 void SetTouchSticks(float leftX, float leftY, float rightX, float rightY);
+// Gyro aiming tilt (-1..1, +y up): added to the aim stick natively whenever the player aims from any
+// source (physical gamepad R/L, touch R/L, keyboard, mouse, or Toggle Aim). Any thread.
+void SetGyroAim(float x, float y);
 
 // The player's gamepad buttons (Android Settings > Controls > Gamepad Buttons, Config.toml [input]
 // gamepad_map): "a=b,b=a,zl=leftshoulder,l=lefttrigger,..." gives each Classic button (a b x y l r zl
@@ -61,15 +64,52 @@ void SetPadOptions(bool alternate, bool swapFace, int deadZonePercent, int range
 // Settings > Controls: Swap Sticks, Invert Camera Y, Right Stick Axes (SDL joystick axis numbers, -1 = the
 // gamepad mapping's right stick).
 void SetStickOptions(bool swapSticks, bool invertRightY, int rightAxisX, int rightAxisY);
+// Gamepad Buttons > Move (Left Stick): SDL joystick axis numbers the left stick is read from, -1 = the
+// gamepad mapping's left stick. Any thread.
+void SetLeftStickAxes(int axisX, int axisY);
 // Toggle Run (CubeEvil4's "Latch B"): a press of B holds it (Leon keeps running) until the next press.
 void SetToggleRun(bool on);
 // Mouse: a click in the game window captures the mouse; while L / R aims it moves the sight, otherwise
 // sideways turns Leon and up / down tilts the camera (GameTweaks::TouchLook). Left button A, right
 // button R, middle button L. Released by the settings overlay, the app's menu or losing focus.
 void SetMouseAim(bool on, float sensitivity);
+// Mouse Aim on (F10 Settings > Controls > Keyboard & Mouse). Any thread.
+bool MouseAimEnabled();
+// Per-device camera / aim sensitivities (0.25..3.0, step 0.25, default 1.0) and vertical invert flags.
+// PC Config.toml [game] keys: gamepad_camera_sensitivity, gamepad_aim_sensitivity, gamepad_invert_aim_y,
+// keyboard_camera_sensitivity, keyboard_aim_sensitivity, keyboard_invert_camera_y,
+// mouse_camera_sensitivity, mouse_aim_sensitivity, mouse_invert_camera_y, mouse_invert_aim_y.
+struct DeviceSensitivities {
+    float gamepadCamera = 1.0f;
+    float gamepadAim = 1.0f;
+    bool gamepadInvertAimY = false;
+    float keyboardCamera = 1.0f;
+    float keyboardAim = 1.0f;
+    bool keyboardInvertCameraY = false;
+    float mouseCamera = 1.0f;
+    float mouseAim = 1.0f;
+    bool mouseInvertCameraY = false;
+    bool mouseInvertAimY = false;
+};
+void SetDeviceSensitivities(const DeviceSensitivities& s);
+DeviceSensitivities GetDeviceSensitivities();
+void SetGamepadSensitivity(float camera, float aim, bool invertAimY);
+void SetKeyboardSensitivity(float camera, float aim, bool invertCameraY);
+void SetMouseSensitivity(float camera, float aim, bool invertCameraY, bool invertAimY);
+// Mouse Camera: false (Free, the default) moves the camera like the right stick while not aiming, so Leon does
+// not turn; true (Locked) turns Leon with the camera as the touch camera's Locked mode does. Any thread.
+void SetMouseCameraLocked(bool locked);
+// Gamepad Camera: false (Free, the default) is the game's own right-stick camera; true (Locked) makes the
+// right stick turn Leon sideways and tilt the camera up / down, like Mouse Camera Locked. Any thread.
+void SetGamepadCameraLocked(bool locked);
+// Loads per-device sensitivity / invert / stick keys from Config.toml [game] on desktop startup
+// (including migrated values from aim_sensitivity and mouse_sensitivity).
+void LoadDeviceSensitivitiesFromConfig();
 // True while the captured mouse moves the sight (L / R held): GameTweaks then skips the game's aim
 // acceleration, which the mouse's pauses between reports kept restarting.
 bool MouseAiming();
+// Lets a captured mouse go at once (F10 Settings opened: the paused game no longer samples input).
+void ReleaseMouse();
 // A tap on the picture: presses what the quick-time prompt on screen asks for (each tap a new press).
 void TapQte();
 // Knife by swipe: a quick swipe readies the knife and slashes; dir +1 high, -1 low, 0 straight.

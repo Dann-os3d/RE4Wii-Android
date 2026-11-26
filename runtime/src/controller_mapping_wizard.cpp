@@ -40,26 +40,26 @@ struct Step {
     StepKind kind;
 };
 
-// Prompts describe what the control does in-game; the SDL fields land on the
-// right GC controls through pad.cpp's "standard" defaults (Z lives on
-// rightshoulder, L/R on the trigger axes).
+// Prompts describe what each control does in RE4 Wii's default Classic Controller
+// layout (virtual_remote.cpp PadIntent: face buttons by position, triggers as L/R,
+// rightshoulder as ZR).
 constexpr std::array<Step, 16> kSteps = {{
-    {"a", "Press the button for A (accelerate / select)", StepKind::Button},
-    {"b", "Press the button for B (brake / back)", StepKind::Button},
-    {"x", "Press the button for X", StepKind::Button},
-    {"y", "Press the button for Y", StepKind::Button},
-    {"start", "Press the button for pause (Start)", StepKind::Button},
-    {"rightshoulder", "Press the button for rear view (Z)", StepKind::Button},
-    {"lefttrigger", "Press or pull the control for using items (L)", StepKind::Trigger},
-    {"righttrigger", "Press or pull the control for hop / drift (R)", StepKind::Trigger},
-    {"dpup", "Press D-pad Up", StepKind::Button},
-    {"dpdown", "Press D-pad Down", StepKind::Button},
+    {"a", "Press the bottom face button - B (run / cancel)", StepKind::Button},
+    {"b", "Press the right face button - A (action / fire)", StepKind::Button},
+    {"x", "Press the left face button - Y (attache case)", StepKind::Button},
+    {"y", "Press the top face button - X (command Ashley)", StepKind::Button},
+    {"start", "Press the Start / + button (options / skip)", StepKind::Button},
+    {"rightshoulder", "Press the right bumper - ZR (map)", StepKind::Button},
+    {"lefttrigger", "Press or pull the left trigger - L (ready knife)", StepKind::Trigger},
+    {"righttrigger", "Press or pull the right trigger - R (ready weapon / aim)", StepKind::Trigger},
+    {"dpup", "Press D-pad Up (menus / scope zoom in)", StepKind::Button},
+    {"dpdown", "Press D-pad Down (menus / scope zoom out)", StepKind::Button},
     {"dpleft", "Press D-pad Left", StepKind::Button},
     {"dpright", "Press D-pad Right", StepKind::Button},
-    {"leftx", "Move the Control Stick LEFT", StepKind::Stick},
-    {"lefty", "Move the Control Stick UP", StepKind::Stick},
-    {"rightx", "Move the C-Stick LEFT (or Skip)", StepKind::Stick},
-    {"righty", "Move the C-Stick UP (or Skip)", StepKind::Stick},
+    {"leftx", "Move the Left Stick LEFT (move / aim)", StepKind::Stick},
+    {"lefty", "Move the Left Stick UP (move / aim)", StepKind::Stick},
+    {"rightx", "Move the Right Stick LEFT (camera, or Skip)", StepKind::Stick},
+    {"righty", "Move the Right Stick UP (camera, or Skip)", StepKind::Stick},
 }};
 
 struct WizardState {

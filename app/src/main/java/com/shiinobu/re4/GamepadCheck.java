@@ -5,9 +5,11 @@ import android.content.Context;
 import android.hardware.input.InputManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
@@ -20,12 +22,19 @@ final class GamepadCheck {
     private GamepadCheck() {}
 
     static void show(Activity activity) {
+        show(activity, new AppSettings(activity), null);
+    }
+
+    static void show(Activity activity, AppSettings settings, Runnable onChanged) {
         final Sheet sheet = new Sheet(activity, Tr.t("Check Gamepad"),
                 Tr.t("Press any button or move a stick. Every connected gamepad controls Leon."));
         final TextView devices = Ui.text(activity, "", 13, Ui.TEXT);
         final TextView last = Ui.text(activity, Tr.t("Waiting for a button…"), 15, Ui.TEXT);
         final TextView hint = Ui.text(activity, Tr.t("Move both sticks. If a stick shows nothing here, the gamepad sends no analog values: switch it to its analog or X-input mode (often a Mode, Analog or Home + X button)."), 13, Ui.TEXT);
         sheet.view(devices).view(last).view(hint);
+        if (settings != null) {
+            sheet.view(rightStickOverride(activity, settings, onChanged));
+        }
         devices.setText(listDevices());
 
         final InputManager input = (InputManager) activity.getSystemService(Context.INPUT_SERVICE);
@@ -117,8 +126,49 @@ final class GamepadCheck {
         final float rx = Math.max(Math.abs(event.getAxisValue(MotionEvent.AXIS_RX)),
                 Math.abs(event.getAxisValue(MotionEvent.AXIS_RY)));
         if (Math.max(z, rx) < 0.5f) return null;
-        return z > rx ? Tr.t("This gamepad's right stick is Z / RZ. If the camera does not turn in the game, set Settings > Controls > Right Stick Axes to Z / RZ.")
-                : Tr.t("This gamepad's right stick is RX / RY. If the camera does not turn in the game, set Settings > Controls > Right Stick Axes to RX / RY.");
+        return z > rx ? Tr.t("This gamepad's right stick is Z / RZ. If the camera does not turn in the game, set Right Stick Axes below to Z / RZ.")
+                : Tr.t("This gamepad's right stick is RX / RY. If the camera does not turn in the game, set Right Stick Axes below to RX / RY.");
+    }
+
+    /** Manual Right Stick Axes override under the axis readout (Auto / Z / RZ / RX / RY). */
+    private static LinearLayout rightStickOverride(Activity activity, AppSettings settings, Runnable onChanged) {
+        final LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(Ui.line(activity));
+        final LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dp(activity, 4), 0, Ui.dp(activity, 2));
+        final TextView label = Ui.text(activity, Tr.t("Right Stick Axes").toUpperCase(java.util.Locale.ROOT), 12, Ui.TEXT);
+        row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final String[] options = {Tr.t("Auto"), "Z / RZ", "RX / RY"};
+        final TextView[] chips = new TextView[options.length];
+        final int[] current = {settings.rightStickAxes()};
+        final Runnable paint = () -> {
+            for (int i = 0; i < chips.length; ++i) {
+                chips[i].setBackground(Ui.touchBox(activity, i == current[0] ? Ui.BUTTON_ON : Ui.BUTTON, 0, 0));
+            }
+        };
+        for (int i = 0; i < options.length; ++i) {
+            final int pick = i;
+            final TextView chip = Ui.chip(activity, options[i], i == current[0], true, v -> {
+                if (current[0] == pick) return;
+                current[0] = pick;
+                settings.setRightStickAxes(pick);
+                paint.run();
+                if (onChanged != null) onChanged.run();
+            });
+            chips[i] = chip;
+            final LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(activity, 28));
+            p.leftMargin = Ui.dp(activity, 4);
+            row.addView(chip, p);
+        }
+        box.addView(row, Ui.matchWidth(0));
+        box.addView(Ui.text(activity,
+                Tr.t("Which axes the gamepad reports for its right stick. Auto works for most pads."),
+                11, Ui.SECONDARY), Ui.matchWidth(Ui.dp(activity, 2)));
+        return box;
     }
 
     /** The axis moved furthest from rest, e.g. "Left stick X +0.82". */

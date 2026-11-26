@@ -20,17 +20,17 @@ final class KeyboardKeys {
     private static final String[][] ACTIONS = {
         {"lstick_up", "Move Forward", "W"}, {"lstick_down", "Move Back", "S"},
         {"lstick_left", "Move Left", "A"}, {"lstick_right", "Move Right", "D"},
-        {"classic_a", "A · Action / Fire", "Space,J"}, {"classic_b", "B · Run / Cancel", "Left Shift,Backspace"},
-        {"classic_x", "X · Ashley", "Q"}, {"classic_y", "Y · Inventory", "Tab,I"},
-        {"classic_r", "R · Ready Weapon", "K,Right Shift"}, {"classic_l", "L · Ready Knife", "L,C"},
+        {"classic_a", "A · Action / Fire", "Space,E"}, {"classic_b", "B · Run / Cancel", "Left Shift,Backspace"},
+        {"classic_x", "X · Ashley", "Q"}, {"classic_y", "Y · Inventory", "Tab"},
+        {"classic_r", "R · Ready Weapon", "Right Shift"}, {"classic_l", "L · Ready Knife", "C"},
         {"reload", "Reload (R + B)", "R"},
         {"classic_zl", "ZL · Map", "N"}, {"classic_zr", "ZR · Map", "M"},
-        {"plus", "+ · Options / Skip", "Return,Escape"}, {"minus", "− · Inventory", "-"},
+        {"plus", "+ · Options / Skip", "Escape"}, {"minus", "− · Inventory", "-"},
         {"classic_home", "HOME", "H"},
-        {"rstick_up", "Camera Up", "Up"}, {"rstick_down", "Camera Down", "Down"},
-        {"rstick_left", "Camera Left", "Left"}, {"rstick_right", "Camera Right", "Right"},
-        {"up", "D-pad Up", "Keypad 8"}, {"down", "D-pad Down", "Keypad 2"},
-        {"left", "D-pad Left", "Keypad 4"}, {"right", "D-pad Right", "Keypad 6"},
+        {"rstick_up", "Camera Up", "I"}, {"rstick_down", "Camera Down", "K"},
+        {"rstick_left", "Camera Left", "J"}, {"rstick_right", "Camera Right", "L"},
+        {"up", "D-pad Up", "Up,Keypad 8"}, {"down", "D-pad Down", "Down,Keypad 2"},
+        {"left", "D-pad Left", "Left,Keypad 4"}, {"right", "D-pad Right", "Right,Keypad 6"},
     };
 
     private final Activity activity;
@@ -46,7 +46,7 @@ final class KeyboardKeys {
     /** One line for the settings card. */
     static String summary(AppSettings settings) {
         return settings.keyboardKeys().isEmpty()
-                ? Tr.t("Default: WASD move, arrows camera, Space A, Shift B, K aim, L or C knife, R reload.")
+                ? Tr.t("Default: WASD move, E or Space A, Shift B, right click aims, C knife, R reload, IJKL camera, arrows D-pad, Enter confirms.")
                 : Tr.t("Set by you.");
     }
 

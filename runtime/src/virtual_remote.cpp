@@ -18,6 +18,7 @@
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_video.h>
 #include <SDL3/SDL_timer.h>
+#include <aurora/aurora.h>
 
 #include <algorithm>
 #include <utility>
@@ -70,6 +71,7 @@ uint64_t g_touchSeenNs = 0;
 // Input log (beta builds): presses arriving from the touch controls, and what reached player 1.
 std::atomic<uint32_t> g_touchPresses{0};
 std::array<std::atomic<float>, 4> g_touchSticks{};  // left x, y, right x, y
+std::array<std::atomic<float>, 2> g_gyroAim{};      // gyro aim tilt x, y (-1..1, +y up)
 
 // SetGamepadMap: one source per Classic button, in kMapButtons order. -1 = none, 0.. = an
 // SDL_GamepadButton, kAxisSource + n = SDL_GamepadAxis n (a trigger). Off = PadIntent's own layout.
@@ -98,10 +100,103 @@ std::atomic<bool> g_swapSticks{false};
 std::atomic<bool> g_invertRightY{false};
 std::atomic<int> g_rightAxisX{-1};  // SDL joystick axis numbers of the right stick, -1 = the gamepad mapping's
 std::atomic<int> g_rightAxisY{-1};
+std::atomic<int> g_leftAxisX{-1};  // the same for the left stick (Gamepad Buttons > Move)
+std::atomic<int> g_leftAxisY{-1};
+std::atomic<bool> g_gamepadCamLocked{false};  // Gamepad Camera: Free (false) or Locked
+// Gamepad Camera Locked: per port, the right stick holds the camera's tilt (TouchLook held), and when
+// it last turned Leon. The input thread only.
+bool g_padLookHeld[PAD_MAX_CONTROLLERS] = {};
+uint64_t g_padLookNs[PAD_MAX_CONTROLLERS] = {};
+// A full push of the right stick turns Leon this fast (rad/s, at Camera Sensitivity 1).
+constexpr float kPadTurnRadPerSec = 3.0f;
 std::atomic<int> g_range{100};
 std::atomic<bool> g_toggleRun{false};
 std::atomic<bool> g_mouseAim{false};
 std::atomic<float> g_mouseSensitivity{1.0f};
+// Per-device camera / aim sensitivities (0.25..3.0, step 0.25, default 1.0) and vertical invert flags.
+std::atomic<float> g_gamepadCamSens{1.0f};
+std::atomic<float> g_gamepadAimSens{1.0f};
+std::atomic<bool> g_gamepadInvertAimY{false};
+std::atomic<float> g_keyboardCamSens{1.0f};
+std::atomic<float> g_keyboardAimSens{1.0f};
+std::atomic<bool> g_keyboardInvertCamY{false};
+std::atomic<float> g_mouseCamSens{1.0f};
+std::atomic<float> g_mouseAimSens{1.0f};
+std::atomic<bool> g_mouseInvertCamY{false};
+std::atomic<bool> g_mouseCamLocked{false};  // Mouse Camera: Free (false) or Locked
+std::atomic<bool> g_mouseInvertAimY{false};
+
+float ClampSens(float s) {
+    if (!std::isfinite(s)) return 1.0f;
+    const float clamped = std::clamp(s, 0.25f, 3.0f);
+    return std::round(clamped * 4.0f) * 0.25f;
+}
+
+// RE4_AIM_SENSITIVITY=<scale> (Windows tests): overrides per-device aim sensitivity when set.
+float EnvAimScale() {
+    static const float s_env = [] {
+        const char* e = std::getenv("RE4_AIM_SENSITIVITY");
+        if (e == nullptr) return 0.0f;
+        const float v = std::strtof(e, nullptr);
+        return std::isfinite(v) && v > 0.0f ? std::clamp(v, 0.25f, 3.0f) : 0.0f;
+    }();
+    return s_env;
+}
+
+float EffectiveAimScale(const std::atomic<float>& deviceAim) {
+    const float env = EnvAimScale();
+    return env > 0.0f ? env : deviceAim.load(std::memory_order_relaxed);
+}
+
+// RE4_KEY_RAMP=0/1: smooth ramp on keyboard camera keys (IJKL) so short taps do not snap to full tilt,
+// reaching full 1.0 tilt at 1.0x sensitivity. Skipped in menus, aiming, scope and binoculars.
+bool KeyRampEnabled() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("RE4_KEY_RAMP");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return true;  // A/B proven: 500 ms hold reaches identical -60.00 deg (120 deg/s) at 1.0x
+    }();
+    return s_on;
+}
+
+void ApplyKeyboardCameraRamp(float* rStick, float camSens, uint64_t nowNs) {
+    static uint64_t s_holdStartNs = 0;
+    static int s_lastDirX = 0, s_lastDirY = 0;
+    const bool active = rStick[0] != 0.0f || rStick[1] != 0.0f;
+    if (!active || !KeyRampEnabled()) {
+        s_holdStartNs = 0;
+        s_lastDirX = s_lastDirY = 0;
+        if (active && camSens != 1.0f) {
+            rStick[0] = std::clamp(rStick[0] * camSens, -1.0f, 1.0f);
+            rStick[1] = std::clamp(rStick[1] * camSens, -1.0f, 1.0f);
+        }
+        return;
+    }
+    const int dirX = rStick[0] > 0.0f ? 1 : (rStick[0] < 0.0f ? -1 : 0);
+    const int dirY = rStick[1] > 0.0f ? 1 : (rStick[1] < 0.0f ? -1 : 0);
+    if (s_holdStartNs == 0 || (dirX != 0 && dirX == -s_lastDirX) || (dirY != 0 && dirY == -s_lastDirY)) {
+        s_holdStartNs = nowNs;
+    }
+    s_lastDirX = dirX;
+    s_lastDirY = dirY;
+    // Start at 0.22 (just above RE4's ~0.17 sub-stick dead zone) and reach full target (1.0 at 1.0x)
+    // over 150 ms (shortened proportionally for camSens > 1.0).
+    constexpr float kStart = 0.22f;
+    const float target = std::min(1.0f, camSens);
+    const float rampMs = 150.0f / std::max(1.0f, camSens);
+    const float elapsedMs = static_cast<float>(nowNs - s_holdStartNs) * 1e-6f;
+    const float frac = std::clamp(elapsedMs / rampMs, 0.0f, 1.0f);
+    const float mag = target <= kStart ? target : (kStart + (target - kStart) * frac);
+    rStick[0] = std::clamp(rStick[0] * mag, -1.0f, 1.0f);
+    rStick[1] = std::clamp(rStick[1] * mag, -1.0f, 1.0f);
+}
+bool AltControlsOn() {
+    static const bool s_env = [] {
+        const char* e = std::getenv("RE4_ALT_CONTROLS");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return s_env || g_altControls.load(std::memory_order_relaxed);
+}
 std::atomic<uint64_t> g_tapQteNs{0};
 std::atomic<uint32_t> g_tapCount{0};
 std::atomic<uint64_t> g_knifeNs{0};
@@ -337,6 +432,22 @@ Intent KeyboardIntent() {
     }
     KeyStick(intent.lStick, Held(kLStickUp), Held(kLStickDown), Held(kLStickLeft), Held(kLStickRight));
     KeyStick(intent.rStick, Held(kRStickUp), Held(kRStickDown), Held(kRStickLeft), Held(kRStickRight));
+    if (!GameTweaks::MenuScreen()) {
+        const bool aiming = GameTweaks::PlayerAiming();
+        if (aiming) {
+            const float aim = EffectiveAimScale(g_keyboardAimSens);
+            if (aim != 1.0f) {
+                for (float& v : intent.lStick) v = std::clamp(v * aim, -1.0f, 1.0f);
+            }
+        }
+        if (!aiming && !GameTweaks::LookThroughView() && !GameTweaks::BinocularView()) {
+            const float cam = g_keyboardCamSens.load(std::memory_order_relaxed);
+            ApplyKeyboardCameraRamp(intent.rStick, cam, SDL_GetTicksNS());
+            if (g_keyboardInvertCamY.load(std::memory_order_relaxed)) {
+                intent.rStick[1] = -intent.rStick[1];
+            }
+        }
+    }
     return intent;
 }
 
@@ -390,10 +501,13 @@ Intent TouchIntent() {
 Intent AutomationIntent() {
     static uint64_t lastCheck = 0;
     static Intent file;
+    static bool fileKrs = false;
+    static bool hadKrs = false;
     const uint64_t now = SDL_GetTicksNS();
     if (now - lastCheck > 15000000) {
         lastCheck = now;
         file = {};
+        fileKrs = false;
         g_vpadReload = false;
         FILE* fp = fopen("generated/b/vpad.txt", "r");
         if (fp != nullptr) {
@@ -405,8 +519,16 @@ Intent AutomationIntent() {
                     if (const char* ls = strstr(buf, "LS=")) {
                         sscanf(ls + 3, "%f,%f", &file.lStick[0], &file.lStick[1]);
                     }
-                    if (const char* rs = strstr(buf, "RS=")) {
+                    if (const char* krs = strstr(buf, "KRS=")) {
+                        sscanf(krs + 4, "%f,%f", &file.rStick[0], &file.rStick[1]);
+                        fileKrs = true;
+                    }
+                    if (const char* rs = strstr(buf, "RS="); rs != nullptr && (rs == buf || rs[-1] != 'K')) {
                         sscanf(rs + 3, "%f,%f", &file.rStick[0], &file.rStick[1]);
+                        if (AltControlsOn()) {
+                            file.aimStick[0] = file.rStick[0];
+                            file.aimStick[1] = file.rStick[1];
+                        }
                     }
                     g_vpadReload = strstr(buf, "RK") != nullptr;
                 } else {
@@ -425,7 +547,19 @@ Intent AutomationIntent() {
             fclose(fp);
         }
     }
-    return file;
+    Intent out = file;
+    if (fileKrs || hadKrs) {
+        if (!GameTweaks::MenuScreen() && !GameTweaks::PlayerAiming() &&
+            !GameTweaks::LookThroughView() && !GameTweaks::BinocularView()) {
+            const float cam = g_keyboardCamSens.load(std::memory_order_relaxed);
+            ApplyKeyboardCameraRamp(out.rStick, cam, now);
+            if (fileKrs && g_keyboardInvertCamY.load(std::memory_order_relaxed)) {
+                out.rStick[1] = -out.rStick[1];
+            }
+        }
+        hadKrs = fileKrs;
+    }
+    return out;
 }
 
 // The player's own gamepad buttons (SetGamepadMap) in place of the layout below; the sticks stay.
@@ -489,15 +623,22 @@ void ShapeStick(float* stick) {
 void ApplyStickOptions(uint32_t chan, Intent& intent) {
     const int ax = g_rightAxisX.load(std::memory_order_relaxed);
     const int ay = g_rightAxisY.load(std::memory_order_relaxed);
-    if (ax >= 0 && ay >= 0) {
+    const int lx = g_leftAxisX.load(std::memory_order_relaxed);
+    const int ly = g_leftAxisY.load(std::memory_order_relaxed);
+    if ((ax >= 0 && ay >= 0) || (lx >= 0 && ly >= 0)) {
         const s32 index = PADGetIndexForPort(chan);
         SDL_Gamepad* gamepad = index >= 0 ? PADGetSDLGamepadForIndex(static_cast<u32>(index)) : nullptr;
         SDL_Joystick* joystick = gamepad != nullptr ? SDL_GetGamepadJoystick(gamepad) : nullptr;
         const int count = joystick != nullptr ? SDL_GetNumJoystickAxes(joystick) : 0;
-        if (ax < count && ay < count) {
-            intent.rStick[0] = std::clamp(static_cast<float>(SDL_GetJoystickAxis(joystick, ax)) / 32767.0f, -1.0f, 1.0f);
-            intent.rStick[1] = std::clamp(-static_cast<float>(SDL_GetJoystickAxis(joystick, ay)) / 32767.0f, -1.0f, 1.0f);
-        }
+        // Both picked from the joystick's raw axes (the left one too, so a pad whose mapping swapped
+        // the pairs can be put right); +y up as PADStatus has it.
+        const auto read = [joystick, count](int x, int y, float (&stick)[2]) {
+            if (x < 0 || y < 0 || x >= count || y >= count) return;
+            stick[0] = std::clamp(static_cast<float>(SDL_GetJoystickAxis(joystick, x)) / 32767.0f, -1.0f, 1.0f);
+            stick[1] = std::clamp(-static_cast<float>(SDL_GetJoystickAxis(joystick, y)) / 32767.0f, -1.0f, 1.0f);
+        };
+        read(lx, ly, intent.lStick);
+        read(ax, ay, intent.rStick);
     }
     if (g_swapSticks.load(std::memory_order_relaxed)) {
         std::swap(intent.lStick[0], intent.rStick[0]);
@@ -506,6 +647,30 @@ void ApplyStickOptions(uint32_t chan, Intent& intent) {
     if (g_invertRightY.load(std::memory_order_relaxed)) {
         intent.rStick[1] = -intent.rStick[1];
     }
+}
+
+// Gamepad Camera Locked: the right stick turns Leon (yaw at kPadTurnRadPerSec x Camera Sensitivity) and
+// holds the camera's tilt while pushed up / down (GameTweaks::TouchLook, as Mouse Camera Locked does).
+// The stick itself goes to the game as centred so its own free look does not swing the camera too.
+void ApplyPadLookLocked(uint32_t chan, float (&rStick)[2], float cam) {
+    const uint64_t now = SDL_GetTicksNS();
+    const uint64_t last = g_padLookNs[chan];
+    g_padLookNs[chan] = now;
+    const float dt = last != 0 ? std::clamp(static_cast<float>(now - last) * 1e-9f, 0.001f, 0.1f) : 0.016f;
+    const float x = rStick[0];
+    const float y = rStick[1];
+    rStick[0] = rStick[1] = 0.0f;
+    const bool held = y != 0.0f;
+    if (x == 0.0f && !held && !g_padLookHeld[chan]) return;  // an idle pad leaves touch / mouse alone
+    GameTweaks::TouchLook(-x * kPadTurnRadPerSec * cam * dt, y, held);
+    g_padLookHeld[chan] = held;
+}
+
+void ReleasePadLook(uint32_t chan) {
+    g_padLookNs[chan] = 0;
+    if (!g_padLookHeld[chan]) return;
+    GameTweaks::TouchLook(0.0f, 0.0f, false);
+    g_padLookHeld[chan] = false;
 }
 
 // A gamepad (after the user's remapping) as the Classic Controller, by position as in Dolphin's
@@ -549,7 +714,7 @@ Intent PadIntent(uint32_t chan, const PADStatus& pad) {
     }
     const uint8_t lt = (b & PAD_TRIGGER_L) != 0 ? 255 : pad.triggerLeft;
     const uint8_t rt = (b & PAD_TRIGGER_R) != 0 ? 255 : pad.triggerRight;
-    const bool alternate = own && g_altControls.load(std::memory_order_relaxed);
+    const bool alternate = own && AltControlsOn();
     if (alternate) {
         // LT aims (R, analog), RT fires (A), LB readies the knife (L) in place of ZL; RB stays the map.
         const bool lb = (intent.cl & kClZL) != 0;
@@ -574,6 +739,33 @@ Intent PadIntent(uint32_t chan, const PADStatus& pad) {
         intent.aimStick[0] = intent.rStick[0];
         intent.aimStick[1] = intent.rStick[1];
     }
+    bool padLook = false;
+    if (!GameTweaks::MenuScreen()) {
+        const bool aiming = GameTweaks::PlayerAiming();
+        if (aiming) {
+            const float aim = EffectiveAimScale(byName ? g_keyboardAimSens : g_gamepadAimSens);
+            if (aim != 1.0f) {
+                for (float& v : intent.lStick) v = std::clamp(v * aim, -1.0f, 1.0f);
+            }
+            if (!byName && g_gamepadInvertAimY.load(std::memory_order_relaxed)) {
+                intent.lStick[1] = -intent.lStick[1];
+            }
+        } else if (!GameTweaks::LookThroughView() && !GameTweaks::BinocularView()) {
+            const float cam = (byName ? g_keyboardCamSens : g_gamepadCamSens).load(std::memory_order_relaxed);
+            if (!byName && chan < PAD_MAX_CONTROLLERS && g_gamepadCamLocked.load(std::memory_order_relaxed)) {
+                padLook = true;
+                ApplyPadLookLocked(chan, intent.rStick, cam);
+            } else if (byName) {
+                ApplyKeyboardCameraRamp(intent.rStick, cam, SDL_GetTicksNS());
+            } else if (cam != 1.0f) {
+                for (float& v : intent.rStick) v = std::clamp(v * cam, -1.0f, 1.0f);
+            }
+            if (byName && g_keyboardInvertCamY.load(std::memory_order_relaxed)) {
+                intent.rStick[1] = -intent.rStick[1];
+            }
+        }
+    }
+    if (!padLook && !byName && chan < PAD_MAX_CONTROLLERS) ReleasePadLook(chan);
     if (!own) {
         if (SDL_Gamepad* gamepad = index >= 0 ? PADGetSDLGamepadForIndex(static_cast<u32>(index)) : nullptr) {
             ApplyGamepadMap(gamepad, intent);
@@ -822,8 +1014,9 @@ Intent MouseButtonsLocked() {
 }
 
 // The mouse's movement, after the latches: while L / R aims its speed is the sight's tilt (RE4's sight is
-// a rate control), otherwise sideways turns Leon and up / down tilts the camera (GameTweaks::TouchLook,
-// the touch camera's Locked mode).
+// a rate control). Otherwise, with Mouse Camera Free (the default) its speed is the right stick: the game's
+// own camera looks aside and swings back, Leon keeps facing ahead. With Locked, sideways turns Leon and
+// up / down tilts the camera (GameTweaks::TouchLook, the touch camera's Locked mode).
 void ApplyMouseMotionLocked(Intent& intent) {
     g_mouseAiming.store(g_mouse.captured && (intent.cl & (kClL | kClR)) != 0, std::memory_order_relaxed);
     if (!g_mouse.captured) return;
@@ -832,10 +1025,10 @@ void ApplyMouseMotionLocked(Intent& intent) {
     const uint64_t now = SDL_GetTicksNS();
     const float dt = std::clamp(static_cast<float>(now - g_mouse.lastNs) * 1e-9f, 0.001f, 0.1f);
     g_mouse.lastNs = now;
-    const float sens = g_mouseSensitivity.load(std::memory_order_relaxed);
     const bool moved = dx != 0.0f || dy != 0.0f;
     if (moved) g_mouse.movedNs = now;
     if ((intent.cl & (kClL | kClR)) != 0) {
+        const float aimSens = g_mouseAimSens.load(std::memory_order_relaxed);
         if (g_mouse.lookHeld) {
             GameTweaks::TouchLook(0.0f, 0.0f, false);
             g_mouse.lookHeld = false;
@@ -843,15 +1036,17 @@ void ApplyMouseMotionLocked(Intent& intent) {
         }
         if (moved) {
             // 1500 px/s at sensitivity 1 tilts fully; past the game's small dead zone at once.
-            const auto axis = [sens](float v) {
-                const float a = std::min(1.0f, std::fabs(v) * sens / 1500.0f);
+            const auto axis = [aimSens](float v) {
+                const float a = std::min(1.0f, std::fabs(v) * aimSens / 1500.0f);
                 if (a < 0.005f) return 0.0f;
                 const float out = 0.15f + 0.85f * a;
                 return v < 0.0f ? -out : out;
             };
             g_mouse.stick[0] = axis(dx / dt);
             g_mouse.stick[1] = axis(-dy / dt);  // +y up: the mouse pushed away aims up
-            if (GameTweaks::AimReversed()) g_mouse.stick[1] = -g_mouse.stick[1];
+            if (GameTweaks::AimReversed() != g_mouseInvertAimY.load(std::memory_order_relaxed)) {
+                g_mouse.stick[1] = -g_mouse.stick[1];
+            }
         } else if (now - g_mouse.movedNs > 30'000'000ull) {
             g_mouse.stick[0] = g_mouse.stick[1] = 0.0f;  // reads between the mouse's reports keep the last
         }
@@ -861,9 +1056,37 @@ void ApplyMouseMotionLocked(Intent& intent) {
         }
         return;
     }
+    const float camSens = g_mouseCamSens.load(std::memory_order_relaxed);
+    if (!g_mouseCamLocked.load(std::memory_order_relaxed)) {
+        if (g_mouse.lookHeld) {
+            GameTweaks::TouchLook(0.0f, 0.0f, false);
+            g_mouse.lookHeld = false;
+            g_mouse.lookUp = 0.0f;
+        }
+        if (moved) {
+            // Same curve as the sight: 1500 px/s at sensitivity 1 is a full push of the right stick.
+            const auto axis = [camSens](float v) {
+                const float a = std::min(1.0f, std::fabs(v) * camSens / 1500.0f);
+                if (a < 0.005f) return 0.0f;
+                const float out = 0.15f + 0.85f * a;
+                return v < 0.0f ? -out : out;
+            };
+            g_mouse.stick[0] = axis(dx / dt);
+            g_mouse.stick[1] = axis(-dy / dt);  // +y up: the mouse pushed away looks up
+            if (g_mouseInvertCamY.load(std::memory_order_relaxed)) g_mouse.stick[1] = -g_mouse.stick[1];
+        } else if (now - g_mouse.movedNs > 30'000'000ull) {
+            g_mouse.stick[0] = g_mouse.stick[1] = 0.0f;
+        }
+        if (g_mouse.stick[0] != 0.0f || g_mouse.stick[1] != 0.0f) {
+            intent.rStick[0] = g_mouse.stick[0];
+            intent.rStick[1] = g_mouse.stick[1];
+        }
+        return;
+    }
     g_mouse.stick[0] = g_mouse.stick[1] = 0.0f;
     if (dy != 0.0f) {
-        g_mouse.lookUp = std::clamp(g_mouse.lookUp - dy * 0.004f * sens, -1.0f, 1.0f);
+        const float dySigned = g_mouseInvertCamY.load(std::memory_order_relaxed) ? -dy : dy;
+        g_mouse.lookUp = std::clamp(g_mouse.lookUp - dySigned * 0.004f * camSens, -1.0f, 1.0f);
         g_mouse.pitchNs = now;
     } else if (now - g_mouse.pitchNs > 1'500'000'000ull) {
         g_mouse.lookUp *= 0.9f;  // the camera drifts back level once the mouse rests
@@ -871,7 +1094,7 @@ void ApplyMouseMotionLocked(Intent& intent) {
     }
     const bool held = g_mouse.lookUp != 0.0f;
     if (dx != 0.0f || held || g_mouse.lookHeld) {
-        GameTweaks::TouchLook(-dx * 0.0025f * sens, g_mouse.lookUp, held);
+        GameTweaks::TouchLook(-dx * 0.0025f * camSens, g_mouse.lookUp, held);
         g_mouse.lookHeld = held;
     }
 }
@@ -981,13 +1204,102 @@ void SetToggleRun(bool on) {
     g_toggleRun.store(on, std::memory_order_relaxed);
 }
 
+bool MouseAimEnabled() {
+    return g_mouseAim.load(std::memory_order_relaxed);
+}
+
 void SetMouseAim(bool on, float sensitivity) {
     g_mouseAim.store(on, std::memory_order_relaxed);
-    g_mouseSensitivity.store(std::isfinite(sensitivity) ? std::clamp(sensitivity, 0.25f, 3.0f) : 1.0f,
-                             std::memory_order_relaxed);
+    const float s = ClampSens(sensitivity);
+    g_mouseSensitivity.store(s, std::memory_order_relaxed);
+    g_mouseCamSens.store(s, std::memory_order_relaxed);
+    g_mouseAimSens.store(s, std::memory_order_relaxed);
+}
+
+void SetDeviceSensitivities(const DeviceSensitivities& s) {
+    SetGamepadSensitivity(s.gamepadCamera, s.gamepadAim, s.gamepadInvertAimY);
+    SetKeyboardSensitivity(s.keyboardCamera, s.keyboardAim, s.keyboardInvertCameraY);
+    SetMouseSensitivity(s.mouseCamera, s.mouseAim, s.mouseInvertCameraY, s.mouseInvertAimY);
+}
+
+DeviceSensitivities GetDeviceSensitivities() {
+    DeviceSensitivities s;
+    s.gamepadCamera = g_gamepadCamSens.load(std::memory_order_relaxed);
+    s.gamepadAim = g_gamepadAimSens.load(std::memory_order_relaxed);
+    s.gamepadInvertAimY = g_gamepadInvertAimY.load(std::memory_order_relaxed);
+    s.keyboardCamera = g_keyboardCamSens.load(std::memory_order_relaxed);
+    s.keyboardAim = g_keyboardAimSens.load(std::memory_order_relaxed);
+    s.keyboardInvertCameraY = g_keyboardInvertCamY.load(std::memory_order_relaxed);
+    s.mouseCamera = g_mouseCamSens.load(std::memory_order_relaxed);
+    s.mouseAim = g_mouseAimSens.load(std::memory_order_relaxed);
+    s.mouseInvertCameraY = g_mouseInvertCamY.load(std::memory_order_relaxed);
+    s.mouseInvertAimY = g_mouseInvertAimY.load(std::memory_order_relaxed);
+    return s;
+}
+
+void SetGamepadSensitivity(float camera, float aim, bool invertAimY) {
+    g_gamepadCamSens.store(ClampSens(camera), std::memory_order_relaxed);
+    g_gamepadAimSens.store(ClampSens(aim), std::memory_order_relaxed);
+    g_gamepadInvertAimY.store(invertAimY, std::memory_order_relaxed);
+}
+
+void SetKeyboardSensitivity(float camera, float aim, bool invertCameraY) {
+    g_keyboardCamSens.store(ClampSens(camera), std::memory_order_relaxed);
+    g_keyboardAimSens.store(ClampSens(aim), std::memory_order_relaxed);
+    g_keyboardInvertCamY.store(invertCameraY, std::memory_order_relaxed);
+}
+
+void SetMouseSensitivity(float camera, float aim, bool invertCameraY, bool invertAimY) {
+    const float cam = ClampSens(camera);
+    const float a = ClampSens(aim);
+    g_mouseCamSens.store(cam, std::memory_order_relaxed);
+    g_mouseAimSens.store(a, std::memory_order_relaxed);
+    g_mouseSensitivity.store(a, std::memory_order_relaxed);
+    g_mouseInvertCamY.store(invertCameraY, std::memory_order_relaxed);
+    g_mouseInvertAimY.store(invertAimY, std::memory_order_relaxed);
+}
+
+void SetMouseCameraLocked(bool locked) {
+    g_mouseCamLocked.store(locked, std::memory_order_relaxed);
+}
+
+void SetGamepadCameraLocked(bool locked) {
+    g_gamepadCamLocked.store(locked, std::memory_order_relaxed);
+}
+
+void SetLeftStickAxes(int axisX, int axisY) {
+    const bool pair = axisX >= 0 && axisY >= 0 && axisX < 64 && axisY < 64;
+    g_leftAxisX.store(pair ? axisX : -1, std::memory_order_relaxed);
+    g_leftAxisY.store(pair ? axisY : -1, std::memory_order_relaxed);
+}
+
+void LoadDeviceSensitivitiesFromConfig() {
+    DeviceSensitivities s;
+    s.gamepadCamera = static_cast<float>(RuntimeConfigFile::GameValue("gamepad_camera_sensitivity", 1.0));
+    s.gamepadAim = static_cast<float>(RuntimeConfigFile::GameValue("gamepad_aim_sensitivity", 1.0));
+    s.gamepadInvertAimY = RuntimeConfigFile::GameValue("gamepad_invert_aim_y", 0.0) != 0.0;
+    s.keyboardCamera = static_cast<float>(RuntimeConfigFile::GameValue("keyboard_camera_sensitivity", 1.0));
+    s.keyboardAim = static_cast<float>(RuntimeConfigFile::GameValue("keyboard_aim_sensitivity", 1.0));
+    s.keyboardInvertCameraY = RuntimeConfigFile::GameValue("keyboard_invert_camera_y", 0.0) != 0.0;
+    s.mouseCamera = static_cast<float>(RuntimeConfigFile::GameValue("mouse_camera_sensitivity", 1.0));
+    s.mouseAim = static_cast<float>(RuntimeConfigFile::GameValue("mouse_aim_sensitivity", 1.0));
+    s.mouseInvertCameraY = RuntimeConfigFile::GameValue("mouse_invert_camera_y", 0.0) != 0.0;
+    s.mouseInvertAimY = RuntimeConfigFile::GameValue("mouse_invert_aim_y", 0.0) != 0.0;
+    SetDeviceSensitivities(s);
+    if (RuntimeConfigFile::HasGameValue("swap_sticks") || RuntimeConfigFile::HasGameValue("invert_right_y")) {
+        SetStickOptions(RuntimeConfigFile::GameValue("swap_sticks", 0.0) != 0.0,
+                        RuntimeConfigFile::GameValue("invert_right_y", 0.0) != 0.0,
+                        g_rightAxisX.load(std::memory_order_relaxed),
+                        g_rightAxisY.load(std::memory_order_relaxed));
+    }
 }
 
 bool MouseAiming() { return g_mouseAiming.load(std::memory_order_relaxed); }
+
+void ReleaseMouse() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ReleaseMouseLocked();
+}
 
 void TapQte() {
     g_tapCount.fetch_add(1, std::memory_order_relaxed);
@@ -1015,6 +1327,12 @@ void SetTouchSticks(float leftX, float leftY, float rightX, float rightY) {
     g_touchSticks[1].store(leftY, std::memory_order_relaxed);
     g_touchSticks[2].store(rightX, std::memory_order_relaxed);
     g_touchSticks[3].store(rightY, std::memory_order_relaxed);
+}
+
+void SetGyroAim(float x, float y) {
+    const auto clamp = [](float v) { return std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f; };
+    g_gyroAim[0].store(clamp(x), std::memory_order_relaxed);
+    g_gyroAim[1].store(clamp(y), std::memory_order_relaxed);
 }
 
 void SetGamepadMap(const char* map) {
@@ -1091,6 +1409,7 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
     if (chan >= PAD_MAX_CONTROLLERS) {
         return false;
     }
+    if (chan == 0) aurora_note_input_sample();  // input age: console.log "input age"
     std::lock_guard<std::mutex> lock(g_mutex);
     RefreshPadsLocked();
     const bool pad = g_pads[chan].err == PAD_ERR_NONE;
@@ -1154,11 +1473,7 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
                 merge(pad);
             }
         }
-        // Aim Sensitivity: the gamepad / keyboard left stick moves the sight (the touch controls
-        // scale their own values, merged below).
-        if (const float aim = GameTweaks::AimStickScale(); aim != 1.0f) {
-            for (float& v : intent.lStick) v = std::clamp(v * aim, -1.0f, 1.0f);
-        }
+        // Per-device aim sensitivities are applied in PadIntent / KeyboardIntent above (touch scales its own).
         const Intent touch = TouchIntent();
         plusFrom(2, "the touch controls", touch);
         merge(touch);
@@ -1170,12 +1485,29 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         ApplyAimLatch(intent);
         ApplyRunLatch(intent);
         // Alternate Controls: while L / R holds a weapon ready, the gamepad's right stick aims (the game
-        // aims with the left one and leaves the right unused then).
-        if ((intent.cl & (kClL | kClR)) != 0 && (intent.aimStick[0] != 0.0f || intent.aimStick[1] != 0.0f)) {
-            const float aim = GameTweaks::AimStickScale();
+        // aims with the left one and leaves the right unused then). Exception (GitHub #21): while in a
+        // rifle scope or binoculars (LookThroughView / BinocularView), CameraScope / CameraBinocular read
+        // the right stick's Y for zoom, so keep rStick for zoom and let lStick aim.
+        const bool zoomView = GameTweaks::LookThroughView() || GameTweaks::BinocularView();
+        if ((intent.cl & (kClL | kClR)) != 0 && !zoomView &&
+            (intent.aimStick[0] != 0.0f || intent.aimStick[1] != 0.0f)) {
+            const float aim = EffectiveAimScale(g_gamepadAimSens);
             intent.lStick[0] = std::clamp(intent.aimStick[0] * aim, -1.0f, 1.0f);
-            intent.lStick[1] = std::clamp(intent.aimStick[1] * aim, -1.0f, 1.0f);
+            float ay = std::clamp(intent.aimStick[1] * aim, -1.0f, 1.0f);
+            if (g_gamepadInvertAimY.load(std::memory_order_relaxed)) ay = -ay;
+            intent.lStick[1] = ay;
             intent.rStick[0] = intent.rStick[1] = 0.0f;
+        }
+        // Gyro Aim (Android): gated on native aiming from any source (physical gamepad R/L, touch,
+        // keyboard, mouse, or Toggle Aim), not only touch.aiming().
+        const float gx = g_gyroAim[0].load(std::memory_order_relaxed);
+        const float gy = g_gyroAim[1].load(std::memory_order_relaxed);
+        if ((gx != 0.0f || gy != 0.0f) &&
+            ((intent.cl & (kClL | kClR)) != 0 || GameTweaks::PlayerAiming()) &&
+            !GameTweaks::MenuScreen()) {
+            const float gyGame = GameTweaks::AimReversed() ? -gy : gy;
+            intent.lStick[0] = std::clamp(intent.lStick[0] + gx, -1.0f, 1.0f);
+            intent.lStick[1] = std::clamp(intent.lStick[1] + gyGame, -1.0f, 1.0f);
         }
         ApplyMouseMotionLocked(intent);
         ApplyWheelZoomLocked(intent);
@@ -1214,6 +1546,15 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
     sample.clHold = intent.cl;
     if (chan == 0) {
         LogInputLocked(intent);
+        static const bool s_camLog = std::getenv("RE4_CAMERA_LOG") != nullptr;
+        if (s_camLog && (intent.rStick[0] != 0.0f || intent.rStick[1] != 0.0f || GameTweaks::LookThroughView())) {
+            static uint32_t s_logTick = 0;
+            if (++s_logTick % 5u == 0u) {
+                RT_LOGF(RT_TAG_RUNTIME, "camlog-pad: tick=%u cl=0x%04x alt=%d look=%d ls=(%.2f,%.2f) rs=(%.2f,%.2f)\n",
+                        s_logTick, intent.cl, AltControlsOn() ? 1 : 0, GameTweaks::LookThroughView() ? 1 : 0,
+                        intent.lStick[0], intent.lStick[1], intent.rStick[0], intent.rStick[1]);
+            }
+        }
     }
     const auto raw = [](float v) {
         return static_cast<int16_t>(std::clamp(std::lround(std::clamp(v, -1.0f, 1.0f) * 512.0f), -512L, 511L));

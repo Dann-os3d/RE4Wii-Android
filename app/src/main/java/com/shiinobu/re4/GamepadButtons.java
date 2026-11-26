@@ -1,9 +1,12 @@
 package com.shiinobu.re4;
 
 import android.app.Activity;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -50,6 +53,22 @@ final class GamepadButtons {
         final Map<String, String> map = parse(settings.gamepadMap());
         final Sheet sheet = new Sheet(activity, Tr.t("Gamepad Buttons"),
                 Tr.t("Tap a button, then press the gamepad button you want for it."));
+        sheet.view(toggleOption(Tr.t("Swap A/B and X/Y"),
+                Tr.t("On: the face buttons go by their labels (Xbox A is A). Off: by position, like a Wii Classic Controller (A on the right)."),
+                settings.swapFace(), on -> {
+                    settings.setSwapFace(on);
+                    changed.run();
+                }));
+        sheet.view(toggleOption(Tr.t("Swap Sticks"),
+                Tr.t("The right stick moves Leon, the left stick turns the camera."),
+                settings.swapSticks(), on -> {
+                    settings.setSwapSticks(on);
+                    changed.run();
+                }));
+        sheet.action(Tr.t("Move (Left Stick)"), stickSummary(settings.leftStickAxes()), false, false,
+                () -> askStick(true));
+        sheet.action(Tr.t("Camera (Right Stick)"), stickSummary(settings.rightStickAxes()), false, false,
+                () -> askStick(false));
         for (String[] classic : CLASSIC) {
             final String source = map.get(classic[0]);
             sheet.action(title(classic), source == null ? Tr.t("Not on the gamepad") : sourceName(source),
@@ -57,11 +76,43 @@ final class GamepadButtons {
         }
         sheet.action(Tr.t("Reset to Default"), null, false, true, () -> {
             settings.setGamepadMap("");
+            settings.setLeftStickAxes(StickAxes.AUTO);
+            settings.setRightStickAxes(StickAxes.AUTO);
             changed.run();
             show();
         });
         sheet.action(Tr.t("Done"), null, true, false, null);
         sheet.show();
+    }
+
+    private LinearLayout toggleOption(String title, String about, boolean initial,
+                                      java.util.function.Consumer<Boolean> onToggle) {
+        final boolean[] state = {initial};
+        final LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(activity, 8), Ui.dp(activity, 6), Ui.dp(activity, 8), Ui.dp(activity, 6));
+        row.setBackground(Ui.touchBox(activity, Ui.BUTTON, 0, 0));
+        row.setClickable(true);
+        row.setFocusable(true);
+        final LinearLayout words = new LinearLayout(activity);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.addView(Ui.text(activity, title, 13, Ui.TEXT));
+        words.addView(Ui.text(activity, about, 11, Ui.SECONDARY));
+        row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final LinearLayout pillHost = new LinearLayout(activity);
+        final LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        pillParams.leftMargin = Ui.dp(activity, 8);
+        pillHost.addView(Ui.toggle(activity, state[0]));
+        row.addView(pillHost, pillParams);
+        row.setOnClickListener(v -> {
+            state[0] = !state[0];
+            pillHost.removeAllViews();
+            pillHost.addView(Ui.toggle(activity, state[0]));
+            onToggle.accept(state[0]);
+        });
+        return row;
     }
 
     private void ask(String[] classic) {
@@ -87,6 +138,66 @@ final class GamepadButtons {
             return true;
         });
         sheet.action(Tr.t("Not on the gamepad"), null, false, false, () -> assign(classic[0], null));
+        sheet.action(Tr.t("Cancel"), null, false, false, null);
+        sheet.onDismiss(this::show);
+        sheet.show();
+    }
+
+    /** Stick axes this far from where they rested when the sheet opened count as the stick being moved. */
+    private static final int[] STICK_AXES = {MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z,
+            MotionEvent.AXIS_RZ, MotionEvent.AXIS_RX, MotionEvent.AXIS_RY};
+
+    /**
+     * Move / Camera: the player pushes the stick they want and its axis pair (X/Y, Z/RZ or RX/RY) is kept.
+     * Each axis is compared with its first reading, so a trigger that rests at -1 on Z/RZ is not taken.
+     */
+    /** The row's second line: the default, or which axes the player picked. */
+    private static String stickSummary(int mode) {
+        return mode == StickAxes.AUTO
+                ? Tr.t("Default. Change it only if this stick does the wrong thing in the game.")
+                : Tr.t("Set by you") + " (" + StickAxes.modeName(mode) + ")";
+    }
+
+    private void askStick(boolean left) {
+        final Sheet sheet = new Sheet(activity, left ? Tr.t("Move (Left Stick)") : Tr.t("Camera (Right Stick)"),
+                left ? Tr.t("Push the stick you want to move Leon with, all the way.")
+                        : Tr.t("Push the stick you want to turn the camera with, all the way."));
+        final boolean[] done = {false};
+        final float[] rest = new float[STICK_AXES.length];
+        final boolean[] seen = {false};
+        final java.util.function.IntConsumer pick = mode -> {
+            if (done[0]) return;
+            done[0] = true;
+            if (left) {
+                settings.setLeftStickAxes(mode);
+            } else {
+                settings.setRightStickAxes(mode);
+            }
+            changed.run();
+            sheet.dismiss();
+        };
+        sheet.onGamepad((dialog, keyCode, event) -> false, event -> {
+            if ((!fromGamepad(event.getSource()) && !fromGamepad(deviceSources(event.getDevice())))
+                    || event.getAction() != MotionEvent.ACTION_MOVE) return false;
+            if (!seen[0]) {
+                seen[0] = true;
+                for (int i = 0; i < STICK_AXES.length; ++i) rest[i] = event.getAxisValue(STICK_AXES[i]);
+                return true;
+            }
+            int best = -1;
+            float far = 0.6f;
+            for (int i = 0; i < STICK_AXES.length; ++i) {
+                final float d = Math.abs(event.getAxisValue(STICK_AXES[i]) - rest[i]);
+                if (d > far) {
+                    far = d;
+                    best = i;
+                }
+            }
+            if (best >= 0) pick.accept(StickAxes.modeOfAxis(STICK_AXES[best]));
+            return true;
+        });
+        sheet.action(Tr.t("Default"), Tr.t("Use the gamepad's own layout (right for most gamepads)."), false, false,
+                () -> pick.accept(StickAxes.AUTO));
         sheet.action(Tr.t("Cancel"), null, false, false, null);
         sheet.onDismiss(this::show);
         sheet.show();

@@ -1,10 +1,19 @@
 #include "frame_input.h"
+#include "abi_bridge.h"
 #include "hle_stubs.h"
 #include "memory.h"
 #include "hle/controller_status_contract.h"
 #include "wii_remote_input.h"
 
+#include <dolphin/pad.h>
+#include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_timer.h>
+
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbackArg);
 
@@ -42,6 +51,9 @@ void InvokeWpadCallback(uint32_t callback, uint32_t chan, int32_t result)
 int32_t InitializeWpadLibrary()
 {
     g_state.contract.Initialize();
+    // WPADIsMotorEnabled (0x801CC82C) reads s_motorMode at r13 - 24452 (0x8043EA9C), normally
+    // populated by WPADInit from SCGetMotorMode(); mark motor enabled since WPADInit is HLE'd.
+    Memory::Write32(0x8043EA9Cu, 1u);
     return kStatusOk;
 }
 
@@ -214,12 +226,151 @@ extern "C" int32_t WPADProbe_HLE(uint32_t chan, uint32_t typePtr)
 }
 PPC_NATIVE_OVERRIDE(801CC2B0, WPADProbe_HLE, int32_t, (uint32_t chan, uint32_t typePtr), (chan, typePtr));
 
+namespace {
+
+std::atomic<bool> g_wpadRumbleEnabled{true};
+std::array<std::atomic<uint32_t>, WpadContract::kChannelCount> g_motorState{};
+// Channel 0 packed rumble state for Android polling: bits 0..3 = last 4 motor samples, bits 8..31 = sample counter.
+std::atomic<uint32_t> g_rumblePacked{0};
+
+#if !defined(__ANDROID__)
+std::array<bool, WpadContract::kChannelCount> g_desktopMotorOn{};
+std::array<uint64_t, WpadContract::kChannelCount> g_desktopMotorRefreshMs{};
+constexpr uint16_t kDesktopRumbleLow = 0xA000;
+constexpr uint16_t kDesktopRumbleHigh = 0xA000;
+constexpr uint32_t kDesktopRumbleDurationMs = 250;
+constexpr uint64_t kDesktopRumbleRefreshMs = 100;
+
+SDL_Gamepad* GamepadForWpadChannel(uint32_t chan)
+{
+    const s32 index = PADGetIndexForPort(chan);
+    if (index >= 0) {
+        if (SDL_Gamepad* gp = PADGetSDLGamepadForIndex(static_cast<u32>(index))) {
+            return gp;
+        }
+    }
+    if (chan == 0) {
+        // Player 1 merges any connected pad in VirtualRemote::Sample; fall back to the first open gamepad.
+        for (u32 i = 0; i < PAD_MAX_CONTROLLERS; ++i) {
+            if (SDL_Gamepad* gp = PADGetSDLGamepadForIndex(i)) {
+                return gp;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void ApplyDesktopRumble(uint32_t chan, bool on)
+{
+    if (chan >= WpadContract::kChannelCount) {
+        return;
+    }
+    const uint64_t nowMs = SDL_GetTicks();
+    const bool wasOn = g_desktopMotorOn[chan];
+    if (on) {
+        if (!wasOn || nowMs - g_desktopMotorRefreshMs[chan] >= kDesktopRumbleRefreshMs) {
+            if (SDL_Gamepad* gp = GamepadForWpadChannel(chan)) {
+                SDL_RumbleGamepad(gp, kDesktopRumbleLow, kDesktopRumbleHigh, kDesktopRumbleDurationMs);
+            }
+            g_desktopMotorOn[chan] = true;
+            g_desktopMotorRefreshMs[chan] = nowMs;
+        }
+    } else if (wasOn) {
+        if (SDL_Gamepad* gp = GamepadForWpadChannel(chan)) {
+            SDL_RumbleGamepad(gp, 0, 0, 0);
+        }
+        g_desktopMotorOn[chan] = false;
+        g_desktopMotorRefreshMs[chan] = 0;
+    }
+}
+#endif
+
+} // namespace
+
+extern "C" void WPAD_HLE_StopAllMotors()
+{
+    for (uint32_t i = 0; i < WpadContract::kChannelCount; ++i) {
+        g_motorState[i].store(0, std::memory_order_relaxed);
+#if !defined(__ANDROID__)
+        ApplyDesktopRumble(i, false);
+#endif
+    }
+#if !defined(__ANDROID__)
+    for (u32 i = 0; i < PAD_MAX_CONTROLLERS; ++i) {
+        if (SDL_Gamepad* gp = PADGetSDLGamepadForIndex(i)) {
+            SDL_RumbleGamepad(gp, 0, 0, 0);
+        }
+    }
+#endif
+}
+
+extern "C" void WPAD_HLE_SetRumbleEnabled(bool enabled)
+{
+    g_wpadRumbleEnabled.store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+        WPAD_HLE_StopAllMotors();
+    }
+}
+
+extern "C" uint32_t WPAD_HLE_GetRumbleState()
+{
+    return g_rumblePacked.load(std::memory_order_relaxed);
+}
+
 extern "C" void WPADControlMotor_HLE(uint32_t chan, uint32_t command)
 {
-    (void)chan;
-    (void)command;
+    if (chan >= WpadContract::kChannelCount) {
+        return;
+    }
+    const uint32_t on = (command != 0) ? 1u : 0u;
+    const uint32_t prev = g_motorState[chan].exchange(on, std::memory_order_relaxed);
+
+    static const bool s_logMotor = []() {
+        const char* v = std::getenv("RE4_WPAD_MOTOR_LOG");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (s_logMotor && (on != 0 || prev != 0)) {
+        static std::atomic<int> s_motorLogCount{0};
+        const int n = s_motorLogCount.fetch_add(1, std::memory_order_relaxed);
+        if (n < 20) {
+            std::fprintf(stderr, "[wpad] WPADControlMotor_HLE #%d chan=%u command=%u (prev=%u)\n",
+                         n + 1, chan, command, prev);
+        }
+    }
+
+    if (chan == 0) {
+        const uint32_t oldPacked = g_rumblePacked.load(std::memory_order_relaxed);
+        const uint32_t bits = ((oldPacked & 0x7u) << 1) | on;
+        const uint32_t count = ((oldPacked >> 8) + 1u) & 0x00FFFFFFu;
+        g_rumblePacked.store((count << 8) | bits, std::memory_order_relaxed);
+    }
+
+#if !defined(__ANDROID__)
+    const bool allow = g_wpadRumbleEnabled.load(std::memory_order_relaxed);
+    ApplyDesktopRumble(chan, allow && on != 0);
+#endif
 }
 PPC_NATIVE_OVERRIDE(801CC72C, WPADControlMotor_HLE, void, (uint32_t chan, uint32_t command), (chan, command));
+
+// The game's per-frame vibration update (0x8012B44C) stops all rumble when the controller type
+// (r13 - 26660 = 0x8043E1FC) is 2 (Classic Controller: no motor on a real Wii) and only drives
+// WPADControlMotor when it is 1 (Wii Remote). We always play with the Classic Controller, so the
+// type reads as 1 for this one call; nothing else in the function looks at it.
+extern "C" void func_8012B44C(CpuContext* ctx);
+extern "C" void WpadVibMove_8012B44C(CpuContext* ctx)
+{
+    constexpr uint32_t kControllerType = 0x8043E1FCu;
+    const uint32_t type = Memory::Read32(kControllerType);
+    const bool swap = type == 2u && g_wpadRumbleEnabled.load(std::memory_order_relaxed);
+    if (swap) {
+        Memory::Write32(kControllerType, 1u);
+    }
+    func_8012B44C(ctx);
+    if (swap) {
+        Memory::Write32(kControllerType, type);
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8012B44C, WpadVibMove_8012B44C, "WpadVibMove_8012B44C");
 
 extern "C" int32_t WPADGetInfoAsync_HLE(uint32_t chan, uint32_t infoPtr, uint32_t callback)
 {

@@ -60,10 +60,11 @@ bool Suppressed();
 // The same for keys held now: the key that closes the F10 bar must not reach the game as well.
 void SuppressUntilReleased();
 void ResetDefaults();
-// The Android app's Settings > Controls > Keyboard Keys: "classic_a=Space,J|classic_b=Left Shift|..." (the
-// Config.toml keys, SDL scancode names, "None" for no key); actions left out keep their default, and
-// "" is the default layout. Kept in memory only: the app saves it. Any thread.
-void SetFromApp(const std::string& text);
+// One-time move of the Android app's old Settings > Controls > Keyboard Keys ("classic_a=Space,J|
+// classic_b=Left Shift|...": the Config.toml keys, SDL scancode names, "None" for no key; actions left
+// out keep their default) into Config.toml [keyboard], where F10 keeps them now. Does nothing when
+// [keyboard] already holds a key, so keys set in F10 always win.
+void ImportFromApp(const std::string& text);
 
 // Mouse buttons as keys: 0 left, 1 right, 2 middle, 3 X1, 4 X2 (VirtualRemote's captured mouse).
 constexpr int kMouseButtonCount = 5;
