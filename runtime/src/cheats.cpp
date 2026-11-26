@@ -1,4 +1,5 @@
 #include "cheats.h"
+#include "custom_cheats.h"
 #include "guest_interrupt_context.h"
 #include "game_tweaks.h"
 
@@ -559,6 +560,7 @@ void Apply() {
     if (allowed && g_maxMoney.load(std::memory_order_relaxed)) {
         KeepMoney();
     }
+    CustomCheats::Apply(allowed);
     // Steady Aim in the rifle scope: the scope camera (CameraScope::move, 0x800874xx on the Wii) adds a
     // breathing sway whose strength is one constant, rnd_gain2 (0.0005, the only such float in main.dol,
     // read only by 0x8008753C and 0x80087588). Zero while the cheat is on: the sway fades within a second
@@ -986,7 +988,12 @@ void TestArmTick(CpuContext* ctx) {
     const CpuContext saved = *ctx;
     ctx->gpr[3] = pl;
     ctx->gpr[4] = wepNo;
-    ctx->gpr[5] = 0;
+    // RE4_TEST_ARM_TYPE=<n>: weaponLoad's type (pG->weapon_type); 2 = the infrared scope (STA_THERMO_GRAPH on aim).
+    static const uint32_t s_armType = [] {
+        const char* t = std::getenv("RE4_TEST_ARM_TYPE");
+        return t != nullptr ? static_cast<uint32_t>(std::strtoul(t, nullptr, 0)) : 0u;
+    }();
+    ctx->gpr[5] = s_armType;
     func_80138F78(ctx);
     ctx->gpr[3] = pl;
     func_80138F94(ctx);

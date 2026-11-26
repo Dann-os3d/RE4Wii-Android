@@ -1,4 +1,5 @@
 ﻿#include "hle_stubs.h"
+#include "custom_cheats.h"
 #include "isa/big_endian.h"
 #include "hle/dvd_contract.h"
 #include "hle/runtime_parse_helpers.h"
@@ -1253,6 +1254,12 @@ extern "C" void DVDInit_8015EA1C()
             const bool sys = file.path.rfind("sys/", 0) == 0;
             const std::string dvdPath = sys ? "/" + file.path : file.path.substr(file.path.find('/'));
             RegisterFileEntry(dvdPath, ImageHostPath(rootPath, file.path), static_cast<uint32_t>(file.size));
+            if (file.path == "sys/main.dol" && file.size >= 0x100) {
+                uint8_t header[0x100]{};
+                if (g_discImage->Read(file.offset, header, sizeof(header))) {
+                    CustomCheats::RegisterMainDolHeader(header, sizeof(header));
+                }
+            }
         }
     } else {
         // Map "<dvd_root>/files" -> "/"
@@ -1260,6 +1267,11 @@ extern "C" void DVDInit_8015EA1C()
 
         // Map "<dvd_root>/sys" -> "/sys/" (e.g. main.dol, bi2.bin)
         ScanDirectory(rootPath / "sys", "/sys/");
+        std::ifstream dolFile(rootPath / "sys" / "main.dol", std::ios::binary);
+        uint8_t header[0x100]{};
+        if (dolFile && dolFile.read(reinterpret_cast<char*>(header), sizeof(header))) {
+            CustomCheats::RegisterMainDolHeader(header, sizeof(header));
+        }
     }
 
     const auto& overlays = RuntimeRiivolution::Overlays();

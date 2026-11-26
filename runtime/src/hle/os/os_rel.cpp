@@ -32,6 +32,7 @@
 #include <aurora/gfx.h>
 
 #include "abi_bridge.h"
+#include "custom_cheats.h"
 #include "generated/RelHomes.h"
 #include "hle_stubs.h"
 #include "memory.h"
@@ -73,6 +74,30 @@ uint32_t CallGuestOSLink(CpuContext* ctx, uint32_t module, uint32_t bss) {
     ctx->lr = savedLr;
     return ctx->gpr[3];
 }
+
+void RegisterRelExecSections(uint32_t module) {
+    uint32_t numSections = 0;
+    uint32_t secOff = 0;
+    if (!Memory::TryRead32(module + 0x0Cu, numSections) || !Memory::TryRead32(module + 0x10u, secOff)) return;
+    if (numSections == 0 || numSections > 64u) return;
+    const uint32_t tableAddr = (secOff >= 0x80000000u) ? secOff : (module + secOff);
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    for (uint32_t i = 0; i < numSections; ++i) {
+        uint32_t offWord = 0;
+        uint32_t size = 0;
+        if (!Memory::TryRead32(tableAddr + i * 8u, offWord) ||
+            !Memory::TryRead32(tableAddr + i * 8u + 4u, size)) {
+            continue;
+        }
+        if ((offWord & 1u) != 0 && size > 0) {
+            const uint32_t rawAddr = offWord & ~1u;
+            if (rawAddr == 0) continue;
+            const uint32_t addr = (rawAddr >= 0x80000000u) ? rawAddr : (module + rawAddr);
+            ranges.emplace_back(addr, addr + size);
+        }
+    }
+    if (!ranges.empty()) CustomCheats::RegisterRelTextRanges(module, ranges);
+}
 } // namespace
 
 extern "C" void RelLink_HLE_80117888(CpuContext* ctx) {
@@ -86,6 +111,7 @@ extern "C" void RelLink_HLE_80117888(CpuContext* ctx) {
         RT_LOGF(RT_TAG_OS, "[rel] module %u at 0x%08X has no home: linking in place (its code is not translated)\n",
                 id, buffer);
         ctx->gpr[3] = CallGuestOSLink(ctx, buffer, gameBss);
+        if (ctx->gpr[3] != 0) RegisterRelExecSections(buffer);
         return;
     }
 
@@ -93,6 +119,7 @@ extern "C" void RelLink_HLE_80117888(CpuContext* ctx) {
         CopyGuest(home->home, buffer, home->fileSize);
     }
     const uint32_t result = CallGuestOSLink(ctx, home->home, home->bss);
+    if (result != 0) RegisterRelExecSections(home->home);
     if (result != 0 && buffer != home->home) {
         LinkedBuffer linked{home->home, {}};
         std::memcpy(linked.header.data(), Memory::GetPointer(buffer, kModuleHeaderSize), kModuleHeaderSize);
@@ -149,6 +176,7 @@ extern "C" void RelUnlink_HLE_80117844(CpuContext* ctx) {
     }
     ctx->gpr[3] = module;
     InvokeDirectCpu<0x8017C060u>(ctx);  // OSUnlink(module)
+    CustomCheats::UnregisterRelTextRanges(module);
     ctx->lr = savedLr;
     if (restoreHeader) {
         // On the console the buffer is the module, so a relink of the same buffer without reading

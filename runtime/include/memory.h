@@ -83,9 +83,45 @@ public:
     // full mapping behavior and only convert an unmapped address into a failure
     // result; they are deliberately not MemoryInline::Try*GuestScalar, which is
     // the translated-code fast path over the page table.
+    static bool TryRead8(uint32_t addr, uint8_t& value) noexcept {
+        try {
+            value = Read8(addr);
+            return true;
+        } catch (const AccessViolation&) {
+            return false;
+        }
+    }
+
+    static bool TryRead16(uint32_t addr, uint16_t& value) noexcept {
+        try {
+            value = Read16(addr);
+            return true;
+        } catch (const AccessViolation&) {
+            return false;
+        }
+    }
+
     static bool TryRead32(uint32_t addr, uint32_t& value) noexcept {
         try {
             value = Read32(addr);
+            return true;
+        } catch (const AccessViolation&) {
+            return false;
+        }
+    }
+
+    static bool TryWrite8(uint32_t addr, uint8_t value) noexcept {
+        try {
+            Write8(addr, value);
+            return true;
+        } catch (const AccessViolation&) {
+            return false;
+        }
+    }
+
+    static bool TryWrite16(uint32_t addr, uint16_t value) noexcept {
+        try {
+            Write16(addr, value);
             return true;
         } catch (const AccessViolation&) {
             return false;

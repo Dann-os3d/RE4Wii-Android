@@ -62,6 +62,7 @@ final class CrashReport {
                 error.printStackTrace(new PrintWriter(trace));
                 write(new File(dir(app), "crash_java.txt"), header(app) + "thread: " + thread.getName()
                         + "\n\n" + trace);
+                GeckoCodes.markCrashedIfActive(app);
             } catch (Throwable ignored) {
             }
             if (previous != null) previous.uncaughtException(thread, error);
@@ -176,6 +177,7 @@ final class CrashReport {
             }
             final File log = new File(dir, "last_crash.txt");
             write(log, text.toString());
+            GeckoCodes.markCrashedIfActive(context);
             return reasonName(newest.getReason()) + " → " + log.getAbsolutePath();
         } catch (Throwable e) {
             Log.w(TAG, "could not read the game's last exit", e);
