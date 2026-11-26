@@ -1053,6 +1053,215 @@ extern "C" void SteadyAim_Shake_80141C30(CpuContext* ctx) {
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80141C30, SteadyAim_Shake_80141C30, "SteadyAim_Shake_80141C30");
 
+// Steady Aim breath: with 0x8013BDD0's random walk zeroed, the remaining periodic laser sway comes
+// from the aim-hold looping animation (pl->Motion.Seq_frame 0..39 for handgun/TMP, 0..59 for
+// shotgun) rotating the right hand and attached weapon. Firing (fire00) already switches to frame 0
+// of the fire motion. While aiming in Classic/GC mode, evaluate the laser ray (cObjWep::getMarkerPos
+// 0x8005EA5C) at Seq_frame = 0 and restore the animated skeleton immediately so the character keeps
+// breathing normally while the laser stays still and aligned with shots. Env switch:
+// RE4_STEADY_AIM_BREATH=0 keeps the breathing sway.
+extern "C" void func_8005EA5C(CpuContext* ctx);  // cObjWep::getMarkerPos(Vec* lpos, Vec* lcross)
+extern "C" void func_8011D3F4(CpuContext* ctx);  // MotionMoveCore(cModel*, MOTION_INFO*, CAMERA*)
+extern "C" void func_80119D10(CpuContext* ctx);  // cModel::partsMatCalc()
+extern "C" void func_8011D334(CpuContext* ctx);  // MotionMove blend pose save into cParts::motParts
+extern "C" void func_80119D50(CpuContext* ctx);  // cModel::matBlend / pose blend(mode, pMotionB, f1=Brate)
+extern "C" void func_80131808(CpuContext* ctx);  // cPlBody::waistMove()
+extern "C" void func_8011A158(CpuContext* ctx);  // cModel::partsWorldCalc()
+
+namespace {
+bool SteadyAimBreathEnabled() {
+    static const bool s_killOff = [] {
+        const char* e = std::getenv("RE4_STEADY_AIM_BREATH");
+        return e != nullptr && e[0] == '0';
+    }();
+    if (s_killOff) return false;
+    static const bool s_envSteady = Cheats::EnvOn("RE4_STEADY_AIM");
+    return (s_envSteady || Cheats::g_steadyAim.load(std::memory_order_relaxed)) && CheatsAllowed();
+}
+
+struct SavedParts {
+    uint32_t addr = 0;
+    uint8_t bytes[0x1D8];
+};
+
+bool SavePartsChain(uint32_t first, std::vector<SavedParts>& out, size_t maxParts) {
+    out.clear();
+    uint32_t p = first;
+    while (p != 0 && out.size() < maxParts) {
+        if (!Cheats::GuestPointer(p) || !Memory::Contains(p, 0x1D8u)) return false;
+        SavedParts sp;
+        sp.addr = p;
+        std::memcpy(sp.bytes, Memory::GetPointer(p, 0x1D8u), 0x1D8u);
+        out.push_back(sp);
+        if (!Memory::TryRead32(p + 244u, p)) return false;
+    }
+    return !out.empty() && p == 0;
+}
+
+void RestorePartsChain(const std::vector<SavedParts>& saved) {
+    for (const auto& sp : saved) {
+        std::memcpy(Memory::GetPointer(sp.addr, 0x1D8u), sp.bytes, 0x1D8u);
+    }
+}
+} // namespace
+
+extern "C" void SteadyAim_GetMarkerPos_8005EA5C(CpuContext* ctx) {
+    if (!SteadyAimBreathEnabled()) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    uint32_t ctrlType = 0, pG = 0, pl = 0, plWep = 0, mWep = 0;
+    if (!Memory::TryRead32(0x8043E1FCu, ctrlType) || ctrlType == 1u ||  // Wii Remote IR uses camera trajectory
+        !Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
+        !Memory::Contains(pG + 20416u, 2u) ||
+        !Memory::TryRead32(0x8043DEA0u, pl) || !Cheats::GuestPointer(pl) ||
+        !Memory::Contains(pl, 2000u)) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    const uint8_t wepNo = Memory::Read8(pG + 20416u);
+    const uint8_t wepType = Memory::Read8(pG + 20417u);
+    // Scoped / camera-trajectory weapons (rifles 9/10, bow 13, scoped 14) keep kScopeSwayGain.
+    if (wepNo == 9u || wepNo == 10u || wepNo == 13u || (wepNo == 14u && wepType == 1u)) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    const uint32_t wep = ctx->gpr[3];
+    if (!Memory::TryRead32(pl + 1964u, plWep) || !Cheats::GuestPointer(plWep) ||
+        !Memory::TryRead32(plWep + 52u, mWep) || mWep != wep || !Memory::Contains(wep, 0x100u)) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    // Only in aim-hold (r_no_0=0, r_no_1=6, r_no_2=1, r_no_3=1) once the draw/recoil blend finishes.
+    uint32_t rno = 0;
+    if (!Memory::TryRead32(pl + 0xFCu, rno) || rno != 0x00060101u) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    const uint32_t motAddr = pl + 472u;
+    uint32_t pMot = 0;
+    if (!Memory::TryRead32(motAddr, pMot) || !Cheats::GuestPointer(pMot) ||
+        Memory::Read8(motAddr + 0xC5u) != 0u) {  // Hokan_cnt > 0: draw/recoil blend still running
+        func_8005EA5C(ctx);
+        return;
+    }
+    uint32_t plList = 0, wepList = 0, pMotB = 0, body = 0;
+    if (!Memory::TryRead32(pl + 244u, plList) || !Memory::TryRead32(wep + 244u, wepList)) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    Memory::TryRead32(pl + 680u, pMotB);
+    Memory::TryRead32(pl + 1976u, body);
+    const bool hasMotB = Cheats::GuestPointer(pMotB) && Memory::Contains(pMotB, 0xD0u);
+
+    thread_local std::vector<SavedParts> s_plParts;
+    thread_local std::vector<SavedParts> s_wepParts;
+    if (!SavePartsChain(plList, s_plParts, 256u) || !SavePartsChain(wepList, s_wepParts, 64u)) {
+        func_8005EA5C(ctx);
+        return;
+    }
+    static bool s_logged = false;
+    if (!s_logged) {
+        s_logged = true;
+        RT_LOGF(RT_TAG_OS, "cheats: steady aim breath active (plParts=%zu, wepParts=%zu)\n",
+                s_plParts.size(), s_wepParts.size());
+    }
+
+    uint8_t savedPlMat[48];
+    uint8_t savedPlRScale[12];
+    uint8_t savedMot[0xD0];
+    uint8_t savedMotB[0xD0];
+    std::memcpy(savedPlMat, Memory::GetPointer(pl + 12u, sizeof(savedPlMat)), sizeof(savedPlMat));
+    std::memcpy(savedPlRScale, Memory::GetPointer(pl + 184u, sizeof(savedPlRScale)), sizeof(savedPlRScale));
+    std::memcpy(savedMot, Memory::GetPointer(motAddr, sizeof(savedMot)), sizeof(savedMot));
+    if (hasMotB) std::memcpy(savedMotB, Memory::GetPointer(pMotB, sizeof(savedMotB)), sizeof(savedMotB));
+
+    // Tell MotionMoveCore / HermiteInterpolation to search from keyframe 0 (cParts::motParts.flags
+    // bit 26 = 0x04000000) instead of scanning forward from the current animated key history.
+    for (const auto& sp : s_plParts) {
+        const uint32_t fl = Memory::Read32(sp.addr + 448u);
+        Memory::Write32(sp.addr + 448u, fl | 0x04000000u);
+    }
+
+    const CpuContext savedCtx = *ctx;
+    const uint32_t scratchSp = (savedCtx.gpr[1] - 0x40u) & ~0xFu;
+
+    auto setFrameZero = [](uint32_t mAddr) {
+        const uint16_t attr = Memory::Read16(mAddr + 0x40u);
+        Memory::Write16(mAddr + 0x40u, static_cast<uint16_t>(attr | 0x8000u));  // use Seq_frame directly
+        Memory::Write16(mAddr + 0xACu, 0u);                                     // Seq.Frame = 0
+        Memory::Write32(mAddr + 0xB8u, 0u);                                     // Seq_frame = 0.0f
+    };
+
+    // Evaluate the exact breath-free aim pose at Seq_frame = 0 (mirroring MotionMove without advancing
+    // sequence frames or firing events), apply waist twist, update world matrices, then call getMarkerPos.
+    setFrameZero(motAddr);
+    ctx->gpr[1] = scratchSp;
+    ctx->gpr[3] = pl;
+    ctx->gpr[4] = motAddr;
+    ctx->gpr[5] = 0u;
+    func_8011D3F4(ctx);
+
+    ctx->gpr[1] = scratchSp;
+    ctx->gpr[3] = pl;
+    func_80119D10(ctx);
+
+    if (hasMotB) {
+        uint32_t motBMot = 0, motBFlag = 0, brateBits = 0;
+        Memory::TryRead32(pMotB, motBMot);
+        Memory::TryRead32(pMotB + 0x44u, motBFlag);
+        Memory::TryRead32(pMotB + 0xC8u, brateBits);
+        float brate = 0.0f;
+        std::memcpy(&brate, &brateBits, sizeof(brate));
+        if (Cheats::GuestPointer(motBMot) && (motBFlag & 0x80000000u) == 0u && brate != 0.0f) {
+            ctx->gpr[1] = scratchSp;
+            ctx->gpr[3] = pl;
+            func_8011D334(ctx);
+
+            setFrameZero(pMotB);
+            ctx->gpr[1] = scratchSp;
+            ctx->gpr[3] = pl;
+            ctx->gpr[4] = pMotB;
+            ctx->gpr[5] = 0u;
+            func_8011D3F4(ctx);
+
+            ctx->gpr[1] = scratchSp;
+            ctx->gpr[3] = pl;
+            ctx->gpr[4] = 0u;
+            ctx->gpr[5] = pMotB;
+            ctx->fpr[1].d = static_cast<double>(brate);
+            func_80119D50(ctx);
+        }
+    }
+
+    if (Cheats::GuestPointer(body)) {
+        ctx->gpr[1] = scratchSp;
+        ctx->gpr[3] = body;
+        ctx->gpr[4] = 0u;
+        func_80131808(ctx);
+    }
+
+    ctx->gpr[1] = scratchSp;
+    ctx->gpr[3] = pl;
+    func_8011A158(ctx);
+
+    ctx->gpr[1] = scratchSp;
+    ctx->gpr[3] = wep;
+    func_8011A158(ctx);
+
+    *ctx = savedCtx;
+    func_8005EA5C(ctx);
+
+    // Restore the animated pose byte-for-byte so character breathing keeps playing normally.
+    std::memcpy(Memory::GetPointer(pl + 12u, sizeof(savedPlMat)), savedPlMat, sizeof(savedPlMat));
+    std::memcpy(Memory::GetPointer(pl + 184u, sizeof(savedPlRScale)), savedPlRScale, sizeof(savedPlRScale));
+    std::memcpy(Memory::GetPointer(motAddr, sizeof(savedMot)), savedMot, sizeof(savedMot));
+    if (hasMotB) std::memcpy(Memory::GetPointer(pMotB, sizeof(savedMotB)), savedMotB, sizeof(savedMotB));
+    RestorePartsChain(s_plParts);
+    RestorePartsChain(s_wepParts);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8005EA5C, SteadyAim_GetMarkerPos_8005EA5C, "SteadyAim_GetMarkerPos_8005EA5C");
+
 // Auto Aim lock. The game's lock-on (CFG_LOCK_ON, KeepAutoAim) picks its target in SearchLockEm
 // (0x8013ABFC, r3 = from, r4 = the target to pass over) and turns the aim to it for 10 frames
 // (lockMove 0x8013A448, r3 = cPlWep: m_LockTime u8 +0x40, PlWepAutoTrack 0x8013BF3C) at the enemy's lock

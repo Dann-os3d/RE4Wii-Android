@@ -57,7 +57,8 @@ final class ReleaseNotes {
                     "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes (ASM codes do not work in this port); automatically turned off after a crash.",
                     "Game Vibration moved to Controls > Comfort (in both Android Settings and F10).",
                     "Sensitivity sliders (Touch, Gyro, Gamepad, Keyboard, and Mouse) now go up to 6x (25%–200%, then 3x, 4x, 5x, 6x).",
-                    "Cheats: the Weapons and Items group is now called Inventory."},
+                    "Cheats: the Weapons and Items group is now called Inventory.",
+                    "Mods folder (Settings > Textures > Mods): place Wii disc-file mod packs in RE4Wii/Mods/<pack>/, toggle and order them with priority arrows (changes apply after a restart). Files that do not match the Wii disc or exceed the game's fixed buffer are left out safely."},
                 new String[] {
                     "Fixed the game not starting on phones where the Android/data folder can't be created (seen on an Infinix with Android 15): the game's data now goes to the app's internal storage there.",
                     "The game's code runs lighter: about 2-6% less CPU work per frame on a Snapdragon 730G test phone, and the sound mixer costs less too. Weaker phones hold 30 FPS more often and stay a little cooler.",
@@ -75,7 +76,8 @@ final class ReleaseNotes {
                     "Dynamic Resolution no longer drops the resolution for the short hitch when the attache case or a menu opens, and in rooms where a lower resolution does not make the GPU faster it goes back up instead of staying blurry.",
                     "Closing the app (swipe away or Force stop) during \"Preparing shaders\" no longer makes every later start prepare shaders one at a time; only a real crash does, and an update tries the fast way again (also in 1.x).",
                     "PowerVR BXM phones: when the shader cache is off after a crash, entering a room waits a moment for that room's shaders instead of showing it with objects missing.",
-                    "Fixes taken from the Aurora and WiiCompiled projects: 1024-pixel textures, controller mappings no longer lost when one controller fails, safer save file (NAND) reads and writes, and shaders that are only saved once they compile."},
+                    "Fixes taken from the Aurora and WiiCompiled projects: 1024-pixel textures, controller mappings no longer lost when one controller fails, safer save file (NAND) reads and writes, and shaders that are only saved once they compile.",
+                    "Steady Aim also stops the aiming pose's breathing sway on the laser sight (the character still breathes normally, and shots stay lined up with the laser)."},
                 new String[] {
                     "Adreno 710 phones on their own GPU driver can stay on a black or grey screen at the start. Install a Turnip driver (.zip) in Settings > GPU Driver and use the Vulkan renderer until this is fixed.",
                     "60 FPS adds a picture between two of the game's frames. Fast moves, fire and water can still look like 30 FPS there; 60 FPS Adaptive or 30 FPS look steadier."}),

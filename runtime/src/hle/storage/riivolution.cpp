@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -92,8 +93,23 @@ std::string RiivoComparablePath(const fs::path& path) {
     return text;
 }
 
+bool HasOffSuffix(const fs::path& path) {
+    std::string name = PathToUtf8(path.filename());
+    RuntimeHle::LowerInPlace(name);
+    return name.size() > 4 && name.compare(name.size() - 4, 4, ".off") == 0;
+}
+
+bool ModsDisabledByEnv() {
+    const char* v = std::getenv("RE4_MODS");
+    return v != nullptr && v[0] == '0';
+}
+
 void RiivoAddRoot(std::vector<RuntimeRiivolution::Overlay>& overlays, fs::path root,
                   const char* source) {
+    if (HasOffSuffix(root)) {
+        RT_LOG(RT_TAG_DVD) << "DVD: mod " << PathToUtf8(root.filename()) << " is switched off" << std::endl;
+        return;
+    }
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {
         RT_LOG(RT_TAG_RIIVOLUTION) << "rejected overlay root (" << (source ? source : "unknown")
@@ -123,15 +139,69 @@ void RiivoAddRoot(std::vector<RuntimeRiivolution::Overlay>& overlays, fs::path r
 std::vector<RuntimeRiivolution::Overlay> RiivoDiscoverRoots() {
     std::vector<RuntimeRiivolution::Overlay> overlays;
 
+    if (ModsDisabledByEnv()) {
+        RT_LOG(RT_TAG_DVD) << "DVD: mods disabled (RE4_MODS=0)" << std::endl;
+        return overlays;
+    }
+
     // Discovery order is precedence order: DVDInit applies the roots in
-    // reverse, so an explicitly configured root (command line first, then
-    // Config.toml) always outranks the mod manifest.
-    for (const auto& root : RuntimeConfigFile::OverlayRoots()) {
-        // A relative overlay root resolves against the config file that named
-        // it, never against whatever working directory the process happened
-        // to be started in.
-        RiivoAddRoot(overlays, RuntimeNandPath::ResolveConfiguredPath(root),
-                     "command line or Config.toml");
+    // reverse, so higher entries win. Explicit env overrides (RE4_MOD_ROOTS,
+    // or RE4_MODS_DIR without RE4_MOD_ROOTS) take precedence over Config.toml.
+    const char* envModRoots = std::getenv("RE4_MOD_ROOTS");
+    const char* envModsDir = std::getenv("RE4_MODS_DIR");
+    const auto scanModsDir = [&](const fs::path& modsDir) {
+        std::error_code ec;
+        if (!fs::is_directory(modsDir, ec)) {
+            return;
+        }
+        std::vector<fs::path> packs;
+        for (const auto& entry : fs::directory_iterator(modsDir, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            std::error_code dirEc;
+            if (!entry.is_directory(dirEc) || dirEc) continue;
+            const std::string name = PathToUtf8(entry.path().filename());
+            if (name.empty() || name[0] == '.') continue;
+            packs.push_back(entry.path());
+        }
+        std::sort(packs.begin(), packs.end(), [](const fs::path& a, const fs::path& b) {
+            std::string sa = PathToUtf8(a.filename());
+            std::string sb = PathToUtf8(b.filename());
+            RuntimeHle::LowerInPlace(sa);
+            RuntimeHle::LowerInPlace(sb);
+            return sa < sb;
+        });
+        for (const auto& pack : packs) {
+            RiivoAddRoot(overlays, pack, "Mods folder");
+        }
+    };
+
+    if (envModRoots != nullptr) {
+        const std::string list(envModRoots);
+        size_t begin = 0;
+        while (begin < list.size()) {
+            const size_t end = list.find(';', begin);
+            const std::string item = RuntimeConfigFile::Trim(
+                std::string_view(list).substr(begin, end == std::string::npos ? std::string::npos : end - begin));
+            if (!item.empty()) {
+                RiivoAddRoot(overlays, RuntimeNandPath::ResolveConfiguredPath(item), "RE4_MOD_ROOTS");
+            }
+            if (end == std::string::npos) {
+                break;
+            }
+            begin = end + 1;
+        }
+    } else if (envModsDir != nullptr && envModsDir[0] != '\0') {
+        scanModsDir(PathFromUtf8(envModsDir));
+    } else if (!RuntimeConfigFile::OverlayRoots().empty()) {
+        for (const auto& root : RuntimeConfigFile::OverlayRoots()) {
+            // A relative overlay root resolves against the config file that named
+            // it, never against whatever working directory the process happened
+            // to be started in.
+            RiivoAddRoot(overlays, RuntimeNandPath::ResolveConfiguredPath(root),
+                         "command line or Config.toml");
+        }
+    } else {
+        scanModsDir(RuntimeConfigFile::ResolveConfigPath().parent_path() / "Mods");
     }
 
     // The one canonical Retro Rewind installation setup recorded. Only the

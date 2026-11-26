@@ -129,6 +129,7 @@ final class AppFiles {
             "RE4Wii: what each folder is for\n"
             + "\n"
             + "Textures/  Texture mods, one folder per mod. How: Textures/README.txt.\n"
+            + "Mods/      Game file mods (models, audio, archives), one folder per pack. How: Mods/README.txt.\n"
             + "HD-Cache/  Textures made sharper by HD Textures. Safe to delete: made again while playing.\n"
             + "Saves/     Save backups (game menu > Save Data).\n"
             + "Logs/      A log of each game run, for bug reports (game menu > System > Share Log).\n"
@@ -139,6 +140,7 @@ final class AppFiles {
             + "--- Bahasa Indonesia ---\n"
             + "\n"
             + "Textures/  Mod tekstur, satu folder per mod. Caranya: Textures/README.txt.\n"
+            + "Mods/      Mod file game (model, suara, arsip), satu folder per paket. Caranya: Mods/README.txt.\n"
             + "HD-Cache/  Tekstur yang dipertajam HD Textures. Aman dihapus: dibuat lagi saat bermain.\n"
             + "Saves/     Cadangan save (menu game > Save Data).\n"
             + "Logs/      Log tiap kali game dijalankan, untuk lapor bug (menu game > System > Share Log).\n"
@@ -180,6 +182,39 @@ final class AppFiles {
             + "Membuat mod: nyalakan Dump Textures lalu main. Tiap tekstur yang tampil disimpan ke Textures/Dump\n"
             + "dengan nama yang dibutuhkan penggantinya. Edit salinannya, taruh di folder mod-mu, lalu matikan\n"
             + "Dump Textures. File yang ditaruh langsung di Textures/ tampil sebagai \"Loose files\".\n";
+
+    private static final String MODS_README =
+            "Game file mods\n"
+            + "\n"
+            + "1. Put each mod pack in its own folder here, mirroring the Wii disc layout:\n"
+            + "     Mods/My Mod/Em/wep02.drs\n"
+            + "   or with a files/ subfolder:\n"
+            + "     Mods/My Mod/files/Em/wep02.drs\n"
+            + "   Riivolution packs (Mods/My Mod/riivolution/*.xml) also work.\n"
+            + "2. Paths ignore upper/lower case. Files that do not match a Wii disc file (RB4E08), archives\n"
+            + "   for another version (such as GameCube .drs with a GameCube REL), or files larger than the\n"
+            + "   game's fixed buffer are left out safely and listed in console.log and Loaded.txt.\n"
+            + "3. Settings > Textures > Mods: turn on Game Mods, tick the packs to use and order them with\n"
+            + "   the arrows (top wins when two packs replace the same file), then restart.\n"
+            + "   Renaming a pack folder to end with .off switches it off.\n"
+            + "4. Original files come from your own extracted Wii disc. Save warning: mods that change room\n"
+            + "   or item data can make a save incompatible if you turn them off later -- back up saves first.\n"
+            + "\n"
+            + "--- Bahasa Indonesia ---\n"
+            + "\n"
+            + "1. Taruh tiap paket mod di foldernya sendiri di sini, meniru struktur file disc Wii:\n"
+            + "     Mods/Mod Saya/Em/wep02.drs\n"
+            + "   atau dengan subfolder files/:\n"
+            + "     Mods/Mod Saya/files/Em/wep02.drs\n"
+            + "   Paket Riivolution (Mods/Mod Saya/riivolution/*.xml) juga didukung.\n"
+            + "2. Path tidak membedakan huruf besar/kecil. File yang tidak ada di disc Wii (RB4E08), arsip\n"
+            + "   untuk versi lain (misalnya .drs GameCube dengan REL GameCube), atau file lebih besar dari\n"
+            + "   buffer game dilewati dengan aman dan dicatat di console.log serta Loaded.txt.\n"
+            + "3. Pengaturan > Textures > Mods: nyalakan Game Mods, centang paket yang dipakai dan urutkan\n"
+            + "   dengan panah (yang paling atas menang bila dua paket mengganti file sama), lalu restart.\n"
+            + "   Menambahkan akhiran .off pada nama folder paket akan mematikannya.\n"
+            + "4. File asli diambil dari hasil ekstrak disc Wii milik sendiri. Peringatan save: mod yang\n"
+            + "   mengubah data ruangan atau item bisa membuat save tidak cocok bila dimatikan -- backup dulu.\n";
 
     /**
      * Shared storage ignores case, so an older "basara2heroes" (or "hd-cache") would be used as is and
@@ -290,6 +325,15 @@ final class AppFiles {
         fixCase(dir, new File(dir, "Dump"));  // 1.1: textures/dump
         noMedia(dir);
         writeIfChanged(new File(dir, "README.txt"), TEXTURES_README);
+        return dir;
+    }
+
+    /** Disc-file mods: <homeDir>/Mods, or null without "All files access". */
+    static File modsDir() {
+        final File dir = homeSub("Mods");
+        if (dir == null) return null;
+        noMedia(dir);
+        writeIfChanged(new File(dir, "README.txt"), MODS_README);
         return dir;
     }
 
@@ -600,8 +644,25 @@ final class AppFiles {
                 + "\n[network]\nenabled = false\n"
                 + "\n[discord]\nenabled = false\n"
                 + "\n[paths]\n"
-                + "dvd_root = '" + game + "'\n";
+                + "dvd_root = '" + game + "'\n"
+                + modOverlayRootsToml(context, settings);
         writeReplacing(config, text + keptSections(config));
+    }
+
+    private static String modOverlayRootsToml(Context context, AppSettings settings) {
+        if (!settings.modsEnabled() || !hasFileAccess(context)) return "";
+        final File dir = modsDir();
+        if (dir == null) return "";
+        final java.util.List<String> roots = ModPacks.activeRoots(ModPacks.load(settings, dir), dir);
+        if (roots.isEmpty()) return "";
+        final StringBuilder out = new StringBuilder("overlay_roots = [");
+        for (int i = 0; i < roots.size(); ++i) {
+            if (i > 0) out.append(", ");
+            final String escaped = roots.get(i).replace("\\", "\\\\").replace("\"", "\\\"");
+            out.append('"').append(escaped).append('"');
+        }
+        out.append("]\n");
+        return out.toString();
     }
 
     /**

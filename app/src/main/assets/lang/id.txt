@@ -925,6 +925,37 @@ Fixed the game not starting on phones where the Android/data folder can't be cre
 Game Vibration moved to Controls > Comfort (in both Android Settings and F10).	Getar Game dipindahkan ke Kontrol > Kenyamanan (di Pengaturan Android maupun F10).
 Sensitivity sliders (Touch, Gyro, Gamepad, Keyboard, and Mouse) now go up to 6x (25%–200%, then 3x, 4x, 5x, 6x).	Slider sensitivitas (Sentuh, Gyro, Gamepad, Keyboard, dan Mouse) kini sampai 6x (25%–200%, lalu 3x, 4x, 5x, 6x).
 PowerVR BXM phones (such as the moto g55 and Dimensity 7020 devices): prepared shaders are kept between starts again so later starts load in seconds, with fewer shaders held in memory at once and an automatic fallback after a crash.	HP PowerVR BXM (seperti moto g55 dan perangkat Dimensity 7020): shader yang sudah disiapkan kini disimpan lagi antar sesi sehingga start berikutnya hanya butuh beberapa detik, dengan lebih sedikit shader aktif di memori dan fallback otomatis jika terjadi crash.
+Texture Mods	Mod Tekstur
+Game Mods	Mod Game
+Mod Packs	Paket Mod
+Replace disc files from folders in 	Ganti file disc dari folder di 
+. Changes apply after a restart.	. Perubahan berlaku setelah restart.
+⚠ Mods that change room or item data can make a save incompatible if turned off later. Back up your saves first.	⚠ Mod yang mengubah data ruangan atau item bisa membuat save tidak cocok bila dimatikan nanti. Cadangkan save terlebih dulu.
+No mod packs yet. Put each pack in its own folder in 	Belum ada paket mod. Taruh tiap paket di foldernya sendiri di 
+Tap a pack to tick it, i for matched and left-out files. The higher pack wins when two replace the same disc file.	Ketuk paket untuk mencentang, i untuk melihat file cocok dan dilewati. Paket lebih atas menang bila dua paket mengganti file yang sama.
+Checking the mod packs…	Memeriksa paket mod…
+Off: the game uses its own disc files.	Mati: game memakai file disc aslinya.
+No pack ticked: the game uses its own disc files.	Belum ada paket dicentang: game memakai file disc aslinya.
+%d packs on, %d files, %s	%d paket aktif, %d file, %s
+In game now: %d files replaced, %d left out.	Sedang dipakai: %d file diganti, %d dilewati.
+Last run: %d files replaced, %d left out.	Sesi terakhir: %d file diganti, %d dilewati.
+Changes apply after a restart.	Perubahan berlaku setelah restart.
+%d files are in more than one ticked pack: the higher pack's are used.	%d file ada di lebih dari satu paket aktif: paket lebih atas yang dipakai.
+off (.off)	mati (.off)
+⚠ empty	⚠ kosong
+⚠ 0 matched, %d left out	⚠ 0 cocok, %d dilewati
+✓ %d matched, %d left out	✓ %d cocok, %d dilewati
+✓ %d matched	✓ %d cocok
+Riivolution XML	XML Riivolution
+files/ folder	folder files/
+disc-shaped folder	folder berbentuk disc
+%d files (%s), %s.	%d file (%s), %s.
+This folder ends with .off, so it is switched off. Rename it to enable.	Folder ini berakhiran .off sehingga dimatikan. Ganti namanya untuk mengaktifkan.
+Last start: %d files matched the disc, %d left out.	Start terakhir: %d file cocok dengan disc, %d dilewati.
+Example left out: 	Contoh dilewati: 
+Not loaded yet: restart the game to apply.	Belum dimuat: restart game untuk menerapkan.
+%d files are covered by a pack higher in the list.	%d file tertutup oleh paket lebih atas di daftar.
+Mods folder (Settings > Textures > Mods): place Wii disc-file mod packs in RE4Wii/Mods/<pack>/, toggle and order them with priority arrows (changes apply after a restart). Files that do not match the Wii disc or exceed the game's fixed buffer are left out safely.	Folder Mods (Pengaturan > Tekstur > Mods): taruh paket mod file disc Wii di RE4Wii/Mods/<paket>/, centang dan urutkan dengan panah prioritas (berlaku setelah restart). File yang tidak cocok dengan disc Wii atau melebihi buffer game dilewati dengan aman.
 Experimental	Eksperimental
 This update installs Stable	Update ini memasang versi Stable
 You're on the Experimental build. Updating here replaces it with the Stable build of RE4 	Kamu memakai versi Experimental. Update di sini menggantinya dengan versi Stable RE4 
@@ -940,3 +971,4 @@ Dynamic Resolution no longer drops the resolution for the short hitch when the a
 Closing the app (swipe away or Force stop) during "Preparing shaders" no longer makes every later start prepare shaders one at a time; only a real crash does, and an update tries the fast way again (also in 1.x).	Menutup aplikasi (geser atau Paksa berhenti) saat "Preparing shaders" tidak lagi membuat setiap start berikutnya menyiapkan shader satu per satu; hanya crash sungguhan yang begitu, dan update mencoba cara cepat lagi (juga terjadi di 1.x).
 PowerVR BXM phones: when the shader cache is off after a crash, entering a room waits a moment for that room's shaders instead of showing it with objects missing.	HP PowerVR BXM: saat cache shader mati setelah crash, masuk ruangan menunggu sebentar untuk shader ruangan itu alih-alih menampilkannya dengan objek hilang.
 Fixes taken from the Aurora and WiiCompiled projects: 1024-pixel textures, controller mappings no longer lost when one controller fails, safer save file (NAND) reads and writes, and shaders that are only saved once they compile.	Perbaikan dari proyek Aurora dan WiiCompiled: tekstur 1024 piksel, pemetaan controller tidak hilang saat satu controller gagal, baca/tulis file save (NAND) lebih aman, dan shader baru disimpan setelah berhasil dikompilasi.
+Steady Aim also stops the aiming pose's breathing sway on the laser sight (the character still breathes normally, and shots stay lined up with the laser).	Steady Aim kini juga menghentikan goyangan napas pose bidik pada laser sight (karakter tetap bernapas normal, dan tembakan tetap sejajar dengan laser).

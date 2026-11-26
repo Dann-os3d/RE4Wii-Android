@@ -477,8 +477,10 @@ final class SettingsMenu {
 
     /** Everything about the game's textures: packs, dump, the key report and HD Textures. */
     private void showTextures() {
-        group(Tr.t("Mods"));
+        group(Tr.t("Texture Mods"));
         showCustomTextures();
+        group(Tr.t("Mods"));
+        showDiscMods();
         group(Tr.t("Mod Tools"));
         showTextureTools();
         group(Tr.t("HD Textures"));
@@ -586,6 +588,221 @@ final class SettingsMenu {
             target.addView(bulk, Ui.matchWidth(dp(4)));
         }
         valueRow(Tr.t("Mods Folder"), folder, Tr.t("Rescan"), () -> TexturePacks.recount());
+    }
+
+    /** What the runtime matched or left out per mod pack (Mods/Loaded.txt). */
+    private java.util.Map<String, ModPacks.Used> modUsed = new java.util.HashMap<>();
+
+    /** Disc-file mods from the Mods folder: switch, save warning, pack ticks, order arrows, and info sheets. */
+    private void showDiscMods() {
+        final String folder = folderName("Mods");
+        final boolean files = AppFiles.hasFileAccess(activity);
+        restart(null);
+        toggleRow(Tr.t("Game Mods"),
+                Tr.t("Replace disc files from folders in ") + folder
+                        + Tr.t(". Changes apply after a restart."),
+                settings.modsEnabled(), files, on -> settings.setModsEnabled(on));
+        note(Tr.t("⚠ Mods that change room or item data can make a save incompatible if turned off later. "
+                + "Back up your saves first."), Ui.WARNING);
+        if (!files) {
+            note(Tr.t("Needs \"All files access\" for this app, to read ") + folder + ".", Ui.WARNING);
+            return;
+        }
+        final java.io.File root = AppFiles.modsDir();
+        final java.util.List<ModPacks.Pack> packs = ModPacks.load(settings, root);
+        final boolean enabled = settings.modsEnabled();
+        modUsed = ModPacks.used(root);
+        ModPacks.countMissing(activity, root, packs, () -> {
+            if (section == TEXTURES) show(section);
+        });
+        final java.util.Map<String, Integer> overridden = ModPacks.overridden(packs);
+        showModStatus(packs, overridden, enabled, folder);
+
+        subCaption(Tr.t("Mod Packs") + (inGame ? "  ⟳ Restart" : ""));
+        if (packs.isEmpty()) {
+            note(Tr.t("No mod packs yet. Put each pack in its own folder in ") + folder
+                    + Tr.t(" (how: README.txt there)."), Ui.SECONDARY);
+        } else {
+            note(Tr.t("Tap a pack to tick it, i for matched and left-out files. The higher pack wins when two "
+                    + "replace the same disc file."), Ui.MUTED);
+        }
+        for (int i = 0; i < packs.size(); ++i) modPackRow(packs, i, enabled, overridden);
+        if (packs.size() > 1) {
+            final LinearLayout bulk = new LinearLayout(activity);
+            for (int on = 1; on >= 0; --on) {
+                final boolean tick = on == 1;
+                final TextView chip = Ui.chip(activity, (tick ? Tr.t("Tick all") : Tr.t("Untick all"))
+                        .toUpperCase(java.util.Locale.ROOT), false, enabled, v -> {
+                    for (ModPacks.Pack p : packs) if (!p.offSuffix) p.on = tick;
+                    ModPacks.save(settings, packs);
+                    changed();
+                });
+                final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(28), 1f);
+                if (!tick) params.leftMargin = dp(4);
+                bulk.addView(chip, params);
+            }
+            target.addView(bulk, Ui.matchWidth(dp(4)));
+        }
+        valueRow(Tr.t("Mods Folder"), folder, Tr.t("Rescan"), () -> ModPacks.recount());
+    }
+
+    private void showModStatus(java.util.List<ModPacks.Pack> packs, java.util.Map<String, Integer> overridden,
+                               boolean enabled, String folder) {
+        int on = 0, filesCount = 0, conflicts = 0, matched = 0, leftOut = 0;
+        long bytes = 0;
+        boolean scanned = true;
+        for (ModPacks.Pack p : packs) {
+            final ModPacks.Info i = ModPacks.info(p.name);
+            if (i == null) {
+                scanned = false;
+                continue;
+            }
+            if (!p.on || p.offSuffix) continue;
+            ++on;
+            filesCount += i.files;
+            bytes += i.bytes;
+            final ModPacks.Used u = modUsed.get(p.name);
+            if (u != null) {
+                matched += u.matched;
+                leftOut += u.leftOut;
+            }
+            final Integer n = overridden.get(p.name);
+            if (n != null) conflicts += n;
+        }
+        final String summary;
+        if (!scanned) summary = Tr.t("Checking the mod packs…");
+        else if (!enabled) summary = Tr.t("Off: the game uses its own disc files.");
+        else if (on == 0) summary = Tr.t("No pack ticked: the game uses its own disc files.");
+        else summary = String.format(java.util.Locale.ROOT, Tr.t("%d packs on, %d files, %s"),
+                on, filesCount, megabytes(bytes));
+        note(summary, Ui.SECONDARY);
+        if (!scanned) return;
+        if (enabled && on > 0) {
+            if (matched > 0 || leftOut > 0) {
+                note(String.format(java.util.Locale.ROOT,
+                        inGame ? Tr.t("In game now: %d files replaced, %d left out.")
+                                : Tr.t("Last run: %d files replaced, %d left out."),
+                        matched, leftOut), matched > 0 ? Ui.SUCCESS : Ui.WARNING);
+            } else {
+                note(Tr.t("Changes apply after a restart."), Ui.MUTED);
+            }
+        }
+        for (String zip : ModPacks.archives()) {
+            note("⚠ " + zip + Tr.t(" is still packed: unpack it into its own folder in ") + folder
+                    + Tr.t(", then Rescan."), Ui.WARNING);
+        }
+        if (enabled && conflicts > 0) {
+            note(String.format(java.util.Locale.ROOT, Tr.t("%d files are in more than one ticked pack: "
+                    + "the higher pack's are used."), conflicts), Ui.MUTED);
+        }
+    }
+
+    private void modPackRow(java.util.List<ModPacks.Pack> packs, int index, boolean enabled,
+                            java.util.Map<String, Integer> overridden) {
+        final ModPacks.Pack pack = packs.get(index);
+        final LinearLayout row = new LinearLayout(activity);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(3), 0, dp(3));
+        row.addView(Ui.toggle(activity, pack.on && enabled && !pack.offSuffix));
+        final TextView name = Ui.text(activity, pack.name, 13, Ui.TEXT);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        final LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        nameParams.leftMargin = dp(8);
+        row.addView(name, nameParams);
+        final ModPacks.Info info = ModPacks.info(pack.name);
+        final ModPacks.Used u = modUsed.get(pack.name);
+        final Integer lost = overridden.get(pack.name);
+        final String status;
+        int color = Ui.SECONDARY;
+        if (pack.offSuffix) {
+            status = Tr.t("off (.off)");
+            color = Ui.MUTED;
+        } else if (info == null) {
+            status = "…";
+        } else if (info.files == 0) {
+            status = Tr.t("⚠ empty");
+            color = Ui.WARNING;
+        } else if (pack.on && enabled && u != null && (u.matched > 0 || u.leftOut > 0)) {
+            if (u.matched == 0 && u.leftOut > 0) {
+                status = String.format(java.util.Locale.ROOT, Tr.t("⚠ 0 matched, %d left out"), u.leftOut);
+                color = Ui.WARNING;
+            } else if (u.leftOut > 0) {
+                status = String.format(java.util.Locale.ROOT, Tr.t("✓ %d matched, %d left out"),
+                        u.matched, u.leftOut);
+                color = Ui.SUCCESS;
+            } else {
+                status = String.format(java.util.Locale.ROOT, Tr.t("✓ %d matched"), u.matched);
+                color = Ui.SUCCESS;
+            }
+        } else if (pack.on && enabled && lost != null && lost > 0) {
+            status = String.format(java.util.Locale.ROOT, Tr.t("%d files, %d covered"), info.files, lost);
+        } else {
+            status = String.format(java.util.Locale.ROOT, Tr.t("%d files"), info.files);
+        }
+        final TextView files = Ui.text(activity, status, 12, color);
+        files.setSingleLine(true);
+        row.addView(files);
+        final TextView about = Ui.chip(activity, "i", false, info != null, v -> showModPackInfo(pack, lost));
+        about.setPadding(0, 0, 0, 0);
+        final LinearLayout.LayoutParams aboutParams = new LinearLayout.LayoutParams(dp(30), dp(28));
+        aboutParams.leftMargin = dp(8);
+        row.addView(about, aboutParams);
+        for (int dir = -1; dir <= 1; dir += 2) {
+            final int to = index + dir;
+            final boolean can = enabled && to >= 0 && to < packs.size();
+            final TextView arrow = Ui.chip(activity, dir < 0 ? "▲" : "▼", false, can, v -> {
+                java.util.Collections.swap(packs, index, to);
+                ModPacks.save(settings, packs);
+                changed();
+            });
+            arrow.setPadding(0, 0, 0, 0);
+            final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(30), dp(28));
+            params.leftMargin = dp(2);
+            row.addView(arrow, params);
+        }
+        if (enabled && !pack.offSuffix) {
+            row.setClickable(true);
+            row.setOnClickListener(v -> {
+                pack.on = !pack.on;
+                ModPacks.save(settings, packs);
+                changed();
+            });
+        } else {
+            name.setAlpha(0.4f);
+            files.setAlpha(0.4f);
+        }
+        target.addView(row, Ui.matchWidth(0));
+    }
+
+    private void showModPackInfo(ModPacks.Pack pack, Integer lost) {
+        final ModPacks.Info i = ModPacks.info(pack.name);
+        if (i == null) return;
+        final Sheet sheet = new Sheet(activity, pack.name, null);
+        final String layout = i.riivolution ? Tr.t("Riivolution XML")
+                : i.filesSubdir ? Tr.t("files/ folder") : Tr.t("disc-shaped folder");
+        sheet.paragraph(String.format(java.util.Locale.ROOT, Tr.t("%d files (%s), %s."),
+                i.files, megabytes(i.bytes), layout));
+        if (pack.offSuffix) {
+            sheet.paragraph(Tr.t("This folder ends with .off, so it is switched off. Rename it to enable."));
+        }
+        final ModPacks.Used u = modUsed.get(pack.name);
+        if (u != null && (u.matched > 0 || u.leftOut > 0)) {
+            sheet.paragraph(String.format(java.util.Locale.ROOT,
+                    Tr.t("Last start: %d files matched the disc, %d left out."), u.matched, u.leftOut));
+            if (u.skipSample != null) {
+                sheet.paragraph(Tr.t("Example left out: ") + u.skipSample
+                        + (u.skipReason != null && !u.skipReason.isEmpty() ? " (" + u.skipReason + ")" : ""));
+            }
+        } else if (pack.on && settings.modsEnabled()) {
+            sheet.paragraph(Tr.t("Not loaded yet: restart the game to apply."));
+        }
+        if (lost != null && lost > 0) {
+            sheet.paragraph(String.format(java.util.Locale.ROOT,
+                    Tr.t("%d files are covered by a pack higher in the list."), lost));
+        }
+        sheet.show();
     }
 
     /** A wrapped line of text between rows. */

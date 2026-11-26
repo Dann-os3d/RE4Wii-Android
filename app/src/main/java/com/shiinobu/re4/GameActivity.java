@@ -401,6 +401,15 @@ public final class GameActivity extends SDLActivity
                 Os.setenv("RE4_TEXTURE_PACKS",
                         TexturePacks.envValue(TexturePacks.load(settings, textures), textures), true);
             }
+            if (settings.modsEnabled() && AppFiles.hasFileAccess(this)) {
+                final java.io.File mods = AppFiles.modsDir();
+                if (mods != null) {
+                    Os.setenv("RE4_MODS_DIR", mods.getAbsolutePath(), true);
+                    Os.setenv("RE4_MOD_ROOTS", ModPacks.envValue(ModPacks.load(settings, mods), mods), true);
+                }
+            } else {
+                Os.setenv("RE4_MODS", "0", false);
+            }
             if (hdCache != null) Os.setenv("RE4_HD_CACHE_DIR", hdCache.getAbsolutePath(), true);
             // Sustained Performance: the system holds steady clocks, so the game thread is not pinned to
             // the fastest cores and no ADPF boost is asked for (runtime/src/cpu_boost.cpp). env.txt wins.

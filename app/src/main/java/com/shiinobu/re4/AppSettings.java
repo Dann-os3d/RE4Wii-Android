@@ -790,6 +790,12 @@ final class AppSettings {
     /** The texture mods in order with their ticks (TexturePacks: "1|name" or "0|name" per line). */
     String texturePacks() { return prefs.getString("texture_packs", ""); }
     void setTexturePacks(String value) { edit().putString("texture_packs", value).commit(); }
+    /** Disc-file mods from /sdcard/RE4Wii[-Beta]/Mods (ModPacks). */
+    boolean modsEnabled() { return prefs.getBoolean("mods_enabled", false); }
+    void setModsEnabled(boolean on) { edit().putBoolean("mods_enabled", on).commit(); }
+    /** The mod packs in order with their ticks (ModPacks: "1|name" or "0|name" per line). */
+    String modPacks() { return prefs.getString("mod_packs", ""); }
+    void setModPacks(String value) { edit().putString("mod_packs", value).commit(); }
     /** With custom textures: every texture the game uses goes to Textures/Dump, named for its replacement. */
     boolean dumpTextures() { return prefs.getBoolean("dump_textures", false); }
     void setDumpTextures(boolean on) { edit().putBoolean("dump_textures", on).commit(); }

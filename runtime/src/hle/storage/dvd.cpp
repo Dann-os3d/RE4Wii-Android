@@ -973,17 +973,216 @@ static void ApplyFolderByNameMapping(const RuntimeRiivolution::Mapping& mapping)
               << " disc file(s) by filename" << std::endl;
 }
 
-static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay) {
+struct VanillaDiscInfo {
+    std::string dvdPath;
+    fs::path hostPath;
+    uint32_t size = 0;
+};
+
+struct ModScanReport {
+    std::unordered_set<std::string> replacedPaths;
+    std::vector<std::string> loadedLines;  // written to Mods/Loaded.txt for Android UI
+};
+
+// Wii MEM1 fixed archive buffers (proven from main.dol 0x80115BCC / ReadPlayerData 0x80141160 /
+// ReadWepData 0x80141590):
+//   PL_DATA_ADDR  = 0x804F0000 .. 0x80634000 -> 0x144000 (1,327,104 bytes)
+//   WEP_DATA_ADDR = 0x80634000 .. 0x806A4000 -> 0x070000 (  458,752 bytes)
+static constexpr uint32_t kWiiPlDataRoom = 0x144000u;
+static constexpr uint32_t kWiiWepDataRoom = 0x70000u;
+
+static bool EndsWithIgnoreCase(std::string_view text, std::string_view suffix) {
+    if (text.size() < suffix.size()) return false;
+    const size_t start = text.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[start + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ReadFilePrefix(const fs::path& hostPath, uint64_t offset, uint32_t length, std::vector<uint8_t>& out) {
+    DvdReadContract::HostReadFailure failure{};
+    return ReadHostFile(hostPath, offset, length, out, failure) && out.size() == length;
+}
+
+// Guards against oversized archives that would overwrite MEM1 past PL_DATA/WEP_DATA and against
+// GameCube / malformed .drs or .rel files whose embedded REL module cannot be linked on Wii.
+static bool ValidateModReplacement(const std::string& normDvdPath, const VanillaDiscInfo& vanilla,
+                                   const fs::path& modPath, uint32_t modSize, std::string& reasonOut) {
+    if (EndsWithIgnoreCase(normDvdPath, ".drs")) {
+        std::vector<uint8_t> modHdr;
+        if (modSize < 0x420u || !ReadFilePrefix(modPath, 0, 0x420u, modHdr)) {
+            reasonOut = "not a disc-format archive";
+            return false;
+        }
+        const uint32_t modP0Size = BigEndian::Read32(&modHdr[0x24]);
+        const uint32_t modP0Off = BigEndian::Read32(&modHdr[0x2C]);
+        const uint32_t modCnt = BigEndian::Read32(&modHdr[0x400]);
+        if (modP0Off != 0x400u || modP0Size == 0 ||
+            static_cast<uint64_t>(modP0Off) + modP0Size > modSize ||
+            modCnt == 0 || modCnt >= 4096u || static_cast<uint64_t>(modCnt + 1u) * 4u > modP0Size) {
+            reasonOut = "not a disc-format archive";
+            return false;
+        }
+
+        uint32_t discP0Size = 0;
+        uint32_t discE1 = 0;
+        std::vector<uint8_t> discHdr;
+        if (vanilla.size >= 0x420u && ReadFilePrefix(vanilla.hostPath, 0, 0x420u, discHdr)) {
+            if (BigEndian::Read32(&discHdr[0x2C]) == 0x400u) {
+                discP0Size = BigEndian::Read32(&discHdr[0x24]);
+                discE1 = BigEndian::Read32(&discHdr[0x404]);
+            }
+        }
+
+        // Fixed MEM1 buffer checks for player and weapon archives (part 0 is loaded into MEM1;
+        // part 1 type 4 is ARAM sound).
+        if (StartsWithIgnoreCase(normDvdPath, "/em/pl")) {
+            const uint32_t room = std::max(kWiiPlDataRoom, discP0Size);
+            if (modP0Size > room) {
+                reasonOut = "too large for the game's buffer (" + std::to_string(modP0Size) + " > " +
+                            std::to_string(room) + ")";
+                return false;
+            }
+        } else if (StartsWithIgnoreCase(normDvdPath, "/em/wep")) {
+            const uint32_t room = std::max(kWiiWepDataRoom, discP0Size);
+            if (modP0Size > room) {
+                reasonOut = "too large for the game's buffer (" + std::to_string(modP0Size) + " > " +
+                            std::to_string(room) + ")";
+                return false;
+            }
+        }
+
+        // Embedded REL compatibility: static recompilation only has translated Wii REL homes, so a
+        // GameCube .drs (different module ID / bssSize in entry 1) would crash at OSLink/prolog.
+        if (discE1 != 0 && static_cast<uint64_t>(0x400u) + discE1 + 0x24u <= vanilla.size) {
+            std::vector<uint8_t> discRel;
+            if (ReadFilePrefix(vanilla.hostPath, 0x400ull + discE1, 0x24u, discRel)) {
+                const uint32_t discRelId = BigEndian::Read32(&discRel[0x00]);
+                const uint32_t discRelBss = BigEndian::Read32(&discRel[0x20]);
+                if (discRelId != 0) {
+                    const uint32_t modE1 = BigEndian::Read32(&modHdr[0x404]);
+                    std::vector<uint8_t> modRel;
+                    if (modE1 == 0 || static_cast<uint64_t>(modE1) + 0x4Cu > modP0Size ||
+                        !ReadFilePrefix(modPath, 0x400ull + modE1, 0x24u, modRel)) {
+                        reasonOut = "not a disc-format archive (missing embedded Wii REL)";
+                        return false;
+                    }
+                    const uint32_t modRelId = BigEndian::Read32(&modRel[0x00]);
+                    const uint32_t modRelBss = BigEndian::Read32(&modRel[0x20]);
+                    if (modRelId != discRelId || modRelBss != discRelBss) {
+                        reasonOut = "not a disc-format archive (embedded REL id " + std::to_string(modRelId) +
+                                    ", disc expects " + std::to_string(discRelId) + ")";
+                        return false;
+                    }
+                }
+            }
+        }
+    } else if (EndsWithIgnoreCase(normDvdPath, ".rel")) {
+        std::vector<uint8_t> discRel, modRel;
+        if (vanilla.size >= 0x24u && ReadFilePrefix(vanilla.hostPath, 0, 0x24u, discRel)) {
+            const uint32_t discRelId = BigEndian::Read32(&discRel[0x00]);
+            const uint32_t discRelBss = BigEndian::Read32(&discRel[0x20]);
+            if (modSize < 0x4Cu || !ReadFilePrefix(modPath, 0, 0x24u, modRel)) {
+                reasonOut = "not a disc-format archive";
+                return false;
+            }
+            const uint32_t modRelId = BigEndian::Read32(&modRel[0x00]);
+            const uint32_t modRelBss = BigEndian::Read32(&modRel[0x20]);
+            if (modRelId != discRelId || modRelBss != discRelBss) {
+                reasonOut = "not a disc-format archive (REL id " + std::to_string(modRelId) +
+                            ", disc expects " + std::to_string(discRelId) + ")";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void ScanModOverlayPack(const fs::path& overlayRoot,
+                               const std::unordered_map<std::string, VanillaDiscInfo>& vanillaDisc,
+                               ModScanReport& report) {
+    const std::string packName = HostPathText(overlayRoot.filename());
+    std::error_code ec;
+    fs::path contentRoot = overlayRoot;
+    if (fs::is_directory(overlayRoot / "files", ec) && !ec) {
+        contentRoot = overlayRoot / "files";
+    }
+
+    std::vector<fs::path> files;
+    WalkDirectory(contentRoot, /*recursive=*/true, /*announceErrors=*/true, [&](const fs::directory_entry& entry) {
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc) || entryEc) return;
+        const std::string name = HostPathText(entry.path().filename());
+        if (name.empty() || name[0] == '.') return;
+        if (entry.path().parent_path() == overlayRoot &&
+            (EndsWithIgnoreCase(name, "readme.txt") || EndsWithIgnoreCase(name, "loaded.txt"))) {
+            return;
+        }
+        files.push_back(entry.path());
+    });
+    std::sort(files.begin(), files.end());
+
+    for (const fs::path& hostPath : files) {
+        std::error_code fileEc;
+        const std::uintmax_t size64 = fs::file_size(hostPath, fileEc);
+        if (fileEc || size64 > std::numeric_limits<uint32_t>::max()) {
+            continue;
+        }
+        const fs::path relative = fs::relative(hostPath, contentRoot, fileEc);
+        if (fileEc) continue;
+
+        std::string relText = HostPathText(relative);
+        std::replace(relText.begin(), relText.end(), '\\', '/');
+        const std::string normPath = NormalizePath("/" + relText);
+        const auto vit = vanillaDisc.find(normPath);
+        if (vit == vanillaDisc.end()) {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s is not a file of the disc, left out\n",
+                    packName.c_str(), relText.c_str());
+            report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tnot a file of the disc");
+            continue;
+        }
+
+        const uint32_t modSize = static_cast<uint32_t>(size64);
+        std::string rejectReason;
+        if (!ValidateModReplacement(normPath, vit->second, hostPath, modSize, rejectReason)) {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                    packName.c_str(), vit->second.dvdPath.c_str(), rejectReason.c_str());
+            report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+            continue;
+        }
+
+        RegisterFileEntry(vit->second.dvdPath, hostPath, modSize);
+        report.replacedPaths.insert(normPath);
+        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s replaces the disc's file (%u bytes, on the disc %u)\n",
+                packName.c_str(), vit->second.dvdPath.c_str(), modSize, vit->second.size);
+        report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath);
+    }
+}
+
+static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay,
+                            const std::unordered_map<std::string, VanillaDiscInfo>& vanillaDisc,
+                            ModScanReport& report) {
     if (!overlay.patches) {
-        // Fallback for mod roots that mirror the disc filesystem directly (not a
-        // Riivolution pack, which wouldn't map anything useful this way).
-        RT_LOG(RT_TAG_DVD) << HostPathText(overlay.root)
-                  << ": no Riivolution XML found, treating the root as a disc-shaped overlay"
-                  << std::endl;
-        ScanDirectory(overlay.root, "/");
+        ScanModOverlayPack(overlay.root, vanillaDisc, report);
         return;
     }
 
+    const std::string packName = HostPathText(overlay.root.filename());
     for (const auto& mapping : overlay.patches->mappings) {
         switch (mapping.kind) {
         case RuntimeRiivolution::Mapping::Kind::File: {
@@ -993,7 +1192,24 @@ static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay) {
             std::error_code ec;
             const std::uintmax_t size = fs::file_size(mapping.hostPath, ec);
             if (!ec) {
-                RegisterFileEntry(mapping.discPath, mapping.hostPath, static_cast<uint32_t>(size));
+                const std::string norm = NormalizePath(DvdFstContract::CanonicalizePath(mapping.discPath));
+                if (const auto vit = vanillaDisc.find(norm); vit != vanillaDisc.end()) {
+                    std::string rejectReason;
+                    if (!ValidateModReplacement(norm, vit->second, mapping.hostPath, static_cast<uint32_t>(size),
+                                                rejectReason)) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                                packName.c_str(), vit->second.dvdPath.c_str(), rejectReason.c_str());
+                        report.loadedLines.push_back("skip\t" + packName + "\t" + vit->second.dvdPath + "\t" + rejectReason);
+                        break;
+                    }
+                    RegisterFileEntry(vit->second.dvdPath, mapping.hostPath, static_cast<uint32_t>(size));
+                    report.replacedPaths.insert(norm);
+                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s replaces the disc's file (%u bytes, on the disc %u)\n",
+                            packName.c_str(), vit->second.dvdPath.c_str(), static_cast<uint32_t>(size), vit->second.size);
+                    report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath);
+                } else {
+                    RegisterFileEntry(mapping.discPath, mapping.hostPath, static_cast<uint32_t>(size));
+                }
             }
             break;
         }
@@ -1004,6 +1220,24 @@ static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay) {
             ApplyFolderByNameMapping(mapping);
             break;
         }
+    }
+}
+
+static void WriteModLoadedReport(const ModScanReport& report) {
+    fs::path modsDir;
+    if (const char* envDir = std::getenv("RE4_MODS_DIR"); envDir != nullptr && envDir[0] != '\0') {
+        modsDir = RuntimeConfigFile::PathFromUtf8(envDir);
+    } else {
+        modsDir = RuntimeConfigFile::ResolveConfigPath().parent_path() / "Mods";
+    }
+    std::error_code ec;
+    if (!fs::is_directory(modsDir, ec) || ec) {
+        return;
+    }
+    std::ofstream out(modsDir / "Loaded.txt", std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    for (const std::string& line : report.loadedLines) {
+        out << line << '\n';
     }
 }
 
@@ -1071,15 +1305,18 @@ static fs::path ResolveDvdMappedHostPath(const std::string& dvdPath, const fs::p
 
 static void BuildAndPublishRuntimeFst() {
     // Preserve real disc offsets where a runtime entry replaces a file from the
-    // extracted image. Created Riivolution paths have no physical disc extent;
-    // they are opened by their shared FST/SDK entry number instead.
+    // extracted image without growing past its original disc extent. Larger mod
+    // replacements and created paths get unique synthetic disc ranges below so
+    // they never overlap the next file in g_publishedExtents.
     for (const FstFileEntry& fstFile : g_fstFiles) {
         const auto mapped = g_pathToEntry.find(NormalizePath(fstFile.dvdPath));
         if (mapped == g_pathToEntry.end() || mapped->second < 0 ||
             mapped->second >= static_cast<int32_t>(g_fileEntries.size())) {
             continue;
         }
-        g_fileEntries[mapped->second].discOffsetWords = fstFile.start / 4u;
+        if (g_fileEntries[mapped->second].size <= fstFile.size) {
+            g_fileEntries[mapped->second].discOffsetWords = fstFile.start / 4u;
+        }
     }
 
     // Give runtime-added files unique synthetic disc ranges so reads can find them.
@@ -1292,13 +1529,26 @@ extern "C" void DVDInit_8015EA1C()
                      "with the RetroRewind6 folder."
                   << std::endl;
     }
-    // RegisterFileEntry lets the last registration win, so apply the roots in
-    // reverse discovery order: the explicitly configured root outranks the mod
-    // manifest.
-    const size_t vanillaEntryCount = g_fileEntries.size();
-    for (auto overlay = overlays.rbegin(); overlay != overlays.rend(); ++overlay) {
-        ScanOverlayRoot(*overlay);
+    // Snapshot vanilla disc entries before overlays apply so mod replacements keep canonical
+    // disc casing, skip non-disc files, and validate against vanilla .drs/.rel metadata.
+    std::unordered_map<std::string, VanillaDiscInfo> vanillaDisc;
+    vanillaDisc.reserve(g_fileEntries.size());
+    for (const DVDFileEntry& entry : g_fileEntries) {
+        if (!entry.isDirectory) {
+            vanillaDisc[NormalizePath(entry.dvdPath)] = {entry.dvdPath, entry.hostPath, entry.size};
+        }
     }
+    // RegisterFileEntry lets the last registration win, so apply the roots in
+    // reverse discovery order: the highest-priority mod pack wins.
+    const size_t vanillaEntryCount = g_fileEntries.size();
+    ModScanReport modReport;
+    for (auto overlay = overlays.rbegin(); overlay != overlays.rend(); ++overlay) {
+        ScanOverlayRoot(*overlay, vanillaDisc, modReport);
+    }
+    if (!overlays.empty() || !modReport.loadedLines.empty()) {
+        RT_LOGF(RT_TAG_DVD, "DVD: disc: %zu file(s) from mods\n", modReport.replacedPaths.size());
+    }
+    WriteModLoadedReport(modReport);
     RT_LOG(RT_TAG_DVD) << "disc index: " << vanillaEntryCount << " disc file(s), "
               << (g_fileEntries.size() - vanillaEntryCount) << " overlay registration(s) from "
               << overlays.size() << " root(s)" << std::endl;
