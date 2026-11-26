@@ -32,13 +32,44 @@ import java.util.Locale;
 final class AppFiles {
     private AppFiles() {}
 
+    /**
+     * Android/data/com.shiinobu.re4/files, or internal storage (files/data) when that folder is missing and
+     * can't be made: some phones return its path from getExternalFilesDir but never create it (Infinix X6880,
+     * Android 15: every write ENOENT, no Config/NAND/Cache, the game stops). Once the internal folder is used a
+     * marker keeps it, so saves don't move back and forth between launches (both processes agree).
+     */
     static File dataDir(Context context) {
-        final File external = context.getExternalFilesDir(null);
-        final File dir = external != null ? external : new File(context.getFilesDir(), "data");
-        //noinspection ResultOfMethodCallIgnored
-        dir.mkdirs();
+        final File cached = dataDirCache;
+        if (cached != null) return cached;
+        final File internal = new File(context.getFilesDir(), "data");
+        final File marker = new File(internal, ".data_dir_internal");
+        File dir = null;
+        if (!marker.isFile()) {
+            final File external = context.getExternalFilesDir(null);
+            if (external != null) {
+                //noinspection ResultOfMethodCallIgnored
+                external.mkdirs();
+                if (external.isDirectory() && external.canWrite()) dir = external;
+                else android.util.Log.w("RE4", "external files dir unusable: " + external + ", using " + internal);
+            }
+        }
+        if (dir == null) {
+            //noinspection ResultOfMethodCallIgnored
+            internal.mkdirs();
+            if (!marker.isFile()) {
+                try {
+                    //noinspection ResultOfMethodCallIgnored
+                    marker.createNewFile();
+                } catch (IOException ignored) {
+                }
+            }
+            dir = internal;
+        }
+        dataDirCache = dir;
         return dir;
     }
+
+    private static volatile File dataDirCache;
 
     /** The app's folder on the phone's storage, spelled exactly so (homeDir fixes another case). */
     static final String HOME = !BuildConfig.BETA_TRACK.isEmpty() ? "RE4Wii-" + BuildConfig.BETA_TRACK
