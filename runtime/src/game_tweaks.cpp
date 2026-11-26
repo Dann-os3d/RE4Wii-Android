@@ -1162,7 +1162,7 @@ bool FreePlay(uint8_t* prompt) {
 }
 
 void SetAimSensitivity(float scale) {
-    g_aimSensitivity.store(std::isfinite(scale) ? std::clamp(scale, 0.25f, 3.0f) : 1.0f, std::memory_order_relaxed);
+    g_aimSensitivity.store(std::isfinite(scale) ? std::clamp(scale, 0.25f, 6.0f) : 1.0f, std::memory_order_relaxed);
 }
 
 float AimStickScale() {

@@ -380,6 +380,18 @@ public final class GameActivity extends SDLActivity
             // drops is then visible in console.log (virtual_remote.cpp).
             Os.setenv("RE4_ANDROID_PADS", GamepadCheck.envValue(), true);
             if (settings.serialPipelines()) Os.setenv("AURORA_VK_SERIAL_PIPELINES", "1", false);
+            CrashReport.checkPvrCacheExit(this, settings);
+            Os.setenv("AURORA_PVR_CACHE_MARKER", CrashReport.pvrCacheMarkerFile(this).getAbsolutePath(), true);
+            final String pvrCacheNote = settings.consumePvrCacheLastNote();
+            if (settings.pvrPipelineCacheDisabled()) {
+                CrashReport.deletePvrPipelineCache(this, null);
+                Os.setenv("AURORA_VK_PIPELINE_CACHE", "0", false);
+                Os.setenv("AURORA_PVR_CACHE_NOTE",
+                        pvrCacheNote.isEmpty() ? "PowerVR pipeline cache disabled (previous native crash)" : pvrCacheNote,
+                        true);
+            } else if (!pvrCacheNote.isEmpty()) {
+                Os.setenv("AURORA_PVR_CACHE_NOTE", pvrCacheNote, true);
+            }
             // HD Textures keeps its own cache folder; without Custom Textures it is the only one indexed.
             final java.io.File hdCache = settings.hdTextures() != 0 ? AppFiles.hdCacheDir() : null;
             final java.io.File textures = settings.customTextures() ? AppFiles.textureDir() : hdCache;

@@ -94,11 +94,27 @@ final class CrashReport {
         });
     }
 
-    /** Testing over adb: setprop debug.re4.test_crash java|native crashes the game at start. */
+    /**
+     * Testing over adb: setprop debug.re4.test_crash java|native crashes the game at start;
+     * native_late crashes it 60 s in, after the renderer loaded its saved pipeline cache (tests the
+     * PowerVR cache safety net, checkPvrCacheExit).
+     */
     static void testCrashIfAsked() {
         final String mode = Updater.debugProperty("debug.re4.test_crash", "");
         if (mode.equals("java")) throw new RuntimeException("test crash (debug.re4.test_crash)");
         if (mode.equals("native")) android.os.Process.sendSignal(android.os.Process.myPid(), 11);
+        if (mode.equals("native_late")) {
+            final Thread late = new Thread(() -> {
+                try {
+                    Thread.sleep(60000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                android.os.Process.sendSignal(android.os.Process.myPid(), 11);
+            }, "test-crash-late");
+            late.setDaemon(true);
+            late.start();
+        }
     }
 
     /**
@@ -185,6 +201,137 @@ final class CrashReport {
         }
     }
 
+    /** Written by vk_webgpu.cpp when PowerVR loads a non-empty saved pipeline cache (line 1: pid, line 2: path). */
+    static File pvrCacheMarkerFile(Context context) {
+        return new File(context.getFilesDir(), "pvr_cache_loaded");
+    }
+
+    /**
+     * PowerVR saved-cache safety net: if the previous :game run loaded a saved pipeline cache on
+     * PowerVR and ended in a crash (REASON_CRASH_NATIVE, or EXIT_SELF with a non-zero status from the
+     * runtime's own fatal handler), delete the cache file and disable saved caches from then on.
+     * Clean exits, swipe-kills and low-memory kills keep the cache.
+     */
+    static void checkPvrCacheExit(Context context, AppSettings settings) {
+        final File marker = pvrCacheMarkerFile(context);
+        if (!marker.isFile()) return;
+        int markerPid = -1;
+        String cachePath = "";
+        try (InputStream in = new java.io.FileInputStream(marker)) {
+            final byte[] buf = new byte[1024];
+            final int n = in.read(buf);
+            if (n > 0) {
+                final String[] lines = new String(buf, 0, n, StandardCharsets.UTF_8).split("\n");
+                markerPid = Integer.parseInt(lines[0].trim());
+                if (lines.length > 1) cachePath = lines[1].trim();
+            }
+        } catch (Exception ignored) {
+        }
+        if (markerPid > 0 && isGamePidRunning(context, markerPid)) {
+            return;  // that :game process is still running
+        }
+        //noinspection ResultOfMethodCallIgnored
+        marker.delete();
+        if (Build.VERSION.SDK_INT < 30 || markerPid <= 0) {
+            final String note = "PowerVR pipeline cache kept (exit reason unavailable)";
+            Log.i(TAG, note);
+            settings.setPvrCacheLastNote(note);
+            return;
+        }
+        try {
+            final ActivityManager am = context.getSystemService(ActivityManager.class);
+            final List<ApplicationExitInfo> exits = am == null ? null
+                    : am.getHistoricalProcessExitReasons(context.getPackageName(), 0, 10);
+            ApplicationExitInfo match = null;
+            if (exits != null) {
+                for (ApplicationExitInfo exit : exits) {
+                    final String process = exit.getProcessName();
+                    if (process != null && process.endsWith(":game") && exit.getPid() == markerPid) {
+                        match = exit;
+                        break;
+                    }
+                }
+            }
+            // The runtime's own fatal handler (main.cpp: SIGSEGV/SIGBUS/SIGABRT, fatal logs) writes the
+            // crash dump and leaves with _Exit(EXIT_FAILURE), which Android records as EXIT_SELF with
+            // status 1, not CRASH_NATIVE (Redmi, debug.re4.test_crash=native_late, 2026-11-26).
+            final boolean crashed = match != null
+                    && (match.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE
+                        || (match.getReason() == ApplicationExitInfo.REASON_EXIT_SELF && match.getStatus() != 0));
+            if (crashed) {
+                deletePvrPipelineCache(context, cachePath);
+                settings.setPvrPipelineCacheDisabled(true);
+                final String note = "PowerVR pipeline cache disabled after a crash (" + reasonName(match.getReason())
+                        + ", status " + match.getStatus() + ", pid " + markerPid + ")";
+                Log.w(TAG, note);
+                settings.setPvrCacheLastNote(note);
+            } else {
+                final String why = match != null ? reasonName(match.getReason()) : "unknown exit";
+                final String note = "PowerVR pipeline cache kept (last exit: " + why + ", pid " + markerPid + ")";
+                Log.i(TAG, note);
+                settings.setPvrCacheLastNote(note);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "could not check PowerVR pipeline cache exit reason", e);
+        }
+    }
+
+    /**
+     * Did the last :game process end in a crash? A native or Java crash, an ANR, or the runtime's own
+     * fatal handler (EXIT_SELF with a non-zero status). True as well when Android can't tell (API 29,
+     * no record): the caller then takes the careful path.
+     */
+    static boolean lastGameExitCrashed(Context context) {
+        if (Build.VERSION.SDK_INT < 30) return true;
+        try {
+            final ActivityManager am = context.getSystemService(ActivityManager.class);
+            if (am == null) return true;
+            ApplicationExitInfo newest = null;
+            for (ApplicationExitInfo exit : am.getHistoricalProcessExitReasons(context.getPackageName(), 0, 10)) {
+                final String process = exit.getProcessName();
+                if (process == null || !process.endsWith(":game")) continue;
+                if (newest == null || exit.getTimestamp() > newest.getTimestamp()) newest = exit;
+            }
+            if (newest == null) return true;
+            switch (newest.getReason()) {
+                case ApplicationExitInfo.REASON_CRASH:
+                case ApplicationExitInfo.REASON_CRASH_NATIVE:
+                case ApplicationExitInfo.REASON_ANR:
+                    return true;
+                case ApplicationExitInfo.REASON_EXIT_SELF:
+                    return newest.getStatus() != 0;
+                default:
+                    return false;  // swipe, Stop, low memory, an update
+            }
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
+    private static boolean isGamePidRunning(Context context, int pid) {
+        final ActivityManager am = context.getSystemService(ActivityManager.class);
+        final List<ActivityManager.RunningAppProcessInfo> all = am == null ? null : am.getRunningAppProcesses();
+        if (all == null) return false;
+        final String name = context.getPackageName() + ":game";
+        for (ActivityManager.RunningAppProcessInfo info : all) {
+            if (info.pid == pid && name.equals(info.processName)) return true;
+        }
+        return false;
+    }
+
+    static void deletePvrPipelineCache(Context context, String extraPath) {
+        final File def = new File(AppFiles.runtimeDir(context), "vk_pipeline_cache.bin");
+        //noinspection ResultOfMethodCallIgnored
+        def.delete();
+        if (extraPath != null && !extraPath.isEmpty()) {
+            final File extra = new File(extraPath);
+            if (!extra.equals(def)) {
+                //noinspection ResultOfMethodCallIgnored
+                extra.delete();
+            }
+        }
+    }
+
     private static boolean abnormal(int reason) {
         switch (reason) {
             case ApplicationExitInfo.REASON_EXIT_SELF:
@@ -209,6 +356,8 @@ final class CrashReport {
             case ApplicationExitInfo.REASON_LOW_MEMORY: return "low memory";
             case ApplicationExitInfo.REASON_SIGNALED: return "signaled";
             case ApplicationExitInfo.REASON_OTHER: return "other";
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "exited";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "stopped by the user";
             default: return "unknown";
         }
     }

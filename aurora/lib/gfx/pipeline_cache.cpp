@@ -6,14 +6,18 @@
 #include "../sqlite_utils.hpp"
 #include "../webgpu/gpu.hpp"
 
+#include <aurora/gfx.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -33,8 +37,16 @@ constexpr const char* SdlVfsName = "aurora_pipeline_cache_sdl_vfs";
 
 struct CachedPipeline {
   wgpu::RenderPipeline pipeline;
+  // Kept when prewarm let-go or the live pipeline cap is active so a warm/evicted pipeline
+  // can be recreated from the driver's pipeline cache on the first draw that needs it.
+  NewPipelineCallback create;
+  std::list<PipelineRef>::iterator lruIt;
   uint32_t firstFrameUsed = UINT32_MAX;
   uint32_t room = 0;  // the room it was last recorded with (aurora_set_pipeline_room)
+  bool inLru = false;
+  bool warm = false;
+  bool usedByDraw = false;
+  bool pin = false;  // clear pipelines stay live
 };
 
 struct PipelineCacheWrite {
@@ -50,6 +62,8 @@ struct PendingPipeline {
   uint32_t firstFrameUsed = UINT32_MAX;
   NewPipelineCallback create;
   std::optional<PipelineCacheWrite> cacheWrite;
+  bool prewarmOnly = false;
+  bool pin = false;
 };
 
 // Ported from Aurora 5ffb07e: only persist pipeline configs after a successful compile,
@@ -107,6 +121,25 @@ static absl::flat_hash_map<PipelineRef, CachedPipeline> g_pipelines;
 static std::deque<PendingPipeline> g_priorityPipelines;
 static std::deque<PendingPipeline> g_backgroundPipelines;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
+// Prewarm let-go + bounded live pipeline LRU (default on for PowerVR, opt-in via AURORA_PIPELINE_LET_GO=1
+// or AURORA_PIPELINE_LIVE_MAX=<n> elsewhere). All fields below except the init-time config are guarded by
+// g_pipelineMutex.
+static bool g_letGoEnabled = false;
+static size_t g_livePipelineMax = 0;
+static size_t g_livePipelineCount = 0;
+static uint64_t g_letGoCount = 0;
+static uint64_t g_evictedCount = 0;
+static uint64_t g_reloadedCount = 0;
+static std::list<PipelineRef> g_liveLru;
+static absl::flat_hash_set<PipelineRef> g_currentRoomSet;
+static absl::flat_hash_set<PipelineRef> g_drawRequestedPipelines;
+// Boot prewarm telemetry: how long the cached-recipe rebuild takes and how well the
+// Dawn blob cache served it. Logged once, when the launch queue first drains.
+static std::atomic_bool g_prewarmActive{false};
+static std::chrono::steady_clock::time_point g_prewarmStart{};
+static uint32_t g_prewarmCount = 0;
+
+static bool pipeline_lifecycle_managed() noexcept { return g_letGoEnabled || g_livePipelineMax > 0; }
 
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
@@ -418,7 +451,109 @@ static bool note_pipeline_room(PipelineRef hash, uint32_t room) {
     return false;
   }
   g_roomPipelines[room].push_back(hash);
+  if (room == g_pipelineRoom.load(std::memory_order_relaxed)) {
+    g_currentRoomSet.insert(hash);
+  }
   return true;
+}
+
+// g_pipelineMutex held.
+static void insert_live_lru_locked(PipelineRef hash, CachedPipeline& entry) {
+  if (!entry.inLru && entry.pipeline) {
+    if (g_livePipelineMax > 0) {
+      g_liveLru.push_back(hash);
+      entry.lruIt = std::prev(g_liveLru.end());
+    }
+    entry.inLru = true;
+    ++g_livePipelineCount;
+  }
+}
+
+// g_pipelineMutex held.
+static void touch_live_lru_locked(CachedPipeline& entry) {
+  if (entry.inLru && g_livePipelineMax > 0) {
+    g_liveLru.splice(g_liveLru.end(), g_liveLru, entry.lruIt);
+  }
+}
+
+// g_pipelineMutex held. Moves evicted handles into `toRelease` so vkDestroyPipeline / deferred GPU
+// release runs outside g_pipelineMutex. Current-room and pinned (clear) pipelines stay alive.
+static void evict_live_pipelines_locked(std::vector<wgpu::RenderPipeline>& toRelease) {
+  if (g_livePipelineMax == 0 || g_livePipelineCount <= g_livePipelineMax) {
+    return;
+  }
+  for (auto it = g_liveLru.begin(); it != g_liveLru.end() && g_livePipelineCount > g_livePipelineMax;) {
+    const PipelineRef hash = *it;
+    auto pit = g_pipelines.find(hash);
+    if (pit == g_pipelines.end() || !pit->second.pipeline) {
+      it = g_liveLru.erase(it);
+      if (pit != g_pipelines.end()) {
+        pit->second.inLru = false;
+      }
+      continue;
+    }
+    if (pit->second.pin || !pit->second.create || g_currentRoomSet.contains(hash)) {
+      ++it;
+      continue;
+    }
+    toRelease.push_back(std::move(pit->second.pipeline));
+    pit->second.pipeline = nullptr;
+    pit->second.inLru = false;
+    it = g_liveLru.erase(it);
+    --g_livePipelineCount;
+    ++g_evictedCount;
+  }
+}
+
+static void log_process_maps(const char* reason) {
+  uint64_t live = 0;
+  uint64_t cached = 0;
+  uint64_t letGo = 0;
+  uint64_t evicted = 0;
+  uint64_t reloaded = 0;
+  {
+    std::lock_guard lock{g_pipelineMutex};
+    live = g_livePipelineCount;
+    cached = g_pipelines.size();
+    letGo = g_letGoCount;
+    evicted = g_evictedCount;
+    reloaded = g_reloadedCount;
+  }
+#if defined(__ANDROID__) || defined(__linux__)
+  size_t maps = 0;
+  if (FILE* f = std::fopen("/proc/self/maps", "rb")) {
+    char buf[16384];
+    while (const size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+      for (size_t i = 0; i < n; ++i) {
+        if (buf[i] == '\n') {
+          ++maps;
+        }
+      }
+    }
+    std::fclose(f);
+  }
+  unsigned long limit = 65530;
+  if (FILE* f = std::fopen("/proc/sys/vm/max_map_count", "rb")) {
+    unsigned long parsed = 0;
+    if (std::fscanf(f, "%lu", &parsed) == 1 && parsed > 0) {
+      limit = parsed;
+    }
+    std::fclose(f);
+  }
+  if (pipeline_lifecycle_managed()) {
+    Log.info("[mem] maps {} of {} ({}, pipelines: live {}, cached {}, let-go {}, evicted {}, reloaded {})",
+             maps, limit, reason, live, cached, letGo, evicted, reloaded);
+  } else {
+    Log.info("[mem] maps {} of {} ({}, pipelines: live {})", maps, limit, reason, live);
+  }
+#else
+  if (pipeline_lifecycle_managed()) {
+    Log.info("[mem] maps n/a of 65530 ({}, pipelines: live {}, cached {}, let-go {}, evicted {}, reloaded {})",
+             reason, live, cached, letGo, evicted, reloaded);
+  } else {
+    Log.info("[mem] maps n/a of 65530 ({}, pipelines: live {})", reason, live);
+  }
+#endif
 }
 
 static void enqueue_pipeline_room_write(PipelineRef hash, uint32_t room) {
@@ -499,24 +634,53 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
   const PipelineRef hash = xxh3_hash(config, static_cast<HashType>(type));
   const uint32_t firstFrameUsed = firstFrameUsedOverride.value_or(current_frame());
   const bool cachePreload = firstFrameUsedOverride.has_value();
+  const bool pin = type == ShaderType::Clear;
   bool notifyWorker = false;
   bool syncCreate = false;
   bool removedPending = false;
   bool notifyWaiters = false;
   std::optional<PipelineCacheWrite> cacheWrite;
+  std::vector<wgpu::RenderPipeline> toRelease;
   {
     std::scoped_lock guard{g_pipelineMutex};
     const bool deferGxPipeline = g_hasPipelineThread && g_pipelineFrameActive && type == ShaderType::GX;
     const bool skipUnreadyGxPipeline = deferGxPipeline && g_skipUnreadyGxPipelines.load(std::memory_order_relaxed);
     auto pipelineIt = g_pipelines.find(hash);
     if (pipelineIt != g_pipelines.end()) {
+      if (!cachePreload) {
+        pipelineIt->second.usedByDraw = true;
+      }
+      if (pipeline_lifecycle_managed() && !pipelineIt->second.create) {
+        pipelineIt->second.create = std::move(cb);
+      }
       if (persist && firstFrameUsed < pipelineIt->second.firstFrameUsed &&
-          (!persist_after_compile_enabled() || pipelineIt->second.pipeline)) {
+          (!persist_after_compile_enabled() || pipelineIt->second.warm || pipelineIt->second.pipeline)) {
         pipelineIt->second.firstFrameUsed = firstFrameUsed;
         cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
       }
+      if (!cachePreload && !pipelineIt->second.pipeline && pipelineIt->second.warm && pipelineIt->second.create &&
+          g_hasPipelineThread && g_prewarmActive.load(std::memory_order_acquire) &&
+          !g_pendingPipelines.contains(hash)) {
+        g_priorityPipelines.emplace_front(PendingPipeline{
+            .hash = hash,
+            .firstFrameUsed = pipelineIt->second.firstFrameUsed,
+            .create = pipelineIt->second.create,
+            .prewarmOnly = false,
+            .pin = pipelineIt->second.pin || pin,
+        });
+        g_pendingPipelines.insert(hash);
+        ++queuedPipelines;
+        notifyWorker = true;
+      }
     } else if (g_pendingPipelines.contains(hash)) {
       auto* pending = touch_pending_pipeline(hash, g_pipelineFrameActive);
+      if (!cachePreload) {
+        if (pending != nullptr) {
+          pending->prewarmOnly = false;
+        } else {
+          g_drawRequestedPipelines.insert(hash);
+        }
+      }
       if (pending != nullptr && firstFrameUsed < pending->firstFrameUsed) {
         pending->firstFrameUsed = firstFrameUsed;
         if (persist) {
@@ -552,6 +716,8 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
               .hash = hash,
               .firstFrameUsed = firstFrameUsed,
               .create = std::move(cb),
+              .prewarmOnly = cachePreload,
+              .pin = pin,
           };
           if (persist) {
             auto write = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
@@ -571,7 +737,8 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
   }
 
   if (syncCreate) {
-    const auto pipeline = cb();
+    auto pipeline = cb();
+    const bool compiled = static_cast<bool>(pipeline);
     {
       std::scoped_lock guard{g_pipelineMutex};
       removedPending = remove_pending_pipeline(g_priorityPipelines, hash);
@@ -579,21 +746,54 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
       if (removedPending) {
         g_pendingPipelines.erase(hash);
       }
-      auto [it, inserted] = g_pipelines.try_emplace(hash, CachedPipeline{
-                                                              .pipeline = pipeline,
-                                                              .firstFrameUsed = firstFrameUsed,
-                                                          });
-      if (!inserted && persist && firstFrameUsed < it->second.firstFrameUsed) {
-        it->second.firstFrameUsed = firstFrameUsed;
-      }
-      if (inserted) {
+      g_drawRequestedPipelines.erase(hash);
+      auto it = g_pipelines.find(hash);
+      if (it == g_pipelines.end()) {
+        CachedPipeline entry{
+            .pipeline = std::move(pipeline),
+            .create = pipeline_lifecycle_managed() ? std::move(cb) : NewPipelineCallback{},
+            .firstFrameUsed = firstFrameUsed,
+            .warm = compiled,
+            .usedByDraw = !cachePreload,
+            .pin = pin,
+        };
+        auto [insIt, _] = g_pipelines.emplace(hash, std::move(entry));
+        if (insIt->second.pipeline) {
+          insert_live_lru_locked(hash, insIt->second);
+          evict_live_pipelines_locked(toRelease);
+        }
         ++createdPipelines;
+      } else {
+        if (persist && firstFrameUsed < it->second.firstFrameUsed) {
+          it->second.firstFrameUsed = firstFrameUsed;
+        }
+        if (!cachePreload) {
+          it->second.usedByDraw = true;
+        }
+        if (pipeline_lifecycle_managed() && !it->second.create) {
+          it->second.create = std::move(cb);
+        }
+        if (compiled) {
+          const bool wasWarm = it->second.warm;
+          it->second.warm = true;
+          if (!it->second.pipeline) {
+            it->second.pipeline = std::move(pipeline);
+            insert_live_lru_locked(hash, it->second);
+            if (wasWarm) {
+              ++g_reloadedCount;
+            }
+            evict_live_pipelines_locked(toRelease);
+          } else {
+            toRelease.push_back(std::move(pipeline));
+          }
+        }
       }
-      if (persist && (!persist_after_compile_enabled() || pipeline)) {
+      if (persist && (!persist_after_compile_enabled() || compiled)) {
         cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
       }
       notifyWaiters = true;
     }
+    toRelease.clear();
   }
 
   if (cacheWrite) {
@@ -1040,12 +1240,14 @@ static void pipeline_cache_writer() {
   tracy::SetThreadName("Pipeline cache writer thread");
 #endif
 
+  auto nextMapsLog = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   while (true) {
     std::deque<PipelineCacheWrite> batch;
     std::deque<std::pair<PipelineRef, uint32_t>> roomBatch;
+    bool logMapsNow = false;
     {
       std::unique_lock lock{g_pipelineCacheWriterMutex};
-      g_pipelineCacheWriterCv.wait(lock, [] {
+      g_pipelineCacheWriterCv.wait_until(lock, nextMapsLog, [] {
         return g_pipelineCacheWriterStop || !g_pipelineCacheWriteQueue.empty() || !g_roomWriteQueue.empty();
       });
       if (g_pipelineCacheWriterStop && g_pipelineCacheWriteQueue.empty() && g_roomWriteQueue.empty()) {
@@ -1054,41 +1256,46 @@ static void pipeline_cache_writer() {
       batch.swap(g_pipelineCacheWriteQueue);
       roomBatch.swap(g_roomWriteQueue);
       g_pipelineCachePendingWrites.clear();
-    }
-
-    bool writeFailed = false;
-    {
-      sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
-      if (!tx) {
-        Log.error("Failed to begin pipeline cache write transaction");
-        writeFailed = true;
-      } else {
-        for (const auto& write : batch) {
-          if (!write_pipeline_cache_record(write)) {
-            writeFailed = true;
-            break;
-          }
-        }
-
-        if (!writeFailed) {
-          write_pipeline_room_records(roomBatch);
-          tx.commit();
-        }
+      const auto now = std::chrono::steady_clock::now();
+      if (!g_pipelineCacheWriterStop && now >= nextMapsLog) {
+        logMapsNow = true;
+        nextMapsLog = now + std::chrono::seconds(60);
       }
     }
 
-    if (writeFailed) {
-      pipeline_cache_abort();
-      return;
+    if (!batch.empty() || !roomBatch.empty()) {
+      bool writeFailed = false;
+      {
+        sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
+        if (!tx) {
+          Log.error("Failed to begin pipeline cache write transaction");
+          writeFailed = true;
+        } else {
+          for (const auto& write : batch) {
+            if (!write_pipeline_cache_record(write)) {
+              writeFailed = true;
+              break;
+            }
+          }
+
+          if (!writeFailed) {
+            write_pipeline_room_records(roomBatch);
+            tx.commit();
+          }
+        }
+      }
+
+      if (writeFailed) {
+        pipeline_cache_abort();
+        return;
+      }
+    }
+
+    if (logMapsNow) {
+      log_process_maps("60s");
     }
   }
 }
-
-// Boot prewarm telemetry: how long the cached-recipe rebuild takes and how well the
-// Dawn blob cache served it. Logged once, when the launch queue first drains.
-static std::atomic_bool g_prewarmActive{false};
-static std::chrono::steady_clock::time_point g_prewarmStart{};
-static uint32_t g_prewarmCount = 0;
 
 // Called under g_pipelineMutex.
 static std::atomic_bool g_loadingBoost{false};  // aurora_set_pipeline_loading_boost
@@ -1119,6 +1326,7 @@ static void note_pipeline_queue_drained() {
            "hits, {} stores, {:.1f} MiB loaded)",
            g_prewarmCount, elapsed.count() / 1000.0, static_cast<double>(g_createNanos.load()) / 1e9, stats.hits,
            stats.lookups, stats.stores, static_cast<double>(stats.hitBytes) / (1024.0 * 1024.0));
+  log_process_maps("prewarm");
 }
 
 static void compile_pending_pipeline(PendingPipeline pending) {
@@ -1131,17 +1339,58 @@ static void compile_pending_pipeline(PendingPipeline pending) {
   }
   g_createNanos += static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - createStart).count());
+  std::vector<wgpu::RenderPipeline> toRelease;
   {
     std::lock_guard lock{g_pipelineMutex};
-    const auto [_, inserted] = g_pipelines.try_emplace(pending.hash, CachedPipeline{
-                                                                         .pipeline = std::move(result),
-                                                                         .firstFrameUsed = pending.firstFrameUsed,
-                                                                     });
-    g_pendingPipelines.erase(pending.hash);
-    if (inserted) {
+    const bool wasRequestedByDraw = !pending.prewarmOnly || g_drawRequestedPipelines.erase(pending.hash) > 0;
+    const bool keepForRoom = g_currentRoomSet.contains(pending.hash);
+    const bool letGo = g_letGoEnabled && compiled && !wasRequestedByDraw && !keepForRoom && !pending.pin;
+    auto it = g_pipelines.find(pending.hash);
+    if (it != g_pipelines.end()) {
+      it->second.usedByDraw = it->second.usedByDraw || wasRequestedByDraw;
+      if (pipeline_lifecycle_managed() && !it->second.create) {
+        it->second.create = std::move(pending.create);
+      }
+      if (compiled) {
+        const bool wasWarm = it->second.warm;
+        it->second.warm = true;
+        if (!it->second.pipeline && !letGo) {
+          it->second.pipeline = std::move(result);
+          insert_live_lru_locked(pending.hash, it->second);
+          if (wasWarm) {
+            ++g_reloadedCount;
+          }
+          evict_live_pipelines_locked(toRelease);
+        } else {
+          toRelease.push_back(std::move(result));
+          if (letGo) {
+            ++g_letGoCount;
+          }
+        }
+      }
+    } else {
+      CachedPipeline entry{
+          .pipeline = letGo ? wgpu::RenderPipeline{} : std::move(result),
+          .create = pipeline_lifecycle_managed() ? std::move(pending.create) : NewPipelineCallback{},
+          .firstFrameUsed = pending.firstFrameUsed,
+          .warm = compiled,
+          .usedByDraw = wasRequestedByDraw,
+          .pin = pending.pin,
+      };
+      if (letGo) {
+        toRelease.push_back(std::move(result));
+        ++g_letGoCount;
+      }
+      auto [insIt, _] = g_pipelines.emplace(pending.hash, std::move(entry));
+      if (insIt->second.pipeline) {
+        insert_live_lru_locked(pending.hash, insIt->second);
+        evict_live_pipelines_locked(toRelease);
+      }
       ++createdPipelines;
     }
+    g_pendingPipelines.erase(pending.hash);
   }
+  toRelease.clear();
   if (deferredWrite) {
     enqueue_pipeline_cache_write(std::move(*deferredWrite));
   }
@@ -1215,6 +1464,12 @@ static void build_synchronous_pipelines_for_frame() {
 }
 
 static size_t pipeline_worker_count() {
+  if (const char* env = std::getenv("AURORA_PIPELINE_WORKERS"); env != nullptr && env[0] != '\0') {
+    const size_t requested = static_cast<size_t>(std::strtoul(env, nullptr, 10));
+    if (requested > 0) {
+      return std::clamp(requested, size_t{1}, MaxPipelineWorkers);
+    }
+  }
   const size_t logicalProcessors = std::thread::hardware_concurrency();
   if (logicalProcessors == 0) {
     return 1;
@@ -1367,6 +1622,26 @@ void initialize_pipeline_cache() {
   g_pipelineThreadEnd = false;
   g_activeBackgroundPipelineWorkers = 0;
   g_activePipelineCompiles = 0;
+  {
+    const char* letGoEnv = std::getenv("AURORA_PIPELINE_LET_GO");
+    g_letGoEnabled = letGoEnv != nullptr && letGoEnv[0] != '\0' ? letGoEnv[0] != '0' : aurora_gpu_is_powervr();
+    if (const char* liveMaxEnv = std::getenv("AURORA_PIPELINE_LIVE_MAX");
+        liveMaxEnv != nullptr && liveMaxEnv[0] != '\0') {
+      g_livePipelineMax = static_cast<size_t>(std::strtoul(liveMaxEnv, nullptr, 10));
+    } else {
+      g_livePipelineMax = g_letGoEnabled ? size_t{3000} : size_t{0};
+    }
+    g_livePipelineCount = 0;
+    g_letGoCount = 0;
+    g_evictedCount = 0;
+    g_reloadedCount = 0;
+    g_liveLru.clear();
+    g_currentRoomSet.clear();
+    g_drawRequestedPipelines.clear();
+    if (pipeline_lifecycle_managed()) {
+      Log.info("Pipeline lifecycle: prewarm let-go {}, live cap {}", g_letGoEnabled ? "on" : "off", g_livePipelineMax);
+    }
+  }
 
   if (webgpu::g_backendType == wgpu::BackendType::OpenGL || webgpu::g_backendType == wgpu::BackendType::OpenGLES ||
       webgpu::g_backendType == wgpu::BackendType::WebGPU) {
@@ -1416,6 +1691,17 @@ void shutdown_pipeline_cache() {
   g_priorityPipelines.clear();
   g_backgroundPipelines.clear();
   g_pendingPipelines.clear();
+  g_liveLru.clear();
+  g_currentRoomSet.clear();
+  g_drawRequestedPipelines.clear();
+  g_roomPipelines.clear();
+  g_roomRecorded.clear();
+  g_livePipelineCount = 0;
+  g_letGoCount = 0;
+  g_evictedCount = 0;
+  g_reloadedCount = 0;
+  g_letGoEnabled = false;
+  g_livePipelineMax = 0;
 
   queuedPipelines = 0;
   createdPipelines = 0;
@@ -1471,14 +1757,65 @@ static uint32_t note_bound_pipeline_room(PipelineRef ref, CachedPipeline* cached
 bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   uint32_t roomWrite = 0;
   bool found = false;
+  bool notifyWorker = false;
+  NewPipelineCallback recreate;
+  std::vector<wgpu::RenderPipeline> toRelease;
   {
     std::scoped_lock lock{g_pipelineMutex};
     const auto it = g_pipelines.find(ref);
     roomWrite = note_bound_pipeline_room(ref, it != g_pipelines.end() ? &it->second : nullptr);
     if (it != g_pipelines.end()) {
-      pipeline = it->second.pipeline;
-      found = true;
+      if (it->second.pipeline) {
+        it->second.usedByDraw = true;
+        touch_live_lru_locked(it->second);
+        pipeline = it->second.pipeline;
+        found = true;
+      } else if (it->second.warm && it->second.create) {
+        it->second.usedByDraw = true;
+        if (!g_prewarmActive.load(std::memory_order_acquire)) {
+          recreate = it->second.create;
+        } else if (g_hasPipelineThread && !g_pendingPipelines.contains(ref)) {
+          g_priorityPipelines.emplace_front(PendingPipeline{
+              .hash = ref,
+              .firstFrameUsed = it->second.firstFrameUsed,
+              .create = it->second.create,
+              .prewarmOnly = false,
+              .pin = it->second.pin,
+          });
+          g_pendingPipelines.insert(ref);
+          ++queuedPipelines;
+          notifyWorker = true;
+        }
+      } else if (!it->second.warm) {
+        pipeline = it->second.pipeline;
+        found = true;
+      }
     }
+  }
+  if (recreate) {
+    auto rebuilt = recreate();
+    {
+      std::scoped_lock lock{g_pipelineMutex};
+      if (const auto it = g_pipelines.find(ref); it != g_pipelines.end()) {
+        if (!it->second.pipeline && rebuilt) {
+          it->second.pipeline = std::move(rebuilt);
+          it->second.usedByDraw = true;
+          insert_live_lru_locked(ref, it->second);
+          ++g_reloadedCount;
+          evict_live_pipelines_locked(toRelease);
+        } else if (rebuilt) {
+          toRelease.push_back(std::move(rebuilt));
+        }
+        pipeline = it->second.pipeline;
+        found = static_cast<bool>(pipeline);
+      } else if (rebuilt) {
+        toRelease.push_back(std::move(rebuilt));
+      }
+    }
+    toRelease.clear();
+  }
+  if (notifyWorker) {
+    g_pipelineCv.notify_all();
   }
   if (roomWrite != 0) {
     enqueue_pipeline_room_write(ref, roomWrite);
@@ -1488,11 +1825,16 @@ bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
 
 static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, bool fatalIfMissing,
                                bool persistentPass) {
+  std::vector<wgpu::RenderPipeline> toRelease;
   std::unique_lock lock{g_pipelineMutex};
-  if (!g_pipelines.contains(ref) && g_pendingPipelines.contains(ref)) {
+  const auto hasLive = [ref] {
+    const auto it = g_pipelines.find(ref);
+    return it != g_pipelines.end() && static_cast<bool>(it->second.pipeline);
+  };
+  if (!hasLive() && g_pendingPipelines.contains(ref)) {
     ZoneScopedN("wait_pipeline");
-    const auto finished = [ref] {
-      return g_pipelines.contains(ref) || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
+    const auto finished = [ref, &hasLive] {
+      return hasLive() || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
     };
     if (persistentPass) {
       if (promote_pending_pipeline_for_wait(ref)) {
@@ -1503,13 +1845,34 @@ static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, 
     }
     g_pipelineCv.wait(lock, finished);
   }
-  const auto it = g_pipelines.find(ref);
+  auto it = g_pipelines.find(ref);
   if (const uint32_t roomWrite = note_bound_pipeline_room(ref, it != g_pipelines.end() ? &it->second : nullptr);
       roomWrite != 0) {
     enqueue_pipeline_room_write(ref, roomWrite);  // takes only the writer's mutex
   }
+  if (it != g_pipelines.end() && !it->second.pipeline && it->second.warm && it->second.create) {
+    NewPipelineCallback recreate = it->second.create;
+    lock.unlock();
+    auto rebuilt = recreate();
+    lock.lock();
+    it = g_pipelines.find(ref);
+    if (it != g_pipelines.end()) {
+      if (!it->second.pipeline && rebuilt) {
+        it->second.pipeline = std::move(rebuilt);
+        it->second.usedByDraw = true;
+        insert_live_lru_locked(ref, it->second);
+        ++g_reloadedCount;
+        evict_live_pipelines_locked(toRelease);
+      } else if (rebuilt) {
+        toRelease.push_back(std::move(rebuilt));
+      }
+    } else if (rebuilt) {
+      toRelease.push_back(std::move(rebuilt));
+    }
+  }
   if (it == g_pipelines.end()) {
     lock.unlock();
+    toRelease.clear();
     if (fatalIfMissing) {
       Log.fatal("Pipeline 0x{:x} is unavailable at its ordered draw boundary", static_cast<uint64_t>(ref));
     }
@@ -1517,7 +1880,13 @@ static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, 
               static_cast<uint64_t>(ref));
     return false;
   }
+  if (it->second.pipeline) {
+    it->second.usedByDraw = true;
+    touch_live_lru_locked(it->second);
+  }
   pipeline = it->second.pipeline;
+  lock.unlock();
+  toRelease.clear();
   return true;
 }
 
@@ -1539,31 +1908,34 @@ void set_pipeline_room(uint32_t room) {
   size_t moved = 0;
   size_t ready = 0;
   size_t waiting = 0;
+  std::vector<wgpu::RenderPipeline> toRelease;
   {
     std::lock_guard guard{g_pipelineMutex};
+    g_currentRoomSet.clear();
     const auto it = g_roomPipelines.find(room);
-    if (it == g_roomPipelines.end()) {
-      return;
-    }
-    known = it->second.size();
-    waiting = g_backgroundPipelines.size();
-    for (const PipelineRef hash : it->second) {
-      ready += g_pipelines.contains(hash) ? 1 : 0;
-    }
-    if (ready < known && !g_backgroundPipelines.empty()) {
-      const absl::flat_hash_set<PipelineRef> wanted(it->second.begin(), it->second.end());
-      std::deque<PendingPipeline> front;
-      std::deque<PendingPipeline> rest;
-      for (auto& pending : g_backgroundPipelines) {
-        (wanted.contains(pending.hash) ? front : rest).emplace_back(std::move(pending));
+    if (it != g_roomPipelines.end()) {
+      g_currentRoomSet.insert(it->second.begin(), it->second.end());
+      known = it->second.size();
+      waiting = g_backgroundPipelines.size();
+      for (const PipelineRef hash : it->second) {
+        ready += g_pipelines.contains(hash) ? 1 : 0;
       }
-      moved = front.size();
-      for (auto& pending : rest) {
-        front.emplace_back(std::move(pending));
+      if (ready < known && !g_backgroundPipelines.empty()) {
+        std::deque<PendingPipeline> front;
+        std::deque<PendingPipeline> rest;
+        for (auto& pending : g_backgroundPipelines) {
+          (g_currentRoomSet.contains(pending.hash) ? front : rest).emplace_back(std::move(pending));
+        }
+        moved = front.size();
+        for (auto& pending : rest) {
+          front.emplace_back(std::move(pending));
+        }
+        g_backgroundPipelines.swap(front);
       }
-      g_backgroundPipelines.swap(front);
     }
+    evict_live_pipelines_locked(toRelease);
   }
+  toRelease.clear();
   if (moved != 0) {
     g_pipelineCv.notify_all();
   }
@@ -1572,6 +1944,33 @@ void set_pipeline_room(uint32_t room) {
     Log.info("room {:03X}: {} of its {} recorded pipelines ready, {} moved ahead of {} in the prewarm", room, ready,
              known, moved, waiting);
   }
+}
+
+bool get_room_pipeline_progress(uint32_t room, uint32_t* readyOut, uint32_t* totalOut) {
+  uint32_t ready = 0;
+  uint32_t total = 0;
+  bool found = false;
+  if (room != 0) {
+    std::lock_guard guard{g_pipelineMutex};
+    if (const auto it = g_roomPipelines.find(room); it != g_roomPipelines.end() && !it->second.empty()) {
+      for (const PipelineRef hash : it->second) {
+        if (g_pipelines.contains(hash)) {
+          ++ready;
+          ++total;
+        } else if (g_pendingPipelines.contains(hash)) {
+          ++total;
+        }
+      }
+      found = total != 0;
+    }
+  }
+  if (readyOut != nullptr) {
+    *readyOut = ready;
+  }
+  if (totalOut != nullptr) {
+    *totalOut = total;
+  }
+  return found;
 }
 
 } // namespace aurora::gfx
@@ -1585,6 +1984,10 @@ uint32_t aurora_get_queued_pipeline_count() { return aurora::gfx::queued_pipelin
 bool aurora_pipelines_compile_in_background() { return aurora::gfx::g_hasPipelineThread; }
 
 void aurora_set_pipeline_room(const uint32_t room) { aurora::gfx::set_pipeline_room(room); }
+
+bool aurora_get_room_pipeline_progress(const uint32_t room, uint32_t* readyOut, uint32_t* totalOut) {
+  return aurora::gfx::get_room_pipeline_progress(room, readyOut, totalOut);
+}
 
 void aurora_set_pipeline_loading_boost(const bool enabled) {
   namespace gfx = aurora::gfx;

@@ -32,6 +32,13 @@ final class Updater {
     private static final String LATEST_RELEASE =
             "https://api.github.com/repos/PotatoRecomp/RE4Wii-Android/releases/latest";
     private static final String APK_SUFFIX = "-android-arm64.apk";
+    /**
+     * The Experimental build (T2, split CR: newer translator output) ships beside the Stable one as
+     * "...-android-arm64-experimental.apk" and is downloaded by hand. The updater only takes the
+     * Stable file (the first name ending in APK_SUFFIX), so an in-game update of either build
+     * installs Stable.
+     */
+    static final boolean EXPERIMENTAL = "t2".equals(BuildConfig.CR_VARIANT);
     /** Every release, newest first: the Beta looks for its pre-releases here. */
     private static final String ALL_RELEASES =
             "https://api.github.com/repos/PotatoRecomp/RE4Wii-Android/releases?per_page=30";
@@ -186,12 +193,16 @@ final class Updater {
         }
     }
 
-    /** "0.0.1 Beta 5", "0.0.1 Final Beta" (BETA_LABEL), or "0.0.1" for the release: how the app names itself. */
+    /**
+     * "0.0.1 Beta 5", "0.0.1 Final Beta" (BETA_LABEL), or "0.0.1" for the release, followed by
+     * " Experimental" for the T2 build: how the app names itself.
+     */
     static String displayVersion(Context context) {
         final int beta = installedBeta(context);
-        if (beta > 0 && !BuildConfig.BETA_LABEL.isEmpty()) return installedVersion(context) + " " + BuildConfig.BETA_LABEL;
+        final String build = EXPERIMENTAL ? " " + Tr.t("Experimental") : "";
+        if (beta > 0 && !BuildConfig.BETA_LABEL.isEmpty()) return installedVersion(context) + " " + BuildConfig.BETA_LABEL + build;
         final String kind = BuildConfig.BETA_TRACK.isEmpty() ? " Beta " : " " + BuildConfig.BETA_TRACK + " ";
-        return installedVersion(context) + (beta > 0 ? kind + beta : "");
+        return installedVersion(context) + (beta > 0 ? kind + beta : "") + build;
     }
 
     static String installedVersion(Context context) {

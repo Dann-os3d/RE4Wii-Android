@@ -11,6 +11,16 @@ def betaTrack = (project.findProperty('re4BetaTrack') ?: '').toString().toLowerC
 if (betaTrack && !(betaTrack ==~ /[a-z][a-z0-9]*/)) throw new GradleException('re4BetaTrack: letters and digits only')
 if (betaTrack && !beta) throw new GradleException('re4BetaTrack needs -Pre4Beta')
 def betaTrackName = betaTrack ? betaTrack.capitalize() : ''
+// T1 (packed CR) or T2 (RE4_SPLIT_CR=1) native code, read from the translator's marker for the tree
+// the staged libmain was built from. Players see T1 as Stable and T2 as Experimental (the version
+// text says which); in-game updates always install Stable (Updater).
+// -Pre4Variant=t1|t2 overrides it.
+def crVariant = (project.findProperty('re4Variant') ?: {
+    def marker = file('../generated/build_shards/translation_mode.h')
+    marker.exists() && marker.text =~ /kSplitCr\s*=\s*true/ ? 't2' : 't1'
+}()).toString().toLowerCase()
+if (!(crVariant in ['t1', 't2'])) throw new GradleException('re4Variant: t1 or t2')
+logger.lifecycle("RE4 native variant: ${crVariant.toUpperCase()}")
 
 android {
     namespace 'com.shiinobu.re4'
@@ -39,6 +49,7 @@ android {
         }
         buildConfigField 'boolean', 'BETA', beta.toString()
         buildConfigField 'String', 'BETA_TRACK', '"' + betaTrackName + '"'
+        buildConfigField 'String', 'CR_VARIANT', '"' + crVariant + '"'
         // -Pre4BetaLabel="Final Beta": the name the Beta shows instead of "Beta <N>" (the number stays
         // the versionCode, so beta-channel.json's min_beta still works).
         def betaLabel = project.findProperty('re4BetaLabel') ?: ''

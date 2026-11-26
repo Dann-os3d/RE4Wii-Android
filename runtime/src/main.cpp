@@ -1546,15 +1546,24 @@ static void Run() {
     // blocks in the case, more of them on picking ammo). A Rogue waits again, as every other GPU: the
     // first start builds the cache, the next ones load it (GE8320 1.0: 13866 in 97 s).
     // RE4_PVR_SHADER_WAIT=1 keeps the wait on BXM too.
-    if (RuntimeConfigFile::WaitForShaders() && aurora_gpu_is_powervr() && !aurora_pipeline_cache_saved()) {
+    // RE4_PVR_ROOM_WAIT=1 (test mode on any GPU) skips the boot wait like BXM so room transitions
+    // exercise the per-room shader wait against unready prewarm pipelines.
+    const bool forcePvrRoomWait = [] {
+        const char* v = std::getenv("RE4_PVR_ROOM_WAIT");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (RuntimeConfigFile::WaitForShaders() &&
+        ((aurora_gpu_is_powervr() && !aurora_pipeline_cache_saved()) || forcePvrRoomWait)) {
         static const bool s_keepWait = [] {
             const char* v = std::getenv("RE4_PVR_SHADER_WAIT");
             return v != nullptr && v[0] == '1';
         }();
         if (!s_keepWait) {
-            RT_LOG(RT_TAG_RUNTIME) << "shader wait: skipped on PowerVR without a saved driver cache, shaders "
-                                   << "compile while playing (" << aurora_get_queued_pipeline_count() << " queued)"
-                                   << std::endl;
+            RT_LOG(RT_TAG_RUNTIME) << "shader wait: skipped "
+                                   << (forcePvrRoomWait ? "(RE4_PVR_ROOM_WAIT=1)"
+                                                        : "on PowerVR without a saved driver cache")
+                                   << ", shaders compile while playing (" << aurora_get_queued_pipeline_count()
+                                   << " queued)" << std::endl;
             g_state.store(2, std::memory_order_release);
             return;
         }

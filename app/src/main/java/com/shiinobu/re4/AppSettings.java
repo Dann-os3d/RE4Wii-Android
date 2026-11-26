@@ -21,15 +21,25 @@ final class AppSettings {
     /** Render scales offered in the menu; 1x renders 480 lines, whatever the aspect; 0 the screen's own. */
     static final float[] RESOLUTION_SCALES = {0f, 0.5f, 0.75f, 1f, 1.125f, 1.5f, 2f, 3f, 4f};
 
-    /** Per-device camera / aim sensitivity bounds (0.25x..3.0x, step 0.25x, default 1.0x). */
+    /** Per-device camera / aim sensitivity steps: 25%..200% in 25% steps, then 3x..6x (default 1.0x). */
     static final float SENS_MIN = 0.25f;
-    static final float SENS_MAX = 3.0f;
-    static final float SENS_STEP = 0.25f;
+    static final float SENS_MAX = 6.0f;
+    static final float[] SENS_STEPS = {0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f, 5f, 6f};
 
     static float clampSensitivity(float s) {
         if (!Float.isFinite(s)) return 1f;
         final float clamped = Math.max(SENS_MIN, Math.min(SENS_MAX, s));
-        return Math.round(clamped / SENS_STEP) * SENS_STEP;
+        float best = SENS_STEPS[0];
+        float bestDiff = Math.abs(clamped - best);
+        for (float step : SENS_STEPS) {
+            final float diff = Math.abs(clamped - step);
+            // <= prefers the higher step on an exact tie (legacy 2.5 -> 3.0, 2.25 -> 2.0, 2.75 -> 3.0).
+            if (diff <= bestDiff + 1e-6f) {
+                best = step;
+                bestDiff = diff;
+            }
+        }
+        return best;
     }
 
     private static final String FILE = "settings";
@@ -696,15 +706,49 @@ final class AppSettings {
     void setShaderWaitRunning() { edit().putBoolean("shader_wait_running", true).commit(); }
     void clearShaderWaitRunning() { edit().putBoolean("shader_wait_running", false).commit(); }
     /**
-     * One pipeline compile at a time (AURORA_VK_SERIAL_PIPELINES). Turned on for good once a shader wait
-     * did not finish: Adreno 725 and PowerVR drivers crashed in their shader compilers at random points
-     * of "Preparing shaders" with several compile threads (GitHub #17 / #19).
+     * One pipeline compile at a time (AURORA_VK_SERIAL_PIPELINES). Turned on when a shader wait did not
+     * finish because the game crashed: Adreno 725 and PowerVR drivers crashed in their shader compilers
+     * at random points of "Preparing shaders" with several compile threads (GitHub #17 / #19). A wait
+     * the player ended (swipe, Stop) or the system ended (low memory) does not count. It holds until
+     * the app is updated or reinstalled, so a new version tries several threads again.
      */
     boolean serialPipelines() {
-        if (prefs.getBoolean("shader_wait_running", false) && !prefs.getBoolean("serial_pipelines", false)) {
-            edit().putBoolean("serial_pipelines", true).putBoolean("shader_wait_running", false).commit();
+        if (prefs.getBoolean("shader_wait_running", false)) {
+            final SharedPreferences.Editor e = edit().putBoolean("shader_wait_running", false);
+            if (CrashReport.lastGameExitCrashed(app)) e.putLong("serial_pipelines_install", installTime());
+            e.commit();
         }
-        return prefs.getBoolean("serial_pipelines", false);
+        final long since = prefs.getLong("serial_pipelines_install", 0);
+        return since != 0 && since == installTime();
+    }
+    /**
+     * PowerVR saved-cache safety net (CrashReport.checkPvrCacheExit): turned on once a PowerVR run
+     * that loaded a saved VkPipelineCache ends in a crash (not swipe/low-memory), until the app is
+     * updated or reinstalled: a new version tries the cache again, and turns it off again if it
+     * crashes again.
+     */
+    boolean pvrPipelineCacheDisabled() {
+        final long since = prefs.getLong("pvr_pipeline_cache_disabled_install", 0);
+        return since != 0 && since == installTime();
+    }
+    void setPvrPipelineCacheDisabled(boolean disabled) {
+        edit().putLong("pvr_pipeline_cache_disabled_install", disabled ? installTime() : 0).commit();
+    }
+    /** When this version of the app was installed (PackageInfo.lastUpdateTime), or -1. */
+    private long installTime() {
+        try {
+            return app.getPackageManager().getPackageInfo(app.getPackageName(), 0).lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return -1;
+        }
+    }
+    void setPvrCacheLastNote(String note) {
+        edit().putString("pvr_cache_last_note", note == null ? "" : note).commit();
+    }
+    String consumePvrCacheLastNote() {
+        final String note = prefs.getString("pvr_cache_last_note", "");
+        if (!note.isEmpty()) edit().remove("pvr_cache_last_note").commit();
+        return note;
     }
     void clearShaderWaitDone() { edit().remove("shader_wait_done").commit(); }
     /** Brightness: offset from the game's default, -50..50 (its Options menu allows -30..50). */

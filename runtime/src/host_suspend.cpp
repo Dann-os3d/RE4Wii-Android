@@ -125,6 +125,12 @@ uint64_t PausedNanoseconds() {
     return g_pausedNs.load(std::memory_order_acquire);
 }
 
+void AddPausedNanoseconds(uint64_t ns) {
+    if (ns != 0) {
+        g_pausedNs.fetch_add(ns, std::memory_order_acq_rel);
+    }
+}
+
 uint64_t OnRetrace() {
     TestSchedule();
     // The usual case, on every retrace check: running, and nobody asked for a pause.

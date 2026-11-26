@@ -113,7 +113,7 @@ std::atomic<int> g_range{100};
 std::atomic<bool> g_toggleRun{false};
 std::atomic<bool> g_mouseAim{false};
 std::atomic<float> g_mouseSensitivity{1.0f};
-// Per-device camera / aim sensitivities (0.25..3.0, step 0.25, default 1.0) and vertical invert flags.
+// Per-device camera / aim sensitivities (0.25..2.0 in 0.25 steps, then 3.0..6.0, default 1.0) and vertical invert flags.
 std::atomic<float> g_gamepadCamSens{1.0f};
 std::atomic<float> g_gamepadAimSens{1.0f};
 std::atomic<bool> g_gamepadInvertAimY{false};
@@ -128,8 +128,19 @@ std::atomic<bool> g_mouseInvertAimY{false};
 
 float ClampSens(float s) {
     if (!std::isfinite(s)) return 1.0f;
-    const float clamped = std::clamp(s, 0.25f, 3.0f);
-    return std::round(clamped * 4.0f) * 0.25f;
+    static constexpr float kSteps[] = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const float clamped = std::clamp(s, 0.25f, 6.0f);
+    float best = kSteps[0];
+    float bestDiff = std::fabs(clamped - best);
+    for (float step : kSteps) {
+        const float diff = std::fabs(clamped - step);
+        // <= prefers the higher step on an exact tie (legacy 2.5 -> 3.0, 2.25 -> 2.0, 2.75 -> 3.0).
+        if (diff <= bestDiff + 1e-6f) {
+            best = step;
+            bestDiff = diff;
+        }
+    }
+    return best;
 }
 
 // RE4_AIM_SENSITIVITY=<scale> (Windows tests): overrides per-device aim sensitivity when set.
@@ -138,7 +149,7 @@ float EnvAimScale() {
         const char* e = std::getenv("RE4_AIM_SENSITIVITY");
         if (e == nullptr) return 0.0f;
         const float v = std::strtof(e, nullptr);
-        return std::isfinite(v) && v > 0.0f ? std::clamp(v, 0.25f, 3.0f) : 0.0f;
+        return std::isfinite(v) && v > 0.0f ? std::clamp(v, 0.25f, 6.0f) : 0.0f;
     }();
     return s_env;
 }

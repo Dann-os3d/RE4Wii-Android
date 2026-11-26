@@ -35,8 +35,10 @@ final class ReleaseNotes {
     }
 
     private static final Entry[] ALL = {
-        new Entry("2.0", "Settings redesign, keyboard and mouse in F10, lighter on the CPU", "2026-11-26",
+        new Entry("2.0", "Settings redesign, Stable and Experimental builds, smoother 60 FPS", "2026-11-26",
                 new String[] {
+                    "Two downloads: Stable (re4wii-2.0-android-arm64.apk, recommended) and Experimental (re4wii-2.0-android-arm64-experimental.apk, built with a newer code translator; not proven faster yet). Experimental shows \"Experimental\" next to the version.",
+                    "Updates from inside the app always install Stable. On Experimental, a notice asks first: Install Stable, or Download Experimental to get the new Experimental yourself.",
                     "Settings redesigned with tabs on the left, sub-tabs per section, and an info button (i) on every setting explaining what it does.",
                     "Controls reorganised into Touch, Gyro, Gamepad, Keyboard & Mouse, and Comfort; Camera by Touch combines the touch camera choices into Off, Turn Leon, and Look Around.",
                     "Separate Camera Sensitivity, Aim Sensitivity, and vertical invert options for Touch, Gyro, Gamepad, Keyboard, and Mouse (default 100% keeps the same feel; existing values carry over automatically).",
@@ -52,7 +54,10 @@ final class ReleaseNotes {
                     "Full F10 settings on Android: using a physical keyboard or mouse hides the touch buttons, shows an F10 notice once, and lets Back or the gear open the full F10 settings menu (touching the screen returns to touch controls).",
                     "Gamepad Camera (Settings > Controls > Gamepad): Free keeps the game's own right-stick camera; Locked makes the right stick turn Leon and tilt the camera, like Mouse Camera Locked.",
                     "Gamepad Buttons can set the sticks too: Move (Left Stick) and Camera (Right Stick), push the stick you want and its axes are kept (for pads whose sticks come out swapped or on the wrong axes).",
-                    "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes (ASM codes do not work in this port); automatically turned off after a crash."},
+                    "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes (ASM codes do not work in this port); automatically turned off after a crash.",
+                    "Game Vibration moved to Controls > Comfort (in both Android Settings and F10).",
+                    "Sensitivity sliders (Touch, Gyro, Gamepad, Keyboard, and Mouse) now go up to 6x (25%–200%, then 3x, 4x, 5x, 6x).",
+                    "Cheats: the Weapons and Items group is now called Inventory."},
                 new String[] {
                     "Fixed the game not starting on phones where the Android/data folder can't be created (seen on an Infinix with Android 15): the game's data now goes to the app's internal storage there.",
                     "The game's code runs lighter: about 2-6% less CPU work per frame on a Snapdragon 730G test phone, and the sound mixer costs less too. Weaker phones hold 30 FPS more often and stay a little cooler.",
@@ -64,7 +69,13 @@ final class ReleaseNotes {
                     "Alternate Controls: the right stick now zooms the rifle scope and binoculars instead of being disabled while aiming.",
                     "The infrared scope no longer freezes for a moment the first time it is used: its shaders now come prepared with the app.",
                     "Invert Camera (touch) reverses only left and right: pushing up looks up again (1.2 also flipped up and down).",
-                    "PowerVR Rogue phones (such as the OPPO CPH2209 with the GM9446): the attache case no longer splits into quadrants or shows lines through the middle of the screen."},
+                    "PowerVR Rogue phones (such as the OPPO CPH2209 with the GM9446): the attache case no longer splits into quadrants or shows lines through the middle of the screen.",
+                    "PowerVR BXM phones (such as the moto g55 and Dimensity 7020 devices): prepared shaders are kept between starts again so later starts load in seconds, with fewer shaders held in memory at once and an automatic fallback after a crash.",
+                    "60 FPS Full shows its in-between pictures again: on a busy GPU it dropped almost all of them and looked like 30 FPS (about 30 new pictures a second before, 50-58 now on a Snapdragon 730G), with less input delay.",
+                    "Dynamic Resolution no longer drops the resolution for the short hitch when the attache case or a menu opens, and in rooms where a lower resolution does not make the GPU faster it goes back up instead of staying blurry.",
+                    "Closing the app (swipe away or Force stop) during \"Preparing shaders\" no longer makes every later start prepare shaders one at a time; only a real crash does, and an update tries the fast way again (also in 1.x).",
+                    "PowerVR BXM phones: when the shader cache is off after a crash, entering a room waits a moment for that room's shaders instead of showing it with objects missing.",
+                    "Fixes taken from the Aurora and WiiCompiled projects: 1024-pixel textures, controller mappings no longer lost when one controller fails, safer save file (NAND) reads and writes, and shaders that are only saved once they compile."},
                 new String[] {
                     "Adreno 710 phones on their own GPU driver can stay on a black or grey screen at the start. Install a Turnip driver (.zip) in Settings > GPU Driver and use the Vulkan renderer until this is fixed.",
                     "60 FPS adds a picture between two of the game's frames. Fast moves, fire and water can still look like 30 FPS there; 60 FPS Adaptive or 30 FPS look steadier."}),

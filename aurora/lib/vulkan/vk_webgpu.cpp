@@ -18,6 +18,7 @@ typedef unsigned long VisualID;
 #if defined(__ANDROID__)
 #include <vulkan/vulkan_android.h>
 #include <android/api-level.h>
+#include <unistd.h>
 #endif
 
 #include <vk_mem_alloc.h>
@@ -969,14 +970,20 @@ struct WGPUDeviceImpl : Object {
   VmaAllocator vma = nullptr;
   VkSemaphore timeline = VK_NULL_HANDLE;
   VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+  // Separate, never-seeded, never-saved pipeline cache for compute pipelines on PowerVR:
+  // Imagination forum #8 (BXM-8-256, driver 1.15@6133110) showed graphics pipelines restore fine
+  // from saved cache data, while vkCreateComputePipelines with a seeded cache faults in vulkan.mtk.so.
+  VkPipelineCache computePipelineCache = VK_NULL_HANDLE;
+  bool splitComputeCache = false;
   // Render pipelines that are the same Vulkan pipeline share one VkPipeline: key -> (pipeline, users).
   // RE4's 12.4K prewarm pipelines are 3.3K Vulkan pipelines, and the Adreno 618 driver creates each
   // pipeline slower the more are alive (2 ms with few, 43 ms with 12K): 45 s for every start's prewarm
   // although every one was a cache hit; made and destroyed at once they took 6 s.
   std::mutex sharedPipelineMutex;
-  // One vkCreate*Pipelines at a time (AURORA_VK_SERIAL_PIPELINES, set by the app after a shader wait
-  // that never finished): Adreno 725's libllvm-qgl and PowerVR's libufwriter crashed at random points
-  // of "Preparing shaders" with 6 compile threads (1.1 reports, GitHub #17 / #19).
+  // One vkCreateShaderModule / vkCreate*Pipelines at a time (AURORA_VK_SERIAL_PIPELINES, set by the
+  // app after a shader wait that never finished, or by driver rule): Adreno 725's libllvm-qgl and
+  // PowerVR's libufwriter (BILParseStream, Imagination forum #7) crashed with concurrent compile
+  // threads (1.1 reports, GitHub #17 / #19).
   bool serialPipelines = false;
   std::mutex compileMutex;
   std::unordered_map<uint64_t, std::pair<VkPipeline, uint32_t>> sharedPipelines;
@@ -987,7 +994,7 @@ struct WGPUDeviceImpl : Object {
   // every kPipelineCacheSaveInterval.
   std::mutex pipelineCacheSaveMutex;
   size_t pipelineCacheSavedSize = 0;
-  bool pipelineCacheDisabled = false;  // PowerVR: the driver cache is neither loaded nor saved
+  bool pipelineCacheDisabled = false;  // AURORA_VK_PIPELINE_CACHE=0 (or crash safety net)
   std::atomic<int64_t> pipelineCacheLastSave{0};  // steady_clock ticks
   VkPhysicalDeviceProperties props{};
   bool hasBC = false;
@@ -2397,14 +2404,20 @@ WGPUDeviceImpl::~WGPUDeviceImpl() {
   if (device != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(device);
     Retire(this);
+    if (computePipelineCache != VK_NULL_HANDLE) {
+      vkDestroyPipelineCache(device, computePipelineCache, nullptr);
+      computePipelineCache = VK_NULL_HANDLE;
+    }
     if (pipelineCache != VK_NULL_HANDLE) {
-      size_t size = 0;
-      if (vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) == VK_SUCCESS && size > 0) {
-        std::vector<char> data(size);
-        if (vkGetPipelineCacheData(device, pipelineCache, &size, data.data()) == VK_SUCCESS) {
-          std::error_code ec;
-          std::filesystem::create_directories(pipelineCachePath.parent_path(), ec);
-          std::ofstream(pipelineCachePath, std::ios::binary).write(data.data(), static_cast<std::streamsize>(size));
+      if (!pipelineCacheDisabled) {
+        size_t size = 0;
+        if (vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) == VK_SUCCESS && size > 0) {
+          std::vector<char> data(size);
+          if (vkGetPipelineCacheData(device, pipelineCache, &size, data.data()) == VK_SUCCESS) {
+            std::error_code ec;
+            std::filesystem::create_directories(pipelineCachePath.parent_path(), ec);
+            std::ofstream(pipelineCachePath, std::ios::binary).write(data.data(), static_cast<std::streamsize>(size));
+          }
         }
       }
       vkDestroyPipelineCache(device, pipelineCache, nullptr);
@@ -2616,6 +2629,10 @@ VkShaderModule MakeModule(WGPUDeviceImpl* dev, const std::vector<uint32_t>& spir
       .pCode = spirv.data(),
   };
   VkShaderModule module;
+  std::unique_lock serial(dev->compileMutex, std::defer_lock);
+  if (dev->serialPipelines) {
+    serial.lock();
+  }
   VK_CHECK(vkCreateShaderModule(dev->device, &info, nullptr, &module));
   return module;
 }
@@ -3294,26 +3311,34 @@ WGPUDeviceImpl* CreateDevice() {
   if (UsingCustomDriver()) {
     dev->pipelineCachePath.replace_filename("vk_pipeline_cache_custom.bin");
   }
-  // PowerVR BXM (1.0 reports): its driver's cache grew to 160-270 MB and a BXM-8-256 (Android 16,
-  // GitHub #1) aborted during every start's prewarm once the first run had saved one. BXM runs without
-  // a saved cache (the pipeline list and the SPIR-V blob cache still skip the translation); a cache
-  // left by 1.0 is deleted. Rogue (GE8320) keeps it: the Infinix X656 (driver 1.1.100) loaded its
-  // 265 MB cache in 1.0 and prepared 13866 shaders in 97 s, but took 50 minutes without it in 1.1, and
-  // its black screen with sound stayed either way (not the cache). AURORA_VK_PIPELINE_CACHE=0/1 forces.
+  // PowerVR BXM keeps its saved pipeline cache for graphics: in GitHub #1 (moto g55, BXM-8-256,
+  // driver 1.3.303) the 159 MB saved cache worked (13023 pipelines in 3.0 s, ~1.5 ms each vs ~155 ms
+  // cold); the crash afterward was in Android's libhwui.so (fault 0x100000000), not in our cache or
+  // Vulkan calls. Compute pipelines use a separate unseeded cache on PowerVR (Imagination forum #8),
+  // live pipelines are capped with prewarm let-go + LRU in pipeline_cache.cpp, and a native-crash
+  // safety net in the Android app disables the saved cache if a cached PowerVR run crashes natively.
+  // AURORA_VK_PIPELINE_CACHE=0/1 overrides on any GPU; AURORA_VK_FORCE_PVR_RULES=1 forces PowerVR
+  // rules for testing on other GPUs.
   {
     const char* v = std::getenv("AURORA_VK_VERTEX_WAIT");
     const bool wait = v != nullptr && v[0] != 0 ? v[0] == '1' : dev->props.vendorID != 0x13B5;  // 0x13B5 Arm
     g_sampledWaitsForVertex.store(wait, std::memory_order_relaxed);
     if (!wait) Log("sampled image barriers: fragment and compute only (Mali)");
   }
+  if (const char* note = std::getenv("AURORA_PVR_CACHE_NOTE"); note != nullptr && *note != 0) {
+    Log("pipeline cache safety net: %s", note);
+  }
+  const bool forcePvrRules = [] {
+    const char* v = std::getenv("AURORA_VK_FORCE_PVR_RULES");
+    return v != nullptr && v[0] == '1';
+  }();
+  const bool isPowerVR = dev->props.vendorID == 0x1010 || forcePvrRules;
   const char* cacheEnv = std::getenv("AURORA_VK_PIPELINE_CACHE");
-  const bool powerVrNoCache =
-      dev->props.vendorID == 0x1010 && std::strstr(dev->props.deviceName, "Rogue") == nullptr;
-  dev->pipelineCacheDisabled = cacheEnv != nullptr && *cacheEnv != 0 ? *cacheEnv == '0' : powerVrNoCache;
+  dev->pipelineCacheDisabled = cacheEnv != nullptr && *cacheEnv != 0 && *cacheEnv == '0';
   if (dev->pipelineCacheDisabled) {
     std::error_code removeError;
     std::filesystem::remove(dev->pipelineCachePath, removeError);
-    Log("pipeline cache: not saved on this GPU (PowerVR BXM driver)");
+    Log("pipeline cache: disabled (AURORA_VK_PIPELINE_CACHE=0)");
   }
   std::vector<char> cacheData;
   if (!dev->pipelineCacheDisabled) {
@@ -3360,6 +3385,29 @@ WGPUDeviceImpl* CreateDevice() {
     dev->pipelineCacheSavedSize = cacheData.size();
   }
   dev->pipelineCacheLastSave.store(std::chrono::steady_clock::now().time_since_epoch().count());
+#if defined(__ANDROID__)
+  if (const char* marker = std::getenv("AURORA_PVR_CACHE_MARKER"); marker != nullptr && *marker != 0) {
+    if (isPowerVR && !dev->pipelineCacheDisabled && dev->pipelineCacheSavedSize > 0) {
+      std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+      if (out) {
+        out << static_cast<long long>(getpid()) << '\n' << dev->pipelineCachePath.string() << '\n';
+      }
+    } else {
+      std::error_code ec;
+      std::filesystem::remove(marker, ec);
+    }
+  }
+#endif
+  {
+    const char* splitEnv = std::getenv("AURORA_VK_COMPUTE_CACHE_SPLIT");
+    dev->splitComputeCache = splitEnv != nullptr && *splitEnv != 0 ? *splitEnv != '0' : isPowerVR;
+    if (dev->splitComputeCache) {
+      const VkPipelineCacheCreateInfo emptyInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+      VK_CHECK(vkCreatePipelineCache(dev->device, &emptyInfo, nullptr, &dev->computePipelineCache));
+      Log("compute pipeline cache: separate, unseeded (%s)",
+          dev->props.vendorID == 0x1010 ? "PowerVR" : "forced");
+    }
+  }
 
   {
     const std::string name = dev->props.deviceName;
@@ -3406,10 +3454,11 @@ WGPUDeviceImpl* CreateDevice() {
     const bool oldAdreno7 = dev->props.vendorID == 0x5143 && !UsingCustomDriver() &&
                             dev->props.apiVersion < VK_API_VERSION_1_3 &&
                             std::strstr(dev->props.deviceName, "Adreno (TM) 7") != nullptr;
-    const bool powerVR = dev->props.vendorID == 0x1010;
-    if (oldAdreno7 || powerVR) {
+    if (oldAdreno7 || isPowerVR) {
       dev->serialPipelines = true;
-      Log("pipelines: compiled one at a time (driver rule: %s)", powerVR ? "PowerVR" : "Adreno 7xx on Vulkan 1.1");
+      Log("pipelines: compiled one at a time (driver rule: %s)",
+          isPowerVR ? (dev->props.vendorID == 0x1010 ? "PowerVR" : "PowerVR forced")
+                    : "Adreno 7xx on Vulkan 1.1");
     }
   }
   if (dev->legacy) {
@@ -4627,16 +4676,21 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice dev, const WGPUCo
                 .pName = entry.c_str()},
       .layout = descriptor->layout->layout,
   };
+  const VkPipelineCache computeCache =
+      dev->computePipelineCache != VK_NULL_HANDLE ? dev->computePipelineCache : dev->pipelineCache;
   std::unique_lock serial(dev->compileMutex, std::defer_lock);
   if (dev->serialPipelines) serial.lock();
-  const VkResult computeResult = vkCreateComputePipelines(dev->device, dev->pipelineCache, 1, &info, nullptr, &pipeline->pipeline);
+  const VkResult computeResult =
+      vkCreateComputePipelines(dev->device, computeCache, 1, &info, nullptr, &pipeline->pipeline);
   if (serial.owns_lock()) serial.unlock();
   if (computeResult != VK_SUCCESS) {
     ReportError(dev, "vkCreateComputePipelines failed");
     pipeline->pipeline = VK_NULL_HANDLE;
   }
   vkDestroyShaderModule(dev->device, module, nullptr);
-  NotePipelineCreated(dev);
+  if (dev->computePipelineCache == VK_NULL_HANDLE) {
+    NotePipelineCreated(dev);
+  }
   return pipeline;
 }
 

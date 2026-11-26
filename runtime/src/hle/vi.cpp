@@ -97,6 +97,10 @@ std::atomic_bool g_auroraFrameHadWork{false};
 uint32_t DvdReadCount();
 int64_t DvdPreloadBytes();
 
+// Set while a game-thread room-load shader wait (PowerVR BXM) is active, so the stall watchdog
+// and Choreographer startup check do not misclassify the bounded room load wait as a hang.
+static std::atomic<bool> g_loadingWait{false};
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -322,7 +326,7 @@ void Start() {
             int playedMs = 0;
             while (playedMs < 3000) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                if (!HostSuspend::Paused()) playedMs += 250;
+                if (!HostSuspend::Paused() && !g_loadingWait.load(std::memory_order_acquire)) playedMs += 250;
             }
             // moto g57 power (Adreno 710, Android 16, 1.2 test, 14 of 20 starts): vsyncs did come, yet the
             // retraces stopped at 7 after the first frame and the screen stayed grey. 3 s of play is over
@@ -865,7 +869,8 @@ void StartStallWatchdogOnce() {
                 // menu or leaves before 12 s, and the stuck thread never reached the pause anyway, so
                 // its dump still shows where it hangs (moto g67, 60 FPS switched back to off, 1.0).
                 const bool bootStall = frames <= 2 && g_vi.retraceCount < 30;
-                if (!bootStall && (HostSuspend::Paused() || HostSuspend::PausedNanoseconds() != pausedAtStart)) {
+                if (!bootStall && (HostSuspend::Paused() || g_loadingWait.load(std::memory_order_acquire) ||
+                                   HostSuspend::PausedNanoseconds() != pausedAtStart)) {
                     RT_LOGF(RT_TAG_VI, "[watchdog] game was paused; no stall dump\n");
                     continue;
                 }
@@ -891,7 +896,7 @@ void StartStallWatchdogOnce() {
                     dumped = false;
                     continue;
                 }
-                if (dumped || HostSuspend::Paused() || pausedInWindow) {
+                if (dumped || HostSuspend::Paused() || g_loadingWait.load(std::memory_order_acquire) || pausedInWindow) {
                     continue;
                 }
                 dumped = true;
@@ -1167,6 +1172,21 @@ void VI_HLE_ForceRetrace(CpuContext* ctx) {
 
 bool VI_HLE_IsAdvancingRetrace() {
     return s_inAdvanceRetrace.load(std::memory_order_acquire);
+}
+
+void VI_HLE_SetLoadingWait(bool active) {
+    g_loadingWait.store(active, std::memory_order_release);
+}
+
+void VI_HLE_ShiftClockAfterWait(uint64_t waitedNs) {
+    if (waitedNs == 0) {
+        return;
+    }
+    HostSuspend::AddPausedNanoseconds(waitedNs);
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    if (g_vi.initialized) {
+        g_vi.lastRetrace += std::chrono::nanoseconds(waitedNs);
+    }
 }
 
 // Advance every retrace whose interval has already elapsed. Called from the game's own VI queries

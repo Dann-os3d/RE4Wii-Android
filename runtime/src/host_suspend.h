@@ -30,5 +30,8 @@ uint64_t OnRetrace();
 
 // Total time the game has spent paused: subtracted from the guest's time base.
 uint64_t PausedNanoseconds();
+// Records an intentional game-thread wait outside HostSuspend (e.g. per-room shader wait on PowerVR
+// BXM) so the guest time base and stall watchdog skip that interval without flagging a suspend pause.
+void AddPausedNanoseconds(uint64_t ns);
 
 } // namespace HostSuspend

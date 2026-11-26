@@ -127,6 +127,9 @@ bool aurora_gpu_is_powervr();
 // waiting in the boot prewarm move to the front of the compile queue, so a room's own shaders come first
 // when the prewarm has not finished (no shader wait: PowerVR, OpenGL, or Wait for shaders off).
 void aurora_set_pipeline_room(uint32_t room);
+// Recorded pipelines for `room` (from pipeline_rooms): writes how many are ready and how many are
+// recorded and present in the cache or compile queue. Returns false if the room has none recorded.
+bool aurora_get_room_pipeline_progress(uint32_t room, uint32_t* readyOut, uint32_t* totalOut);
 
 // Controls whether display copies bypass the Wii's vertical copy filter.
 void aurora_set_disable_copy_filter(bool disabled);

@@ -1740,6 +1740,9 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, ui
 
 bool aurora_gpu_is_powervr() {
   using namespace aurora::webgpu;
+  if (const char* force = std::getenv("AURORA_VK_FORCE_PVR_RULES"); force != nullptr && force[0] == '1') {
+    return true;
+  }
   const auto text = [](const wgpu::StringView& value) {
     return value.IsUndefined() ? std::string_view{} : std::string_view{value};
   };

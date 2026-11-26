@@ -889,27 +889,6 @@ void DrawExpressionSettings() {
     }
 }
 
-void DrawRumbleSettings() {
-    ImGui::SeparatorText("Vibration");
-    if (ImGui::Checkbox("Controller vibration", &g_rumbleEnabled)) {
-        PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
-        WPAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
-        RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
-        if (!g_rumbleEnabled) {
-            // Stop whatever is already running: the game will not send another
-            // motor command until its own state machine decides to.
-            constexpr std::array<uint32_t, PAD_MAX_CONTROLLERS> stopAll{
-                PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD,
-            };
-            PADControlAllMotors(stopAll.data());
-            WPAD_HLE_StopAllMotors();
-        }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Applies to every port.");
-    }
-}
-
 void DrawControllerSettings(bool classicKeyboard = true) {
     for (int port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
         const std::string label = "Port " + std::to_string(port + 1);
@@ -1113,7 +1092,6 @@ void DrawControllerSettings(bool classicKeyboard = true) {
         ImGui::PopID();
     }
     DrawExpressionSettings();
-    DrawRumbleSettings();
 }
 
 // LAN Play: this PC's addresses for other players, and the devices asked for rooms directly
@@ -2025,7 +2003,8 @@ constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
     {"minimap_opacity", 80},  {"disable_fog", 0},         {"draw_distance", 0},     {"frameskip", 0},
     {"picture_hold", 0},      {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
-    {"toggle_run", 0},        {"alt_controls", 0},        {"stick_dead_zone", 0},   {"stick_range", 100},
+    {"toggle_run", 0},        {"alt_controls", 0},        {"game_vibration", 0},    {"stick_dead_zone", 0},
+    {"stick_range", 100},
     {"gamepad_camera_sensitivity", 1}, {"gamepad_aim_sensitivity", 1}, {"gamepad_invert_aim_y", 0}, {"gamepad_camera_locked", 0},
     {"invert_right_y", 0},    {"swap_sticks", 0},         {"keyboard_camera_sensitivity", 1},
     {"keyboard_aim_sensitivity", 1}, {"keyboard_invert_camera_y", 0}, {"mouse_aim", 1},
@@ -2432,7 +2411,10 @@ void OptSteps(const char* name, const char* key, const std::array<T, N>& values,
     const double current = Opt(key);
     int index = 0;
     for (size_t i = 0; i < N; ++i) {
-        if (std::fabs(static_cast<double>(values[i]) - current) < std::fabs(static_cast<double>(values[index]) - current)) {
+        const double diff = std::fabs(static_cast<double>(values[i]) - current);
+        const double best = std::fabs(static_cast<double>(values[index]) - current);
+        // <= prefers the higher step on an exact tie (legacy 2.5 -> 3.0, 2.25 -> 2.0, 2.75 -> 3.0).
+        if (diff <= best + 1e-6) {
             index = static_cast<int>(i);
         }
     }
@@ -2440,11 +2422,11 @@ void OptSteps(const char* name, const char* key, const std::array<T, N>& values,
     RowEnd(help);
 }
 
-// Same steps as Android Settings > Controls (AppSettings SENS_MIN..SENS_MAX, SENS_STEP).
-constexpr std::array<float, 12> kSensitivities{0.25f, 0.5f, 0.75f, 1.0f,  1.25f, 1.5f,
-                                               1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f};
-constexpr const char* kSensitivityLabels[] = {"25%",  "50%",  "75%",  "100%", "125%", "150%",
-                                              "175%", "200%", "225%", "250%", "275%", "300%"};
+// Same steps as Android Settings > Controls (AppSettings.SENS_STEPS): 25%..200%, then 3x..6x.
+constexpr std::array<float, 12> kSensitivities{0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f,
+                                               1.75f, 2.0f, 3.0f,  4.0f, 5.0f,  6.0f};
+constexpr const char* kSensitivityLabels[] = {"25%",  "50%",  "75%", "100%", "125%", "150%",
+                                              "175%", "200%", "3x",  "4x",   "5x",   "6x"};
 
 // --- tabs ---------------------------------------------------------------------------------------------
 
@@ -2822,6 +2804,33 @@ void ComfortRows() {
     OptSwitch("Auto Run", "auto_run", "Pushing the stick forward runs without holding B. Hold B to walk.");
     OptSwitch("Toggle Aim", "toggle_aim", "Press R once to aim and again to lower the weapon.");
     OptSwitch("Toggle Run", "toggle_run", "Press B once and Leon keeps running, press it again to walk.");
+#if defined(__ANDROID__)
+    {
+        static constexpr const char* kVibLabels[] = {"Auto", "Phone", "Controller", "Off"};
+        OptSegments("Game Vibration", "game_vibration", kVibLabels, 4,
+                    "Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), "
+                    "otherwise the phone.");
+    }
+#else
+    {
+        const float width = RowBegin("Game Vibration");
+        if (Switch(g_rumbleEnabled, width)) {
+            PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
+            WPAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
+            RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+            if (!g_rumbleEnabled) {
+                // Stop whatever is already running: the game will not send another
+                // motor command until its own state machine decides to.
+                constexpr std::array<uint32_t, PAD_MAX_CONTROLLERS> stopAll{
+                    PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD,
+                };
+                PADControlAllMotors(stopAll.data());
+                WPAD_HLE_StopAllMotors();
+            }
+        }
+        RowEnd("Rumble for shots and hits on connected controllers (applies to every port).");
+    }
+#endif
 }
 
 void GamepadRows() {
@@ -3235,7 +3244,7 @@ const std::vector<Tab>& Tabs() {
         {"Controls", {{"Aim & Camera", AimRows, 0}, {"Comfort", ComfortRows, 0}, {"Gamepad", GamepadRows, 0},
                       {"Keyboard & Mouse", KeyboardMouseRows, 0}}, 0},
         {"Audio", {{"", AudioRows, 0}}, kTagF10},
-        {"Cheats", {{"Unlocks", UnlockRows, 0}, {"Player", PlayerRows, 0}, {"Weapons and Items", WeaponRows, 0},
+        {"Cheats", {{"Unlocks", UnlockRows, 0}, {"Player", PlayerRows, 0}, {"Inventory", WeaponRows, 0},
                     {"Assist", AssistRows, 0}, {"Custom Codes", CustomCodesRows, 0}}, 0},
         {"Speedrun", {{"", SpeedrunRows, 0}}, 0},
         {"System", {{"", SystemRows, 0}}, 0},

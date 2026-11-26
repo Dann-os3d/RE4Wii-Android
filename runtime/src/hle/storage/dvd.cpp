@@ -1,9 +1,18 @@
 ﻿#include "hle_stubs.h"
+#include "aurora_events.h"
 #include "custom_cheats.h"
+#include "det_clock.h"
 #include "isa/big_endian.h"
 #include "hle/dvd_contract.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
+
+#include <aurora/gfx.h>
+
+// Defined in hle/vi.cpp. Used to guard and time-shift the game-thread room shader wait on PowerVR BXM.
+bool VI_HLE_IsAdvancingRetrace();
+void VI_HLE_SetLoadingWait(bool active);
+void VI_HLE_ShiftClockAfterWait(uint64_t waitedNs);
 
 // Defined in hle/gx/gx_objects.cpp. DVD reads are DMA-class writes to guest
 // RAM: the game brackets them with DCInvalidateRange (not a flush), so the GX
@@ -1312,6 +1321,108 @@ PPC_NATIVE_OVERRIDE_VOID(8018397C, DVDInit_8015EA1C, (), ());
 
 // FST-only DVD functions run translated so mods can override them safely.
 
+// PowerVR BXM keeps no driver pipeline cache (crashes on load), so boot ShaderWait is skipped and
+// prewarm compiles in the background. When the game reads a room's .das archive on the game thread
+// (during the black door/load screen, outside VI retrace), hold briefly (up to 8 s) for that room's
+// recorded pipelines from pipeline_rooms to finish compiling so the room starts without missing draws.
+// Unrecorded rooms (0 recorded pipelines) do not wait. RE4_PVR_ROOM_WAIT=0 disables, =1 forces on any GPU.
+static int HexDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static uint32_t ParseRoomIdFromHostPath(const fs::path& hostPath) {
+    const std::string name = hostPath.filename().string();
+    if (name.size() != 8) {
+        return 0;
+    }
+    if ((name[0] != 'r' && name[0] != 'R') || name[4] != '.' ||
+        (name[5] != 'd' && name[5] != 'D') || (name[6] != 'a' && name[6] != 'A') ||
+        (name[7] != 's' && name[7] != 'S')) {
+        return 0;
+    }
+    const int d0 = HexDigitValue(name[1]);
+    const int d1 = HexDigitValue(name[2]);
+    const int d2 = HexDigitValue(name[3]);
+    if (d0 < 0 || d1 < 0 || d2 < 0) {
+        return 0;
+    }
+    const std::string parent = hostPath.parent_path().filename().string();
+    if (parent.size() < 3 || (parent[0] != 's' && parent[0] != 'S') || (parent[1] != 't' && parent[1] != 'T') ||
+        parent[2] < '0' || parent[2] > '9') {
+        return 0;
+    }
+    return static_cast<uint32_t>((d0 << 8) | (d1 << 4) | d2);
+}
+
+static bool PvrRoomShaderWaitEnabled() {
+    static const int s_envOverride = [] {
+        const char* v = std::getenv("RE4_PVR_ROOM_WAIT");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] == '0' ? 0 : 1;
+    }();
+    if (s_envOverride >= 0) {
+        return s_envOverride != 0;
+    }
+    return aurora_gpu_is_powervr() && !aurora_pipeline_cache_saved();
+}
+
+static void WaitForRoomShadersIfNeeded(const fs::path& hostPath) {
+    if (DetClock::Enabled() || VI_HLE_IsAdvancingRetrace() || !PvrRoomShaderWaitEnabled() ||
+        !aurora_pipelines_compile_in_background()) {
+        return;
+    }
+    const uint32_t room = ParseRoomIdFromHostPath(hostPath);
+    if (room == 0) {
+        return;
+    }
+    static uint32_t s_lastRoom = 0;
+    if (room == s_lastRoom) {
+        return;
+    }
+    s_lastRoom = room;
+
+    // Move this room's recorded pipelines to the front of the background prewarm queue immediately.
+    aurora_set_pipeline_room(room);
+    uint32_t ready = 0;
+    uint32_t total = 0;
+    if (!aurora_get_room_pipeline_progress(room, &ready, &total) || total == 0 || ready >= total) {
+        return;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kMaxWait = std::chrono::seconds(8);
+    const auto start = Clock::now();
+    const auto deadline = start + kMaxWait;
+    VI_HLE_SetLoadingWait(true);
+    aurora_set_pipeline_loading_boost(true);
+    for (;;) {
+        UpdateAuroraAndProcessEvents();
+        aurora_get_room_pipeline_progress(room, &ready, &total);
+        if (ready >= total || Clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    aurora_set_pipeline_loading_boost(false);
+    VI_HLE_SetLoadingWait(false);
+
+    const auto elapsed = Clock::now() - start;
+    const uint64_t waitedNs =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    VI_HLE_ShiftClockAfterWait(waitedNs);
+    const double waitedSec = static_cast<double>(waitedNs) / 1e9;
+    if (ready >= total) {
+        RT_LOGF(RT_TAG_RUNTIME, "room %03X: waited %.1f s for %u of %u recorded pipelines\n",
+                room, waitedSec, ready, total);
+    } else {
+        RT_LOGF(RT_TAG_RUNTIME, "room %03X: gave up after %.1f s for %u of %u recorded pipelines\n",
+                room, waitedSec, ready, total);
+    }
+}
+
 // 0x801CAB20 -> DVDReadPrio
 extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t length, int32_t offset, int32_t prio)
 {
@@ -1380,6 +1491,7 @@ extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr
     tempBuf.resize(static_cast<size_t>(uLength) + padLength, 0);
     uLength += padLength;
     CopyToGuestAsDma(bufferPtr, tempBuf.data(), uLength);
+    WaitForRoomShadersIfNeeded(entry.hostPath);
 
     Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_TRANSFERRED, uLength);
     Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_STATE, DVD_STATE_END);
@@ -1451,6 +1563,7 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE_801628cc(uint32_t cmdBlockPtr,
                                          DvdReadContract::Describe(failure));
             } else {
                 CopyToGuestAsDma(bufferPtr, tempBuf.data(), tempBuf.size());
+                WaitForRoomShadersIfNeeded(readInfo.entry->hostPath);
                 bytesRead = static_cast<int32_t>(tempBuf.size());
             }
         }
@@ -1568,6 +1681,7 @@ extern "C" int32_t DVDLowRead_80166330(uint32_t buffer, uint32_t length, uint32_
     }
 
     CopyToGuestAsDma(buffer, tempBuf.data(), tempBuf.size());
+    WaitForRoomShadersIfNeeded(readInfo.entry->hostPath);
     return finish(true);
 }
 PPC_NATIVE_OVERRIDE(80189A44, DVDLowRead_80166330, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));

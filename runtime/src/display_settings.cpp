@@ -128,6 +128,48 @@ int g_dynRoomNext = 0;
 uint16_t g_dynRoom = 0;
 int g_dynQuiet = 0;
 uint16_t g_dynHeldLogged = 0xFFFF;            // the room whose hold was logged last
+// Draw-bound guard: if a step down cuts GPU frame time by less than 10% over the next two clean
+// windows, the scene is draw-count-bound (not pixel-bound), so step back up and hold that room
+// unless dropped presents and prepare pressure both persist. RE4_DYNRES_DRAWBOUND=0 disables.
+constexpr int kDynDrawBoundProbeWindows = 2;
+constexpr double kDynDrawBoundMinGain = 0.10;
+struct DynStepDownProbe {
+    bool active = false;
+    uint16_t room = 0;
+    int fromStep = 0;
+    int toStep = 0;
+    double beforeGpuMs = 0.0;
+    int windows = 0;
+    double afterGpuSum = 0.0;
+    int afterGpuCount = 0;
+};
+DynStepDownProbe g_dynProbe{};
+uint16_t g_dynDrawBoundRooms[64]{};
+int g_dynDrawBoundCount = 0;
+int g_dynDrawBoundSevereWindows = 0;
+
+bool DynDrawBoundGuardEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("RE4_DYNRES_DRAWBOUND");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
+bool DynIsDrawBoundRoom(uint16_t room) {
+    if (room == 0) return false;
+    for (int i = 0; i < g_dynDrawBoundCount; ++i) {
+        if (g_dynDrawBoundRooms[i] == room) return true;
+    }
+    return false;
+}
+
+void DynMarkDrawBoundRoom(uint16_t room) {
+    if (room == 0 || DynIsDrawBoundRoom(room)) return;
+    if (g_dynDrawBoundCount < static_cast<int>(sizeof(g_dynDrawBoundRooms) / sizeof(g_dynDrawBoundRooms[0]))) {
+        g_dynDrawBoundRooms[g_dynDrawBoundCount++] = room;
+    }
+}
 
 void DynRememberBounce(uint16_t room, int step) {
     if (room == 0) return;
@@ -207,7 +249,21 @@ void ApplyRenderer(const Settings& settings) {
 
 // Once a window: steps the dynamic factor from the frame worker's time. Returns true when it changed.
 bool DynamicResolutionTick() {
-    const bool dynamic = g_dynEnabled.load(std::memory_order_relaxed);
+    // Test-only overrides for Windows verification (unset = inactive).
+    static const double s_testGpuMs = [] {
+        const char* v = std::getenv("RE4_TEST_DYNRES_GPU_MS");
+        return (v && *v) ? std::atof(v) : -1.0;
+    }();
+    static const double s_testPrepareMs = [] {
+        const char* v = std::getenv("RE4_TEST_DYNRES_PREPARE_MS");
+        return (v && *v) ? std::atof(v) : -1.0;
+    }();
+    static const int64_t s_testDrops = [] {
+        const char* v = std::getenv("RE4_TEST_DYNRES_DROPS");
+        return (v && *v) ? std::strtoll(v, nullptr, 10) : -1LL;
+    }();
+    const bool testOverride = s_testGpuMs >= 0.0 || s_testPrepareMs >= 0.0 || s_testDrops >= 0;
+    const bool dynamic = g_dynEnabled.load(std::memory_order_relaxed) || testOverride;
     const bool hot = Thermal::Hot();
     if (!dynamic && !hot && g_dynStep == 0) {
         g_dynFrames = 0;
@@ -235,16 +291,22 @@ bool DynamicResolutionTick() {
     const uint64_t cycles = now.cycles - g_dynLast.cycles;
     const double busyMs = cycles ? (now.busyNanos - g_dynLast.busyNanos) / 1e6 / cycles : 0.0;
     const double waitMs = (now.producerWaitNanos - g_dynLast.producerWaitNanos) / 1e6 / g_dynFrames;
-    const uint64_t gpuFrames = now.gpuFrames - g_dynLast.gpuFrames;
+    uint64_t gpuFrames = now.gpuFrames - g_dynLast.gpuFrames;
     // Per frame the worker rendered, not per present: the GPU time of frames the presenter dropped
     // lands on the next present, and a Mali-G57 MP1 then read 80-140 ms "a frame" and went to 50%.
     const uint64_t gpuDivisor = std::max<uint64_t>(gpuFrames, cycles);
-    const double gpuMs = gpuFrames ? (now.gpuNanos - g_dynLast.gpuNanos) / 1e6 / gpuDivisor : 0.0;
+    double gpuMs = gpuFrames ? (now.gpuNanos - g_dynLast.gpuNanos) / 1e6 / gpuDivisor : 0.0;
     // Signals that need no GPU timestamps (stock Adreno drivers give implausible ones, so 1.2 never
     // saw its ultimates as a GPU spike): the worker held in prepare by a GPU that is frames behind
     // (the in-flight bound waits there), and frames the presenter threw away.
-    const double prepareMs = cycles ? (now.prepareNanos - g_dynLast.prepareNanos) / 1e6 / cycles : 0.0;
-    const uint64_t dropped = now.droppedPresents - g_dynLast.droppedPresents;
+    double prepareMs = cycles ? (now.prepareNanos - g_dynLast.prepareNanos) / 1e6 / cycles : 0.0;
+    uint64_t dropped = now.droppedPresents - g_dynLast.droppedPresents;
+    if (s_testGpuMs >= 0.0) {
+        gpuMs = s_testGpuMs;
+        gpuFrames = kDynWindowFrames;
+    }
+    if (s_testPrepareMs >= 0.0) prepareMs = s_testPrepareMs;
+    if (s_testDrops >= 0) dropped = static_cast<uint64_t>(s_testDrops);
     g_dynLast = now;
     g_dynFrames = 0;
     if (g_dynSinceUp < (1 << 20)) {
@@ -270,6 +332,8 @@ bool DynamicResolutionTick() {
         g_dynQuiet = kDynRoomQuiet;
         g_dynCalm = 0;
         g_dynHeldLogged = 0xFFFF;
+        g_dynProbe.active = false;
+        g_dynDrawBoundSevereWindows = 0;
     }
     if (dynamic && (room == 0 || g_dynQuiet > 0)) {
         if (g_dynQuiet > 0) --g_dynQuiet;
@@ -290,17 +354,66 @@ bool DynamicResolutionTick() {
         const char* v = std::getenv("RE4_DYNRES");
         return v && *v == '2';
     }();
+    const bool drawBoundGuard = DynDrawBoundGuardEnabled();
     const float curLines = RenderLines(g_current.renderScale, EffectiveAspect(g_current.aspect));
+
+    // Check whether the previous step down actually lowered GPU frame time.
+    if (g_dynProbe.active) {
+        if (!drawBoundGuard || !dynamic || s_cycleTest || room != g_dynProbe.room || g_dynStep != g_dynProbe.toStep) {
+            g_dynProbe.active = false;
+        } else {
+            if (gpuFrames > 0) {
+                g_dynProbe.afterGpuSum += gpuMs;
+                ++g_dynProbe.afterGpuCount;
+            }
+            if (++g_dynProbe.windows >= kDynDrawBoundProbeWindows) {
+                const double beforeGpuMs = g_dynProbe.beforeGpuMs;
+                const double afterGpuMs = g_dynProbe.afterGpuCount > 0
+                                              ? (g_dynProbe.afterGpuSum / g_dynProbe.afterGpuCount)
+                                              : 0.0;
+                const bool haveAfter = g_dynProbe.afterGpuCount > 0 && beforeGpuMs > 0.0;
+                g_dynProbe.active = false;
+                if (haveAfter && afterGpuMs > beforeGpuMs * (1.0 - kDynDrawBoundMinGain)) {
+                    const int backStep = std::max(0, g_dynStep - 1);
+                    DynMarkDrawBoundRoom(room);
+                    g_dynDrawBoundSevereWindows = 0;
+                    if (backStep != g_dynStep) {
+                        RT_LOGF(RT_TAG_VI,
+                                "dynamic resolution: back to %.0f%% in room %X (gpu %.2f -> %.2f ms, draw-bound)\n",
+                                kDynSteps[backStep] * 100.0f, room, beforeGpuMs, afterGpuMs);
+                        g_dynStep = backStep;
+                        g_dynCalm = 0;
+                        g_dynSinceChange = 0;
+                        g_dynSkipWindow = true;
+                        if (g_dynEmergency && (backStep == 0 || curLines * kDynSteps[backStep] >= kDynMinLines)) {
+                            g_dynEmergency = false;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     const bool gpuPressure = prepareMs > kDynGpuPressurePrepareMs || dropped > 0;
+    const bool severeBoth = dropped > 0 && prepareMs > kDynGpuPressurePrepareMs;
+    g_dynDrawBoundSevereWindows = severeBoth ? g_dynDrawBoundSevereWindows + 1 : 0;
+    const bool drawBoundBlocked = drawBoundGuard && DynIsDrawBoundRoom(room) && g_dynDrawBoundSevereWindows < 2;
+
     const bool gpuOver = (gpuMs > kDynEmergencyGpuMs * gpuBudget && gpuPressure) ||
                          prepareMs > kDynEmergencyGpuMs * budget;
     // One window over the line is a moment (a room load, a menu, a burst of effects): 1.0 jumped from
     // 80% to 50% on one 34 ms second at 60 FPS and stayed coarse (Samsung M15, Mali-G57, 2026-11-20).
-    // The jump needs two windows in a row, or dropped pictures; a single one steps down as usual.
+    // The jump needs two windows in a row, or dropped pictures backed by GPU pressure (REL swaps such as
+    // Sscrn.rel <-> st1_1.rel drop 7-22 stale presents while GPU is 7-14 ms and prepare < 0.5 ms).
     static int s_gpuOverWindows = 0;
     s_gpuOverWindows = gpuOver ? s_gpuOverWindows + 1 : 0;
-    const bool gpuSpike = (gpuOver && s_gpuOverWindows >= 2) || dropped >= kDynEmergencyDrops;
-    if (dynamic && !s_cycleTest && curLines > 0.0f && gpuSpike) {
+    const bool emergencyDropBacked = (gpuFrames > 0 && gpuMs > kDynDownGpuMs * gpuBudget) ||
+                                     prepareMs > kDynGpuPressurePrepareMs ||
+                                     (gpuFrames == 0 && busyMs > kDynDownBusyMs * budget);
+    const bool dropSpike = dropped >= kDynEmergencyDrops && (!drawBoundGuard || emergencyDropBacked);
+    const bool gpuSpike = (gpuOver && s_gpuOverWindows >= 2) || dropSpike;
+    if (dynamic && !s_cycleTest && !drawBoundBlocked && curLines > 0.0f && gpuSpike) {
         // GPU spike: jump straight to the deepest step that keeps the emergency lines.
         const float emergencyLines = EmergencyLines(curLines);
         int target = g_dynStep;
@@ -309,6 +422,9 @@ bool DynamicResolutionTick() {
         }
         if (target > g_dynStep && (!g_dynEmergency || curLines * kDynSteps[g_dynStep] > emergencyLines)) {
             if (g_dynSinceUp <= kDynBounceWindows) DynRememberBounce(room, g_dynStep);
+            if (drawBoundGuard && gpuFrames > 0 && gpuMs > 0.0 && room != 0) {
+                g_dynProbe = {true, room, g_dynStep, target, gpuMs, 0, 0.0, 0};
+            }
             g_dynEmergency = true;
             g_dynCalm = 0;
             g_dynSinceChange = 0;
@@ -327,8 +443,9 @@ bool DynamicResolutionTick() {
         static int s_dir = 1;
         if (step + s_dir < 0 || step + s_dir >= kDynStepCount) s_dir = -s_dir;
         step += s_dir;
-    } else if (dynamic && (busyMs > kDynDownBusyMs * budget || (gpuMs > kDynDownGpuMs * gpuBudget && gpuPressure) ||
-                           (waitMs > kDynDownWaitMs && busyMs > kDynDownWaitBusyMs * budget))) {
+    } else if (dynamic && !drawBoundBlocked &&
+               (busyMs > kDynDownBusyMs * budget || (gpuMs > kDynDownGpuMs * gpuBudget && gpuPressure) ||
+                (waitMs > kDynDownWaitMs && busyMs > kDynDownWaitBusyMs * budget))) {
         g_dynCalm = 0;
         step = std::min(step + 1, kDynStepCount - 1);
         if (step != g_dynStep && g_dynSinceUp <= kDynBounceWindows) {
@@ -385,6 +502,12 @@ bool DynamicResolutionTick() {
     }
     if (dynamic && !s_cycleTest && g_dynSinceChange < kDynMinGapWindows) {
         return false;  // too soon after the last step: wait (the calm count is kept)
+    }
+    if (step > g_dynStep && drawBoundGuard && !s_cycleTest && reason[0] == '\0' && gpuFrames > 0 && gpuMs > 0.0 &&
+        room != 0) {
+        g_dynProbe = {true, room, g_dynStep, step, gpuMs, 0, 0.0, 0};
+    } else if (step < g_dynStep) {
+        g_dynProbe.active = false;
     }
     g_dynSinceChange = 0;
     RT_LOGF(RT_TAG_VI,

@@ -1187,7 +1187,7 @@ final class SettingsMenu {
         toggleRow(Tr.t("Steady Aim"), Tr.t("The aiming pointer no longer shakes."),
                 settings.cheatSteadyAim(), on -> settings.setCheatSteadyAim(on));
 
-        group(Tr.t("Weapons and Items"));
+        group(Tr.t("Inventory"));
         toggleRow(Tr.t("Infinite Ammo"), Tr.t("The readied weapon's magazine stays full, even with no spare ammo "
                         + "in the case, and grenades are not used up."),
                 settings.cheatInfiniteAmmo(), on -> settings.setCheatInfiniteAmmo(on));
@@ -1498,10 +1498,6 @@ final class SettingsMenu {
         sliderRow(Tr.t("Stick Range"), Tr.t("How far a stick must move to count as a full push."),
                 rangeLabels, indexOf(ranges, settings.stickRange()), true,
                 which -> settings.setStickRange(ranges[which]));
-        choiceRow(Tr.t("Game Vibration"),
-                Tr.t("Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), otherwise the phone."),
-                new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller"), Tr.t("Off")},
-                settings.gameVibration(), true, which -> settings.setGameVibration(which));
 
         group(Tr.t("Keyboard & Mouse"));
         // 1.3: keyboard and mouse settings live in the game's F10 window only (runtime/src/settings_overlay.cpp,
@@ -1528,19 +1524,25 @@ final class SettingsMenu {
         toggleRow(Tr.t("Toggle Run"), Tr.t("On: press B once and Leon keeps running, press it again to walk. "
                         + "Menus, events and B prompts use B as usual. Works with touch, gamepad and keyboard."),
                 settings.toggleRun(), on -> settings.setToggleRun(on));
+        choiceRow(Tr.t("Game Vibration"),
+                Tr.t("Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), otherwise the phone."),
+                new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller"), Tr.t("Off")},
+                settings.gameVibration(), true, which -> settings.setGameVibration(which));
     }
 
-    static final float[] SENSITIVITIES = {0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.25f, 2.5f, 2.75f, 3f};
+    static final float[] SENSITIVITIES = AppSettings.SENS_STEPS;
 
     interface Sensitivity { void set(float value); }
 
-    /** A 25%..300% slider for a sensitivity (1 = 100%, the default). */
+    /** A 25%..200%, 3x..6x slider for a sensitivity (1 = 100%, the default). */
     private void sensitivityRow(String title, String about, float value, boolean enabled, Sensitivity apply) {
         final String[] labels = new String[SENSITIVITIES.length];
+        final float snapped = AppSettings.clampSensitivity(value);
         int selected = 3;
         for (int i = 0; i < labels.length; ++i) {
-            labels[i] = Math.round(SENSITIVITIES[i] * 100) + "%";
-            if (Math.abs(SENSITIVITIES[i] - value) < 0.01f) selected = i;
+            final float s = SENSITIVITIES[i];
+            labels[i] = s > 2.0f ? (Math.round(s) + "x") : (Math.round(s * 100) + "%");
+            if (Math.abs(s - snapped) < 0.01f) selected = i;
         }
         sliderRow(title, about, labels, selected, enabled, which -> apply.set(SENSITIVITIES[which]));
     }

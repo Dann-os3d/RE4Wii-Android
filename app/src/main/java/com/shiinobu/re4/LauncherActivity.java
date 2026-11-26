@@ -365,6 +365,7 @@ public final class LauncherActivity extends Activity {
         if (crash != null) {
             Toast.makeText(this, "The game closed unexpectedly: " + crash, Toast.LENGTH_LONG).show();
         }
+        CrashReport.checkPvrCacheExit(this, new AppSettings(this));
         // A custom GPU driver that failed or crashed the last start is switched back to the system one.
         if (gameProcess() == 0) {
             final String driver = GpuDrivers.checkLastStart(this, new AppSettings(this));
@@ -378,7 +379,7 @@ public final class LauncherActivity extends Activity {
         if (waitingUpdate != null && Updater.canInstall(this)) {
             final Updater.Release release = waitingUpdate;
             waitingUpdate = null;
-            startUpdate(release);
+            installUpdate(release);
         }
         // Back from "All files access".
         if (waitingFileAccess) {
@@ -675,7 +676,32 @@ public final class LauncherActivity extends Activity {
                 .show();
     }
 
+    /**
+     * In-game updates always install the Stable build (Updater). On the Experimental build, say so
+     * first and offer its download page instead; a required update still can't be put away.
+     */
     private void startUpdate(Updater.Release release) {
+        if (!Updater.EXPERIMENTAL) {
+            installUpdate(release);
+            return;
+        }
+        final boolean required = release == requiredUpdate;
+        final Sheet warn = new Sheet(this, Tr.t("This update installs Stable"),
+                Tr.t("You're on the Experimental build. Updating here replaces it with the Stable build of RE4 ")
+                        + release.version + Tr.t(". To stay on Experimental, download its APK from the release page "
+                        + "instead. Your saves and settings stay either way."))
+                .action(Tr.t("Install Stable"), null, true, false, () -> installUpdate(release))
+                .action(Tr.t("Download Experimental"), null, false, false, () -> {
+                    openWeb(PROJECT_URL + "/releases/latest");
+                    if (required) requireUpdate(release);
+                    else finishCheck();
+                });
+        if (required) warn.cancelable(false);
+        else warn.action(Tr.t("Not Now"), null, false, false, this::finishCheck).onCancel(this::finishCheck);
+        warn.show();
+    }
+
+    private void installUpdate(Updater.Release release) {
         final boolean required = release == requiredUpdate;
         if (!Updater.canInstall(this)) {
             final Sheet allow = new Sheet(this, Tr.t("RE4 ") + release.version + Tr.t(" is available"),
@@ -863,6 +889,11 @@ public final class LauncherActivity extends Activity {
     }
 
     private String versionText() {
+        final String text = versionTextBase();
+        return Updater.EXPERIMENTAL && !text.isEmpty() ? text + " · " + Tr.t("Experimental") : text;
+    }
+
+    private String versionTextBase() {
         try {
             final PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
             if (BuildConfig.BETA && !BuildConfig.BETA_LABEL.isEmpty()) return info.versionName + " · " + BuildConfig.BETA_LABEL;
