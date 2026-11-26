@@ -35,6 +35,39 @@ final class ReleaseNotes {
     }
 
     private static final Entry[] ALL = {
+        new Entry("2.0", "Settings redesign, keyboard and mouse in F10, lighter on the CPU", "2026-11-26",
+                new String[] {
+                    "Settings redesigned with tabs on the left, sub-tabs per section, and an info button (i) on every setting explaining what it does.",
+                    "Controls reorganised into Touch, Gyro, Gamepad, Keyboard & Mouse, and Comfort; Camera by Touch combines the touch camera choices into Off, Turn Leon, and Look Around.",
+                    "Separate Camera Sensitivity, Aim Sensitivity, and vertical invert options for Touch, Gyro, Gamepad, Keyboard, and Mouse (default 100% keeps the same feel; existing values carry over automatically).",
+                    "Touch Controls now has Auto, Always, and Off: in Auto, any gamepad button, stick, trigger, or D-pad press hides the touch buttons until you touch the screen again.",
+                    "Game Vibration (Auto, Phone, Controller, or Off): in-game rumble can vibrate a supported controller (Android 12+) or the phone, separate from Touch Haptics.",
+                    "Gyro Aim can now use a connected controller's own gyroscope (Android 12+, Gyro From: Auto, Phone, or Controller) and adds Invert Gyro Left/Right.",
+                    "Automatic right-stick detection picks the right axes for wired and Bluetooth controllers automatically, with a manual override still available in Check Gamepad.",
+                    "Less gamepad stick and trigger input delay on Android 11 and newer (controller motion arrives immediately instead of waiting for the next screen refresh).",
+                    "New keyboard layout (like CubeEvil4): E or Space acts, I J K L move the camera, the arrow keys are the D-pad and Enter confirms in menus. Keys you set yourself stay as they are.",
+                    "Speedrun tab: Speedrun Mode moved there, and the timer's parts (IGT, RTA, chapter, last split), corner, size and background can be set; splits can be kept out of speedrun.csv or cleared.",
+                    "Mouse Camera (Keyboard & Mouse): Free, the new default, moves the camera with the mouse like the right stick when not aiming, without turning Leon. Locked keeps the 1.2 behaviour.",
+                    "Keyboard and mouse settings moved to F10 (Settings > Controls > Keyboard & Mouse > Open): keys set there are no longer reset after a restart. F10 now pauses the game and works with touch and the mouse.",
+                    "Full F10 settings on Android: using a physical keyboard or mouse hides the touch buttons, shows an F10 notice once, and lets Back or the gear open the full F10 settings menu (touching the screen returns to touch controls).",
+                    "Gamepad Camera (Settings > Controls > Gamepad): Free keeps the game's own right-stick camera; Locked makes the right stick turn Leon and tilt the camera, like Mouse Camera Locked.",
+                    "Gamepad Buttons can set the sticks too: Move (Left Stick) and Camera (Right Stick), push the stick you want and its axes are kept (for pads whose sticks come out swapped or on the wrong axes).",
+                    "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes (ASM codes do not work in this port); automatically turned off after a crash."},
+                new String[] {
+                    "Fixed the game not starting on phones where the Android/data folder can't be created (seen on an Infinix with Android 15): the game's data now goes to the app's internal storage there.",
+                    "The game's code runs lighter: about 2-6% less CPU work per frame on a Snapdragon 730G test phone, and the sound mixer costs less too. Weaker phones hold 30 FPS more often and stay a little cooler.",
+                    "30 FPS with V-Sync: pictures reach the screen on an even beat, so a picture that is a little late no longer makes the motion jerk.",
+                    "PowerVR phones on Android 10 or older (Helio G25, G35, P35 such as the Infinix Hot series): the screen that stayed black may now show the game. If it is still black, please send the newest log.",
+                    "Leaving the game during \"Loading shaders\" and coming back no longer leaves the screen black.",
+                    "Bluetooth mice that send Enter with the left click (such as the \"BT5.2 Mouse\") no longer open the pause menu on every click.",
+                    "Gyro Aim now works when aiming with a physical gamepad's R or L trigger even with Toggle Aim off.",
+                    "Alternate Controls: the right stick now zooms the rifle scope and binoculars instead of being disabled while aiming.",
+                    "The infrared scope no longer freezes for a moment the first time it is used: its shaders now come prepared with the app.",
+                    "Invert Camera (touch) reverses only left and right: pushing up looks up again (1.2 also flipped up and down).",
+                    "PowerVR Rogue phones (such as the OPPO CPH2209 with the GM9446): the attache case no longer splits into quadrants or shows lines through the middle of the screen."},
+                new String[] {
+                    "Adreno 710 phones on their own GPU driver can stay on a black or grey screen at the start. Install a Turnip driver (.zip) in Settings > GPU Driver and use the Vulkan renderer until this is fixed.",
+                    "60 FPS adds a picture between two of the game's frames. Fast moves, fire and water can still look like 30 FPS there; 60 FPS Adaptive or 30 FPS look steadier."}),
         new Entry("1.2", "Fixes from the 1.1 reports", "2026-11-23",
                 new String[] {},
                 new String[] {

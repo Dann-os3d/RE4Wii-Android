@@ -98,7 +98,6 @@ Graphics Compatibility	Kompatibilitas Grafis
 Fixes for phone GPUs whose drivers break the 3D models (scrambled textures, stretched characters). Auto uses them where needed.	Perbaikan untuk GPU HP yang driver-nya merusak model 3D (tekstur acak, karakter melar). Otomatis memakainya bila perlu.
 Frames go out in step with the display: smoother motion.	Frame dikirim seirama dengan layar: gerakan lebih halus.
 Even Frame Pacing	Even Frame Pacing
-With V-Sync, a picture that is ready early waits one refresh so every picture stays on screen for the same time: smoother camera, but controls can feel a little slower.	Dengan V-Sync, gambar yang siap lebih awal menunggu satu refresh agar tiap gambar tampil sama lama: kamera lebih mulus, tetapi kontrol bisa terasa sedikit lebih lambat.
 Thermal Control	Kontrol Termal
 Not available: needs Android 12 or newer with a thermal sensor report.	Tidak tersedia: perlu Android 12 ke atas dengan laporan sensor termal.
 Touch Controls	Kontrol Sentuh
@@ -708,7 +707,7 @@ Saves to slot 20 each time a room starts. Never while Play As is on.	Menyimpan k
 Touch: tap the picture to answer a button prompt (Tap for QTE), Knife by Swipe, and Show Touch Controls Auto hides them while a gamepad is used.	Sentuh: ketuk gambar untuk menjawab perintah tombol (Ketuk untuk QTE), Pisau dengan Usap, dan Tampilkan Kontrol Sentuh Otomatis menyembunyikannya saat gamepad dipakai.
 Gamepad Buttons names what each button does in RE4 (it showed another game's actions).	Tombol Gamepad kini menamai fungsi tiap tombol di RE4 (sebelumnya menampilkan aksi game lain).
 Keyboard Keys	Tombol Keyboard
-Default: WASD move, arrows camera, Space A, Shift B, K aim, L or C knife, R reload.	Bawaan: WASD jalan, panah kamera, Spasi A, Shift B, K bidik, L atau C pisau, R isi ulang.
+Default: WASD move, E or Space A, Shift B, right click aims, C knife, R reload, IJKL camera, arrows D-pad, Enter confirms.	Bawaan: WASD jalan, E atau Spasi A, Shift B, klik kanan membidik, C pisau, R isi ulang, IJKL kamera, panah D-pad, Enter konfirmasi.
 Tap an action, then press the key you want for it. Each action takes up to two keys.	Ketuk aksi, lalu tekan tombol yang diinginkan. Tiap aksi bisa memakai sampai dua tombol.
 Press a key	Tekan tombol
 Add as a second key	Tambah sebagai tombol kedua
@@ -756,3 +755,170 @@ Dynamic Resolution also works in the title menu: on weaker GPUs (Mali-G52 and si
 Adaptive	Adaptif
 Leaves out drawing some frames so a slow GPU keeps the game at full speed. The game itself still runs every frame. Auto: only after a frame that ran late. Always: the same as Auto while 60 FPS is off. With 60 FPS Lite it leaves out only inserted pictures: Auto when the phone falls behind, Always every other one (45 fps). Off with 60 FPS Full and Adaptive.	Lewati penggambaran sebagian frame agar GPU yang lambat tetap menjalankan game dengan kecepatan penuh. Game sendiri tetap berjalan setiap frame. Auto: hanya setelah frame yang terlambat. Selalu: sama dengan Auto selama 60 FPS mati. Dengan 60 FPS Lite yang dilewati hanya gambar sisipan: Auto saat HP tertinggal, Selalu setiap gambar sisipan kedua (45 fps). Mati dengan 60 FPS Full dan Adaptif.
 60 FPS has four choices: Off, Lite, Adaptive and Full. Adaptive is Full that drops back to a steady 30 where the phone cannot keep up (what Full did in 1.1, and a 1.1 Full becomes Adaptive); Full and Lite now stay at 60.	60 FPS punya empat pilihan: Mati, Lite, Adaptif, dan Full. Adaptif sama dengan Full, tetapi kembali ke 30 yang stabil di tempat HP tidak sanggup (seperti Full di 1.1, dan Full dari 1.1 menjadi Adaptif); Full dan Lite kini tetap 60.
+Lighter on the CPU, fixes from the 1.2 reports	Lebih ringan di CPU, perbaikan dari laporan 1.2
+The game's code runs lighter: about 2-6% less CPU work per frame on a Snapdragon 730G test phone, and the sound mixer costs less too. Weaker phones hold 30 FPS more often and stay a little cooler.	Kode game berjalan lebih ringan: kerja CPU per frame turun sekitar 2-6% di HP uji Snapdragon 730G, dan mixer suara juga lebih hemat. HP yang lebih lemah lebih sering bertahan di 30 FPS dan sedikit lebih dingin.
+30 FPS with V-Sync: pictures reach the screen on an even beat, so a picture that is a little late no longer makes the motion jerk.	30 FPS dengan V-Sync: gambar sampai ke layar dengan ritme yang rata, jadi gambar yang sedikit telat tidak lagi membuat gerakan tersendat.
+PowerVR phones on Android 10 or older (Helio G25, G35, P35 such as the Infinix Hot series): the screen that stayed black may now show the game. If it is still black, please send the newest log.	HP PowerVR dengan Android 10 atau lebih lama (Helio G25, G35, P35 seperti seri Infinix Hot): layar yang tadinya hitam terus mungkin sekarang sudah menampilkan game. Kalau masih hitam, tolong kirim log terbaru.
+Leaving the game during "Loading shaders" and coming back no longer leaves the screen black.	Keluar dari game saat "Loading shaders" lalu kembali tidak lagi membuat layar hitam.
+Bluetooth mice that send Enter with the left click (such as the "BT5.2 Mouse") no longer open the pause menu on every click.	Mouse Bluetooth yang mengirim Enter bersama klik kiri (seperti "BT5.2 Mouse") tidak lagi membuka menu jeda di setiap klik.
+Invert Camera (touch) reverses only left and right: pushing up looks up again (1.2 also flipped up and down).	Invert Camera (sentuh) hanya membalik kiri dan kanan: dorong ke atas kembali melihat ke atas (di 1.2 atas dan bawah ikut terbalik).
+Adreno 710 phones on their own GPU driver can stay on a black or grey screen at the start. Install a Turnip driver (.zip) in Settings > GPU Driver and use the Vulkan renderer until this is fixed.	HP Adreno 710 dengan driver GPU bawaan bisa tertahan di layar hitam atau abu-abu saat mulai. Sampai ini diperbaiki, pasang driver Turnip (.zip) di Settings > GPU Driver dan pakai renderer Vulkan.
+60 FPS adds a picture between two of the game's frames. Fast moves, fire and water can still look like 30 FPS there; 60 FPS Adaptive or 30 FPS look steadier.	60 FPS menyisipkan gambar di antara dua frame game. Gerakan cepat, api, dan air di situ masih bisa terlihat seperti 30 FPS; 60 FPS Adaptive atau 30 FPS terlihat lebih stabil.
+Touch	Sentuh
+Aim & Camera	Bidik & Kamera
+Comfort	Kenyamanan
+Gamepad & Keyboard	Gamepad & Keyboard
+Touch Haptics	Getar Sentuh
+Camera by Touch	Kamera dengan Sentuh
+Turn Leon	Putar Leon
+Look Around	Lihat Sekitar
+Invert Camera Left/Right (touch)	Balik Kamera Kiri/Kanan (sentuh)
+Invert Camera Up/Down (gamepad)	Balik Kamera Atas/Bawah (gamepad)
+Gyro From	Sumber Gyro
+Phone	HP
+Controller	Kontroler
+Invert Gyro Left/Right	Balik Gyro Kiri/Kanan
+Game Vibration	Getar Game
+The size the game draws at, in steps of the Wii's 480 lines.	Ukuran gambar yang dirender game, dalam kelipatan 480 garis Wii.
+The game's own brightness filter; 0 is the game's default.	Filter kecerahan bawaan game; 0 adalah bawaan game.
+How big the aiming crosshair is on screen.	Seberapa besar crosshair bidikan di layar.
+Its size as a share of the screen's height.	Ukurannya sebagai bagian dari tinggi layar.
+How see-through the minimap is.	Seberapa transparan minimap.
+Which axes the gamepad reports for its right stick. Auto works for most pads.	Sumbu mana yang dipakai gamepad untuk stik kanan. Otomatis cocok untuk sebagian besar gamepad.
+How far a stick must move before it counts. Raise it if Leon walks or the camera drifts by itself.	Seberapa jauh stik harus digerakkan sebelum terbaca. Naikkan bila Leon berjalan atau kamera bergeser sendiri.
+How far a stick must move to count as a full push.	Seberapa jauh stik harus digerakkan untuk dihitung sebagai dorongan penuh.
+How fast the mouse moves the sight and turns Leon.	Seberapa cepat mouse menggerakkan bidikan dan memutar Leon.
+How fast the camera turns.	Seberapa cepat kamera berputar.
+How fast the sight moves while aiming.	Seberapa cepat bidikan bergerak saat membidik.
+How far the sight moves when turning.	Seberapa jauh bidikan bergerak saat diputar.
+Auto: hidden while a controller is used, a touch on the screen shows them again. Always: always on screen. Off: hidden.	Otomatis: disembunyikan saat kontroler dipakai, sentuhan di layar menampilkannya lagi. Selalu: selalu tampil di layar. Mati: disembunyikan.
+Drag on the empty right side of the screen to move the camera (hides the right touch stick). Turn Leon: the camera stays behind Leon and turns him where it looks. Look Around: the game's own camera, looks aside and swings back.	Seret di sisi kanan layar yang kosong untuk menggerakkan kamera (menyembunyikan stik kanan sentuh). Putar Leon: kamera tetap di belakang Leon dan memutarnya mengikuti arah pandangan. Lihat Sekitar: kamera bawaan game, menoleh ke samping lalu kembali.
+On: the right touch stick turns the camera the other way left and right. Off: the game's own directions. Up always looks up.	Aktif: stik kanan sentuh memutar kamera berlawanan arah kiri dan kanan. Mati: mengikuti arah bawaan game. Atas selalu melihat ke atas.
+While R (weapon) or L (knife) is held, turn the phone or controller to move the laser sight.	Saat R (senjata) atau L (pisau) ditahan, gerakkan HP atau kontroler untuk menggerakkan bidikan laser.
+Not available: no gyroscope found on this phone or connected controller.	Tidak tersedia: tidak ada giroskop di HP ini maupun kontroler yang tersambung.
+Which gyroscope moves the sight. Auto uses the connected controller's gyro when it has one, otherwise the phone's.	Giroskop mana yang menggerakkan bidikan. Otomatis memakai gyro kontroler yang tersambung bila ada, selain itu memakai HP.
+No connected controller with a gyroscope found (requires Android 12+): using the phone's gyroscope.	Tidak ada kontroler tersambung dengan giroskop (perlu Android 12+): memakai giroskop HP.
+On: tilting the top toward you aims up.	Aktif: memiringkan bagian atas ke arahmu membidik ke atas.
+On: turning left moves the sight right.	Aktif: memutar ke kiri menggerakkan bidikan ke kanan.
+See which gamepads are connected, test their buttons and override Right Stick Axes.	Lihat gamepad apa saja yang tersambung, uji tombolnya, dan atur Sumbu Stik Kanan secara manual.
+Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), otherwise the phone.	Getaran untuk tembakan dan serangan. Otomatis menggetarkan kontroler bila mendukung (Android 12+), selain itu HP.
+This gamepad's right stick is Z / RZ. If the camera does not turn in the game, set Right Stick Axes below to Z / RZ.	Stik kanan gamepad ini Z / RZ. Kalau kamera tidak berputar di game, atur Sumbu Stik Kanan di bawah ke Z / RZ.
+This gamepad's right stick is RX / RY. If the camera does not turn in the game, set Right Stick Axes below to RX / RY.	Stik kanan gamepad ini RX / RY. Kalau kamera tidak berputar di game, atur Sumbu Stik Kanan di bawah ke RX / RY.
+Settings redesigned with tabs on the left, sub-tabs per section, and an info button (i) on every setting explaining what it does.	Pengaturan ditata ulang dengan tab di sisi kiri, sub-tab per bagian, dan tombol info (i) di setiap pengaturan yang menjelaskan fungsinya.
+Controls reorganised into Touch, Aim & Camera, Comfort, and Gamepad & Keyboard; Camera by Touch combines the touch camera choices into Off, Turn Leon, and Look Around.	Kontrol ditata ulang menjadi Sentuh, Bidik & Kamera, Kenyamanan, dan Gamepad & Keyboard; Kamera dengan Sentuh menggabungkan pilihan kamera sentuh menjadi Mati, Putar Leon, dan Lihat Sekitar.
+Touch Controls now has Auto, Always, and Off: in Auto, any gamepad button, stick, trigger, or D-pad press hides the touch buttons until you touch the screen again.	Kontrol Sentuh kini memiliki pilihan Otomatis, Selalu, dan Mati: pada Otomatis, tombol, stik, pelatuk, atau D-pad gamepad apa pun akan menyembunyikan tombol sentuh sampai layar disentuh lagi.
+Game Vibration (Auto, Phone, Controller, or Off): in-game rumble can vibrate a supported controller (Android 12+) or the phone, separate from Touch Haptics.	Getar Game (Otomatis, HP, Kontroler, atau Mati): getaran dari dalam game dapat menggetarkan kontroler yang mendukung (Android 12+) atau HP, terpisah dari Getar Sentuh.
+Gyro Aim can now use a connected controller's own gyroscope (Android 12+, Gyro From: Auto, Phone, or Controller) and adds Invert Gyro Left/Right.	Bidik Gyro kini dapat memakai giroskop milik kontroler yang tersambung (Android 12+, Sumber Gyro: Otomatis, HP, atau Kontroler) serta menambah Balik Gyro Kiri/Kanan.
+Automatic right-stick detection picks the right axes for wired and Bluetooth controllers automatically, with a manual override still available in Check Gamepad.	Deteksi stik kanan otomatis memilih sumbu yang tepat untuk kontroler kabel maupun Bluetooth secara otomatis, dan pilihan manual tetap tersedia di Cek Gamepad.
+Less gamepad stick and trigger input delay on Android 11 and newer (controller motion arrives immediately instead of waiting for the next screen refresh).	Delay input stik dan pelatuk gamepad lebih rendah di Android 11 ke atas (gerakan kontroler langsung masuk tanpa menunggu refresh layar berikutnya).
+New keyboard layout (like CubeEvil4): E or Space acts, I J K L move the camera, the arrow keys are the D-pad and Enter confirms in menus. Keys you set yourself stay as they are.	Tata letak keyboard baru (seperti CubeEvil4): E atau Spasi untuk aksi, I J K L menggerakkan kamera, tombol panah menjadi D-pad dan Enter mengonfirmasi di menu. Tombol yang kamu atur sendiri tetap.
+Gyro	Gyro
+Keyboard & Mouse	Keyboard & Mouse
+Invert Camera Left/Right	Balik Kamera Kiri/Kanan
+Invert Camera Up/Down	Balik Kamera Atas/Bawah
+Invert Aim Up/Down	Balik Bidik Atas/Bawah
+Keyboard Camera Sensitivity	Sensitivitas Kamera Keyboard
+Keyboard Aim Sensitivity	Sensitivitas Bidik Keyboard
+Invert Keyboard Camera Up/Down	Balik Kamera Keyboard Atas/Bawah
+Mouse Camera Sensitivity	Sensitivitas Kamera Mouse
+Mouse Aim Sensitivity	Sensitivitas Bidik Mouse
+Invert Mouse Camera Up/Down	Balik Kamera Mouse Atas/Bawah
+Invert Mouse Aim Up/Down	Balik Bidik Mouse Atas/Bawah
+How fast the touch camera and right touch stick turn the view.	Seberapa cepat kamera sentuh dan stik kanan sentuh memutar pandangan.
+How fast touch drags and touch sticks move the sight while aiming.	Seberapa cepat geseran sentuh dan stik sentuh menggerakkan bidikan saat membidik.
+On: the right touch stick turns the camera the other way left and right. Off: the game's own directions.	Aktif: stik kanan sentuh memutar kamera berlawanan arah kiri dan kanan. Mati: mengikuti arah bawaan game.
+On: dragging or pushing up looks down.	Aktif: menyeret atau mendorong ke atas melihat ke bawah.
+How fast the gamepad right stick turns the camera.	Seberapa cepat stik kanan gamepad memutar kamera.
+How fast the gamepad stick moves the sight while aiming.	Seberapa cepat stik gamepad menggerakkan bidikan saat membidik.
+Pushing the aim stick up aims down (independent of the game's Aim option).	Mendorong stik bidik ke atas membidik ke bawah (terpisah dari opsi Aim bawaan game).
+How fast the keyboard camera keys (I J K L) turn the view.	Seberapa cepat tombol kamera keyboard (I J K L) memutar pandangan.
+How fast the keyboard movement keys move the sight while aiming.	Seberapa cepat tombol gerak keyboard menggerakkan bidikan saat membidik.
+Pressing the camera up key (I) looks down.	Menekan tombol kamera atas (I) melihat ke bawah.
+How fast the mouse turns Leon and tilts the camera when not aiming.	Seberapa cepat mouse memutar Leon dan mengarahkan kamera saat tidak membidik.
+How fast the mouse moves the sight while aiming.	Seberapa cepat mouse menggerakkan bidikan saat membidik.
+Moving the mouse away looks down when not aiming.	Menggeser mouse menjauh melihat ke bawah saat tidak membidik.
+Moving the mouse away aims down while aiming.	Menggeser mouse menjauh membidik ke bawah saat membidik.
+Controls reorganised into Touch, Gyro, Gamepad, Keyboard & Mouse, and Comfort; Camera by Touch combines the touch camera choices into Off, Turn Leon, and Look Around.	Kontrol ditata ulang menjadi Sentuh, Gyro, Gamepad, Keyboard & Mouse, dan Kenyamanan; Kamera dengan Sentuh menggabungkan pilihan kamera sentuh menjadi Mati, Putar Leon, dan Lihat Sekitar.
+Separate Camera Sensitivity, Aim Sensitivity, and vertical invert options for Touch, Gyro, Gamepad, Keyboard, and Mouse (default 100% keeps the same feel; existing values carry over automatically).	Sensitivitas Kamera, Sensitivitas Bidik, dan balik sumbu vertikal kini terpisah untuk Sentuh, Gyro, Gamepad, Keyboard, dan Mouse (bawaan 100% tetap sama; pengaturan lama terbawa otomatis).
+Gyro Aim now works when aiming with a physical gamepad's R or L trigger even with Toggle Aim off.	Bidik Gyro kini tetap aktif saat membidik memakai pelatuk R atau L gamepad fisik meski Toggle Aim mati.
+Alternate Controls: the right stick now zooms the rifle scope and binoculars instead of being disabled while aiming.	Kontrol Alternatif: stik kanan kini memperbesar teropong senapan dan binokular alih-alih dimatikan saat membidik.
+The infrared scope no longer freezes for a moment the first time it is used: its shaders now come prepared with the app.	Scope inframerah tidak lagi tersendat sesaat saat pertama dipakai: shadernya kini sudah disiapkan bersama aplikasi.
+Speedrun	Speedrun
+A timer with the game's own play time (IGT), real time since New Game (RTA) and the time of each chapter, also saved to speedrun.csv. Cheats and Stage Select are off while it is on.	Timer berisi waktu main bawaan game (IGT), waktu nyata sejak New Game (RTA) dan waktu tiap chapter, juga disimpan ke speedrun.csv. Cheat dan Stage Select mati selama mode ini aktif.
+Chapter	Chapter
+Last split	Split terakhir
+Timer Shows	Isi Timer
+Tap to show or hide each part. IGT is the game's play clock, RTA the real time since New Game; the last split is the time of the chapter just finished.	Ketuk untuk menampilkan atau menyembunyikan tiap bagian. IGT adalah jam main game, RTA waktu nyata sejak New Game; split terakhir adalah waktu chapter yang baru selesai.
+Timer Corner	Pojok Timer
+Timer Size	Ukuran Timer
+How big the timer's text is.	Seberapa besar teks timer.
+Timer Background	Latar Timer
+How dark the box behind the timer is; 0% leaves the text alone.	Seberapa gelap kotak di belakang timer; 0% hanya menampilkan teksnya.
+Save Splits	Simpan Split
+Each run's start, chapter splits and finish also go to speedrun.csv in the RE4Wii folder (and into shared logs).	Awal run, split tiap chapter dan akhir run juga ditulis ke speedrun.csv di folder RE4Wii (dan ikut di log yang dibagikan).
+Clear Splits	Hapus Split
+Deletes the saved splits (speedrun.csv). The timer on screen keeps running.	Menghapus split yang tersimpan (speedrun.csv). Timer di layar tetap berjalan.
+Splits cleared.	Split dihapus.
+Could not delete speedrun.csv.	speedrun.csv tidak bisa dihapus.
+Speedrun Mode is on (Speedrun): cheats stay off.	Mode Speedrun aktif (Speedrun): cheat tetap mati.
+Click the game to capture the mouse. Right button aims (R), left button fires (A), middle button readies the knife. While aiming the mouse moves the sight, otherwise it moves the camera (Mouse Camera).	Klik game untuk menangkap mouse. Tombol kanan membidik (R), tombol kiri menembak (A), tombol tengah menyiapkan pisau. Saat membidik mouse menggerakkan bidikan, selain itu menggerakkan kamera (Kamera Mouse).
+Mouse Camera	Kamera Mouse
+Free: the mouse looks around like the right stick and Leon keeps facing ahead. Locked: the mouse turns Leon with the camera.	Bebas: mouse melihat sekeliling seperti stik kanan dan Leon tetap menghadap depan. Terkunci: mouse memutar Leon bersama kamera.
+Free	Bebas
+How fast the mouse moves the camera when not aiming.	Seberapa cepat mouse menggerakkan kamera saat tidak membidik.
+Speedrun tab: Speedrun Mode moved there, and the timer's parts (IGT, RTA, chapter, last split), corner, size and background can be set; splits can be kept out of speedrun.csv or cleared.	Tab Speedrun: Mode Speedrun pindah ke sana, dan isi timer (IGT, RTA, chapter, split terakhir), pojok, ukuran serta latarnya bisa diatur; split bisa tidak disimpan ke speedrun.csv atau dihapus.
+Mouse Camera (Keyboard & Mouse): Free, the new default, moves the camera with the mouse like the right stick when not aiming, without turning Leon. Locked keeps the 1.2 behaviour.	Kamera Mouse (Keyboard & Mouse): Bebas, bawaan baru, menggerakkan kamera dengan mouse seperti stik kanan saat tidak membidik, tanpa memutar Leon. Terkunci tetap seperti 1.2.
+PowerVR Rogue phones (such as the OPPO CPH2209 with the GM9446): the attache case no longer splits into quadrants or shows lines through the middle of the screen.	HP PowerVR Rogue (seperti OPPO CPH2209 dengan GM9446): koper tidak lagi terbelah jadi kuadran atau menampilkan garis di tengah layar.
+With V-Sync, a picture that is ready early waits one refresh so every picture stays on screen for the same time. Turn it on for live streams and screen recordings: viewers see smooth motion instead of stutter. Controls can feel a little slower, more so on weak phones.	Dengan V-Sync, gambar yang siap lebih awal menunggu satu refresh agar tiap gambar tampil sama lama. Nyalakan saat live streaming atau merekam layar: penonton melihat gerakan mulus, bukan tersendat. Kontrol bisa terasa sedikit lebih lambat, terutama di HP lemah.
+Turn on Even Frame Pacing?	Nyalakan Even Frame Pacing?
+On: every picture stays on screen for the same time. The camera looks smoother, and live streams and screen recordings (Discord, YouTube, recording apps) no longer stutter for viewers.	Aktif: tiap gambar tampil sama lama. Kamera terlihat lebih mulus, dan live streaming serta rekaman layar (Discord, YouTube, aplikasi perekam) tidak lagi tersendat di sisi penonton.
+Off (default): controls answer as fast as possible, but pictures can alternate between short and long, which viewers of a stream see as stutter.	Mati (bawaan): kontrol merespons secepat mungkin, tetapi gambar bisa bergantian tampil singkat dan lama, yang terlihat tersendat oleh penonton stream.
+Risk on weak phones: controls can feel heavier, up to one screen refresh (about 17 ms) slower. If the game already runs below 30 FPS it helps little. Turn it off again if the game feels heavy.	Risiko di HP lemah: kontrol bisa terasa lebih berat, paling lambat satu refresh layar (sekitar 17 ms). Kalau game sudah di bawah 30 FPS, manfaatnya kecil. Matikan lagi bila game terasa berat.
+Turn On	Nyalakan
+Keyboard & Mouse Settings (F10)	Pengaturan Keyboard & Mouse (F10)
+Keyboard keys, Mouse Aim, Mouse Camera, sensitivity and invert for the keyboard and the mouse.	Tombol keyboard, Mouse Aim, Mouse Camera, sensitivitas dan pembalik arah untuk keyboard dan mouse.
+Which controller plays on which port, and its buttons in the game's own controller settings.	Kontroler mana main di port mana, dan tombolnya di pengaturan kontroler milik game.
+F10, Escape or Back closes it.	F10, Escape atau Kembali menutupnya.
+In game, press F10 or open it here from the pause menu's settings.	Di dalam game, tekan F10 atau buka dari sini lewat pengaturan menu jeda.
+Keyboard and mouse settings moved to F10 (Settings > Controls > Keyboard & Mouse > Open): keys set there are no longer reset after a restart. F10 now pauses the game and works with touch and the mouse.	Pengaturan keyboard dan mouse pindah ke F10 (Pengaturan > Kontrol > Keyboard & Mouse > Buka): tombol yang diatur di sana tidak lagi ter-reset setelah restart. F10 kini menjeda game dan bisa dipakai dengan sentuhan dan mouse.
+Keyboard & mouse detected: press F10 for all settings.	Keyboard & mouse terdeteksi: tekan F10 untuk semua pengaturan.
+Full F10 settings on Android: using a physical keyboard or mouse hides the touch buttons, shows an F10 notice once, and lets Back or the gear open the full F10 settings menu (touching the screen returns to touch controls).	Pengaturan F10 penuh di Android: memakai keyboard atau mouse fisik menyembunyikan tombol sentuh, menampilkan pemberitahuan F10 sekali, dan tombol Kembali atau ikon roda gigi membuka menu pengaturan F10 lengkap (menyentuh layar mengembalikan tombol sentuh).
+Move (Left Stick)	Gerak (Stick Kiri)
+Camera (Right Stick)	Kamera (Stick Kanan)
+Gamepad Camera	Kamera Gamepad
+Free: the right stick looks around and Leon keeps facing ahead. Locked: the right stick turns Leon with the camera and tilts it up and down.	Free: stick kanan melihat sekeliling dan Leon tetap menghadap depan. Locked: stick kanan memutar Leon bersama kamera dan memiringkannya ke atas dan bawah.
+Gamepad Camera (Settings > Controls > Gamepad): Free keeps the game's own right-stick camera; Locked makes the right stick turn Leon and tilt the camera, like Mouse Camera Locked.	Kamera Gamepad (Settings > Controls > Gamepad): Free memakai kamera stick kanan bawaan game; Locked membuat stick kanan memutar Leon dan memiringkan kamera, seperti Mouse Camera Locked.
+Gamepad Buttons can set the sticks too: Move (Left Stick) and Camera (Right Stick), push the stick you want and its axes are kept (for pads whose sticks come out swapped or on the wrong axes).	Gamepad Buttons kini bisa mengatur stick juga: Gerak (Stick Kiri) dan Kamera (Stick Kanan), dorong stick yang diinginkan dan axis-nya disimpan (untuk pad yang stick-nya tertukar atau salah axis).
+Default. Change it only if this stick does the wrong thing in the game.	Bawaan. Ubah hanya kalau stick ini melakukan hal yang salah di game.
+Set by you	Diatur sendiri
+Push the stick you want to move Leon with, all the way.	Dorong sampai mentok stick yang mau dipakai untuk menggerakkan Leon.
+Push the stick you want to turn the camera with, all the way.	Dorong sampai mentok stick yang mau dipakai untuk memutar kamera.
+Use the gamepad's own layout (right for most gamepads).	Pakai susunan bawaan gamepad (sudah benar untuk kebanyakan gamepad).
+Custom Codes	Kode Kustom
+Add Custom Code	Tambah Kode Kustom
+Paste Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Data codes only — ASM and code-patching codes do not work in this port.	Tempel kode Gecko Dolphin (GeckoCodes/RB4E08.ini). Hanya kode data — kode ASM dan kode yang mengubah kode game tidak berfungsi di port ini.
+Paste	Tempel
+Delete	Hapus
+Gecko Code	Kode Gecko
+Codes	Kode
+Unsupported	Tidak didukung
+No custom codes yet. Tap Add or copy a Dolphin RB4E08.ini into GeckoCodes/.	Belum ada kode kustom. Ketuk Tambah atau salin file RB4E08.ini dari Dolphin ke GeckoCodes/.
+Data codes only. ASM and code-patching codes do not work in this port.	Hanya kode data. Kode ASM dan kode yang mengubah kode game tidak berfungsi di port ini.
+Optional if code starts with $Name	Opsional jika kode diawali $Nama
+Delete custom code?	Hapus kode kustom?
+changes game code (not supported in this port)	mengubah kode game (tidak didukung di port ini)
+unknown code type 	jenis kode tidak dikenal 
+empty code	kode kosong
+invalid Gecko code line	baris kode Gecko tidak valid
+truncated string write	kode tulis string terpotong
+truncated serial write	kode tulis serial terpotong
+Enter a name for the code.	Masukkan nama untuk kode ini.
+The code name must be a single line.	Nama kode harus satu baris.
+Paste at least one Gecko code line (XXXXXXXX YYYYYYYY).	Tempel minimal satu baris kode Gecko (XXXXXXXX YYYYYYYY).
+Each code line must be two 8-digit hex numbers (XXXXXXXX YYYYYYYY).	Tiap baris kode harus dua angka heksadesimal 8 digit (XXXXXXXX YYYYYYYY).
+A code with this name already exists.	Kode dengan nama ini sudah ada.
+Could not save GeckoCodes/RB4E08.ini.	Tidak dapat menyimpan GeckoCodes/RB4E08.ini.
+Clipboard is empty.	Clipboard kosong.
+Custom codes were turned off after the last crash.	Kode kustom dimatikan setelah crash terakhir.
+Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes (ASM codes do not work in this port); automatically turned off after a crash.	Kode Kustom (Pengaturan > Cheat > Kode Kustom dan F10): tempel kode data Gecko Dolphin sendiri (kode ASM tidak berfungsi di port ini); otomatis dimatikan setelah crash.
+Fixed the game not starting on phones where the Android/data folder can't be created (seen on an Infinix with Android 15): the game's data now goes to the app's internal storage there.	Memperbaiki game yang tidak mau jalan di HP yang tidak bisa membuat folder Android/data (terlihat di Infinix Android 15): data game kini disimpan di penyimpanan internal aplikasi di HP itu.
