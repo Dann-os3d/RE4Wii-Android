@@ -54,10 +54,25 @@ int LaserColor();
 // far back (a wider view in free play). Any thread.
 void SetCameraDistance(float distance);
 float CameraDistance();
-// Settings > Display > Speedrun Mode: the game's play clock (IGT), real time since New Game (RTA) and
+// Settings > Speedrun > Speedrun Mode: the game's play clock (IGT), real time since New Game (RTA) and
 // chapter splits on screen and in speedrun.csv; cheats and Stage Select stay off. Any thread.
 void SetSpeedrunMode(bool on);
 bool SpeedrunMode();
+// Settings > Speedrun: the timer's corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), size and
+// background opacity in percent, what it shows (kSpeedrunShow* bits) and whether splits go to speedrun.csv
+// (kSpeedrunSaveSplits). Any thread.
+constexpr uint32_t kSpeedrunShowIgt = 1u, kSpeedrunShowRta = 2u, kSpeedrunShowChapter = 4u,
+                   kSpeedrunShowSplit = 8u, kSpeedrunSaveSplits = 16u, kSpeedrunShowDefault = 31u;
+struct SpeedrunOverlay {
+    int corner = 1;
+    int sizePercent = 100;
+    int opacityPercent = 40;
+    uint32_t shows = kSpeedrunShowDefault;
+};
+void SetSpeedrunOverlay(const SpeedrunOverlay& overlay);
+SpeedrunOverlay SpeedrunOverlaySettings();
+// Settings > Speedrun > Clear Splits: deletes speedrun.csv. False when it could not be removed.
+bool ClearSpeedrunSplits();
 // Settings > Controls > Auto Run: the input holds B (run) for the player while the stick points forward,
 // and a held B walks. Any thread.
 void SetAutoRun(bool on);
@@ -79,6 +94,8 @@ bool FreePlay(uint8_t* prompt = nullptr);
 void SetAimSensitivity(float scale);
 // The scale for the stick now: the setting while aiming, 1 otherwise.
 float AimStickScale();
+// True while the player is aiming a weapon or the knife (pPL routine 0, r_no_1 6). Any thread.
+bool PlayerAiming();
 // The overlay's two lines ("IGT 1:02:03  RTA 1:05:00", "Ch 2-1   1-3 12:34"); false when the mode is off.
 // Any thread.
 bool SpeedrunLines(char* top, size_t topSize, char* bottom, size_t bottomSize);

@@ -255,7 +255,7 @@ int CoreEffectClass(uint16_t record) {
     return static_cast<int>((w >> 16) & 0xFFu);
 }
 
-bool PlayerAiming() {
+bool PlayerAimingImpl() {
     uint32_t pl = 0, rno = 0;
     if (!Memory::TryRead32(0x8043DEA0u, pl) || !GuestPointer(pl) || !Memory::TryRead32(pl + 0xFCu, rno)) return false;
     return (rno >> 24) == 0u && ((rno >> 16) & 0xFFu) == 6u;
@@ -762,7 +762,7 @@ float CameraFovy(uint32_t proj, float fov) {
     return out;
 }
 
-// Speedrun Mode (Settings > Display): the game's own play clock (IGT) and real time since New Game (RTA),
+// Speedrun Mode (Settings > Speedrun): the game's own play clock (IGT) and real time since New Game (RTA),
 // split at each chapter end, shown by the overlay (settings_overlay.cpp). IGT is the game's GetGameTime:
 // play_time + OSGetTime seconds - game_start_time. chapter counts the chapters ended (SceChapterEnd).
 // Offsets carried over from the GameCube layout (the save block sits 0x10 further on the Wii, as room_id
@@ -770,6 +770,7 @@ float CameraFovy(uint32_t proj, float fov) {
 // Splits go to console.log and speedrun.csv beside Config.toml. Cheats and Stage Select are off while it
 // is on (cheats.cpp, RequestRoomJump).
 std::atomic<bool> g_speedrun{false};
+std::atomic<uint32_t> g_srShows{kSpeedrunShowDefault};  // Settings > Speedrun: kSpeedrunShow* bits
 constexpr uint32_t kGameStartTimeOffset = 0x5Cu;
 constexpr uint32_t kChapterOffset = 0x4F9Au;
 constexpr uint32_t kPlayTimeOffset = 0x4FA4u;
@@ -820,8 +821,13 @@ void FormatTime(uint32_t s, char* out, size_t size) {
     else std::snprintf(out, size, "%u:%02u", s / 60u, s % 60u);
 }
 
+std::filesystem::path SplitCsvPath() {
+    return RuntimeConfigFile::ResolveConfigPath().parent_path() / "speedrun.csv";
+}
+
 void AppendSplitCsv(const char* line) {
-    const std::filesystem::path path = RuntimeConfigFile::ResolveConfigPath().parent_path() / "speedrun.csv";
+    if ((g_srShows.load(std::memory_order_relaxed) & kSpeedrunSaveSplits) == 0) return;
+    const std::filesystem::path path = SplitCsvPath();
     std::error_code ec;
     const bool fresh = !std::filesystem::exists(path, ec);
     if (FILE* f = std::fopen(RuntimeConfigFile::PathToUtf8(path).c_str(), "a")) {
@@ -1024,8 +1030,38 @@ bool SpeedrunMode() {
     return g_speedrun.load(std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<int> g_srCorner{1}, g_srSize{100}, g_srOpacity{40};
+} // namespace
+
+bool ClearSpeedrunSplits() {
+    std::error_code ec;
+    std::filesystem::remove(SplitCsvPath(), ec);
+    RT_LOGF(RT_TAG_RUNTIME, "speedrun: speedrun.csv cleared%s\n", ec ? " (failed)" : "");
+    return !ec;
+}
+
+void SetSpeedrunOverlay(const SpeedrunOverlay& overlay) {
+    g_srCorner.store(std::clamp(overlay.corner, 0, 3), std::memory_order_relaxed);
+    g_srSize.store(std::clamp(overlay.sizePercent, 50, 300), std::memory_order_relaxed);
+    g_srOpacity.store(std::clamp(overlay.opacityPercent, 0, 100), std::memory_order_relaxed);
+    g_srShows.store(overlay.shows & kSpeedrunShowDefault, std::memory_order_relaxed);
+}
+
+SpeedrunOverlay SpeedrunOverlaySettings() {
+    SpeedrunOverlay overlay;
+    overlay.corner = g_srCorner.load(std::memory_order_relaxed);
+    overlay.sizePercent = g_srSize.load(std::memory_order_relaxed);
+    overlay.opacityPercent = g_srOpacity.load(std::memory_order_relaxed);
+    overlay.shows = g_srShows.load(std::memory_order_relaxed);
+    return overlay;
+}
+
+// The top line holds the clocks (IGT, RTA), the bottom one the chapter and the last split, each part only when
+// Settings > Speedrun shows it. An empty line stays empty.
 bool SpeedrunLines(char* top, size_t topSize, char* bottom, size_t bottomSize) {
     if (!g_speedrun.load(std::memory_order_relaxed)) return false;
+    const uint32_t shows = g_srShows.load(std::memory_order_relaxed);
     const uint32_t igt = g_srIgt.load();
     const uint32_t chapter = g_srChapter.load();
     const int64_t start = g_srRtaStartMs.load();
@@ -1034,19 +1070,28 @@ bool SpeedrunLines(char* top, size_t topSize, char* bottom, size_t bottomSize) {
     if (igt != kNone) FormatTime(igt, igtText, sizeof(igtText));
     if (start != 0) FormatTime(static_cast<uint32_t>(((end != 0 ? end : SteadyMs()) - start) / 1000), rtaText,
                                sizeof(rtaText));
-    std::snprintf(top, topSize, "IGT %s  RTA %s", igtText, rtaText);
-    char label[8] = "--";
-    if (chapter != kNone) ChapterLabel(chapter, label, sizeof(label));
+    const bool showIgt = (shows & kSpeedrunShowIgt) != 0, showRta = (shows & kSpeedrunShowRta) != 0;
+    if (showIgt && showRta) std::snprintf(top, topSize, "IGT %s  RTA %s", igtText, rtaText);
+    else if (showIgt) std::snprintf(top, topSize, "IGT %s", igtText);
+    else if (showRta) std::snprintf(top, topSize, "RTA %s", rtaText);
+    else if (topSize > 0) top[0] = '\0';
+    char chapterText[16] = "";
+    if ((shows & kSpeedrunShowChapter) != 0) {
+        char label[8] = "--";
+        if (chapter != kNone) ChapterLabel(chapter, label, sizeof(label));
+        std::snprintf(chapterText, sizeof(chapterText), "Ch %s", label);
+    }
+    char splitText[32] = "";
     const uint32_t split = g_srLastSplit.load();
     const uint32_t splitChapter = g_srLastChapter.load();
-    if (split != kNone && splitChapter != kNone) {
-        char splitLabel[8], splitText[16];
+    if ((shows & kSpeedrunShowSplit) != 0 && split != kNone && splitChapter != kNone) {
+        char splitLabel[8], splitTime[16];
         ChapterLabel(splitChapter, splitLabel, sizeof(splitLabel));
-        FormatTime(split, splitText, sizeof(splitText));
-        std::snprintf(bottom, bottomSize, "Ch %s   %s %s", label, splitLabel, splitText);
-    } else {
-        std::snprintf(bottom, bottomSize, "Ch %s", label);
+        FormatTime(split, splitTime, sizeof(splitTime));
+        std::snprintf(splitText, sizeof(splitText), "%s %s", splitLabel, splitTime);
     }
+    std::snprintf(bottom, bottomSize, "%s%s%s", chapterText, chapterText[0] != '\0' && splitText[0] != '\0' ? "   " : "",
+                  splitText);
     return true;
 }
 
@@ -1130,6 +1175,10 @@ float AimStickScale() {
     return scale != 1.0f && PlayerAiming() ? scale : 1.0f;
 }
 
+bool PlayerAiming() {
+    return PlayerAimingImpl();
+}
+
 void SetAutoRun(bool on) {
     g_autoRun.store(on, std::memory_order_relaxed);
 }
@@ -1210,6 +1259,20 @@ void OnRetrace() {
         if (reversed != s_aimReversed) {
             s_aimReversed = reversed;
             RT_LOGF(RT_TAG_RUNTIME, "game aim option: %s\n", reversed ? "reverse" : "normal");
+        }
+    }
+    static const bool s_camLogFov = std::getenv("RE4_CAMERA_LOG") != nullptr;
+    if (s_camLogFov && (LookThroughView() || BinocularView())) {
+        static uint32_t s_scopeTick = 0;
+        if (++s_scopeTick % 5u == 0u) {
+            uint32_t pg = 0, fovBits = 0;
+            float fov = 0.0f;
+            if (Memory::TryRead32(kPGAddr, pg) && GuestPointer(pg) &&
+                Memory::TryRead32(pg + kCameraFovyOffset, fovBits)) {
+                fov = FloatOf(fovBits);
+            }
+            RT_LOGF(RT_TAG_RUNTIME, "camlog-scope: tick=%u fov=%.2f lookThrough=%d bino=%d\n",
+                    s_scopeTick, fov, LookThroughView() ? 1 : 0, BinocularView() ? 1 : 0);
         }
     }
     DumpMem1();
@@ -1518,6 +1581,24 @@ void TouchLook(float yawDelta, float lookUp, bool held) {
 }
 
 void ApplyTouchLook(uint32_t qfps) {
+    // RE4_CAMERA_LOG=1 (Windows tests): log camera FOV, look-through state and QFPS yaw/pitch.
+    static const bool s_camLog = std::getenv("RE4_CAMERA_LOG") != nullptr;
+    if (s_camLog) {
+        static uint32_t s_camTick = 0;
+        ++s_camTick;
+        uint32_t pg = 0, fovBits = 0, pitchBits = 0, yawBits = 0;
+        float fov = 0.0f, pitch = 0.0f, yawDeg = 0.0f;
+        if (Memory::TryRead32(qfps + 0x208u, yawBits)) yawDeg = FloatOf(yawBits) * (180.0f / kPi);
+        if (std::fabs(yawDeg) > 0.05f || (s_camTick % 15u == 0u)) {
+            if (Memory::TryRead32(kPGAddr, pg) && GuestPointer(pg) &&
+                Memory::TryRead32(pg + kCameraFovyOffset, fovBits)) {
+                fov = FloatOf(fovBits);
+            }
+            if (Memory::TryRead32(qfps + 0x204u, pitchBits)) pitch = FloatOf(pitchBits);
+            RT_LOGF(RT_TAG_RUNTIME, "camlog: tick=%u fov=%.2f lookThrough=%d bino=%d qfpsYaw=%.2fdeg pitch=%.3f\n",
+                    s_camTick, fov, LookThroughView() ? 1 : 0, BinocularView() ? 1 : 0, yawDeg, pitch);
+        }
+    }
     // RE4_TOUCH_LOOK_TEST=1 (Windows tests): a steady swipe, turning 0.02 rad a frame, looking half up.
     static const bool s_test = std::getenv("RE4_TOUCH_LOOK_TEST") != nullptr;
     if (s_test) TouchLook(0.02f, 0.5f, true);
