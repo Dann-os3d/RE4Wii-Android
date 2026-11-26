@@ -712,7 +712,30 @@ static std::string native_input_name(const NativeVertexLayout& layout, u8 locati
   return fmt::format("a_mtx{}", location); // matrix groups occupy the first locations
 }
 
-static std::string native_inputs(const NativeVertexLayout& layout) {
+// A line's second end (lineMode 1 / 2): the same inputs from the second binding, at locations
+// locationCount.. and named b_* (pipeline.cpp).
+static std::string line_end_b(std::string expr) {
+  for (size_t pos = expr.find("a_"); pos != std::string::npos; pos = expr.find("a_", pos + 2)) {
+    expr[pos] = 'b';
+  }
+  return expr;
+}
+
+// A vertex input for the vertex `vidx` names: a line's end a or b (vidx_a / vidx_b), or this
+// vertex's own end (in_vidx). Triangles and points have one set of inputs.
+static std::string native_end(const ShaderConfig& config, std::string expr, std::string_view vidx) {
+  if ((config.lineMode != 1 && config.lineMode != 2) || vidx == "vidx_a"sv) {
+    return expr;
+  }
+  if (vidx == "vidx_b"sv) {
+    return line_end_b(std::move(expr));
+  }
+  auto b = line_end_b(expr);
+  return fmt::format("select({}, {}, use_b)", expr, b);
+}
+
+// `endB`: a line's second end, at locations locationCount.. and named b_* (pipeline.cpp).
+static std::string native_inputs(const NativeVertexLayout& layout, bool endB = false) {
   std::string out;
   for (u8 location = 0; location < layout.locationCount; ++location) {
     std::string_view type;
@@ -730,7 +753,9 @@ static std::string native_inputs(const NativeVertexLayout& layout) {
       type = "vec3f"sv;
       break;
     }
-    out += fmt::format(",\n    @location({}) {}: {}", location, native_input_name(layout, location), type);
+    const auto name = native_input_name(layout, location);
+    out += fmt::format(",\n    @location({}) {}: {}", endB ? layout.locationCount + location : location,
+                       endB ? line_end_b(name) : name, type);
   }
   return out;
 }
@@ -762,7 +787,7 @@ auto normal_group_load(const ShaderConfig& config, u8 group, std::string_view vi
     return attr_load(config, GX_VA_NRM, vidx);
   }
   if (config.vtxInput) {
-    return fmt::format("a_nrm{}", group);
+    return native_end(config, fmt::format("a_nrm{}", group), vidx);
   }
 
   auto buf = "vbuf"sv;
@@ -797,7 +822,7 @@ auto attr_load(const ShaderConfig& config, GXAttr attr, std::string_view vidx) -
     return vtx_attr(config, attr);
   }
   if (config.vtxInput) {
-    return native_attr_load(config, attr);
+    return native_end(config, native_attr_load(config, attr), vidx);
   }
   auto buf = "vbuf"sv;
   auto offs = fmt::format("ubuf.vtx_start + {} * {}u + {}u", vidx, config.vtxStride, mapping.offset);
@@ -1083,7 +1108,11 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
     vtxXfrAttrsPre += "\n    let in_pnmtxidx = ubuf.current_pnmtx;";
   }
   if (config.vtxInput) {
-    vtxInAttrs += native_inputs(native_vertex_layout(config));
+    const auto layout = native_vertex_layout(config);
+    vtxInAttrs += native_inputs(layout);
+    if (config.lineMode == 1 || config.lineMode == 2) {
+      vtxInAttrs += native_inputs(layout, true);
+    }
   }
 
   // Load vertex attributes

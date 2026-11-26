@@ -62,7 +62,11 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
     return build_pipeline(config, {}, shader, "GX Pipeline");
   }
   const auto layout = native_vertex_layout(config.shaderConfig);
-  std::array<wgpu::VertexAttribute, NativeVertexLayout::MaxLocations> attributes{};
+  const u8 lineMode = config.shaderConfig.lineMode;
+  // Lines and points: one instance per segment / point, its vertices as instance inputs. A line's
+  // second end comes from a second binding of the same buffer one vertex further (render below).
+  const bool twoEnds = lineMode == 1 || lineMode == 2;
+  std::array<wgpu::VertexAttribute, NativeVertexLayout::MaxLocations * 2> attributes{};
   for (u32 i = 0; i < layout.locationCount; ++i) {
     wgpu::VertexFormat format = wgpu::VertexFormat::Uint8x4;
     switch (layout.locations[i].format) {
@@ -84,14 +88,29 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
         .offset = layout.locations[i].offset,
         .shaderLocation = i,
     };
+    if (twoEnds) {
+      attributes[layout.locationCount + i] = attributes[i];
+      attributes[layout.locationCount + i].shaderLocation = layout.locationCount + i;
+    }
   }
-  const std::array buffers{wgpu::VertexBufferLayout{
-      .stepMode = wgpu::VertexStepMode::Vertex,
-      .arrayStride = layout.stride,
-      .attributeCount = layout.locationCount,
-      .attributes = attributes.data(),
-  }};
-  return build_pipeline(config, buffers, shader, "GX Pipeline");
+  const auto stepMode = lineMode == 0 ? wgpu::VertexStepMode::Vertex : wgpu::VertexStepMode::Instance;
+  const u64 arrayStride = static_cast<u64>(layout.stride) * (lineMode == 1 ? 2u : 1u);
+  const std::array buffers{
+      wgpu::VertexBufferLayout{
+          .stepMode = stepMode,
+          .arrayStride = arrayStride,
+          .attributeCount = layout.locationCount,
+          .attributes = attributes.data(),
+      },
+      wgpu::VertexBufferLayout{
+          .stepMode = stepMode,
+          .arrayStride = arrayStride,
+          .attributeCount = layout.locationCount,
+          .attributes = attributes.data() + layout.locationCount,
+      },
+  };
+  return build_pipeline(config, ArrayRef<wgpu::VertexBufferLayout>{buffers.data(), twoEnds ? 2u : 1u}, shader,
+                        "GX Pipeline");
 }
 
 void clear_shader_module_cache() {
@@ -127,6 +146,21 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, DrawEncod
   if (webgpu::g_indexPulling) {
     // The vertex shader reads index firstIndex + i itself (gx/shader.cpp, ibuf); base vertex is 0.
     pass.Draw(data.indexCount, data.instanceCount, static_cast<uint32_t>(data.idxRange.offset / sizeof(uint16_t)));
+    return;
+  }
+  if (data.vtxStride != 0 && data.expandedPrimitive) {
+    // Decoded lines and points: their vertices are instance inputs, so the buffer is bound at the
+    // draw's first vertex (instances ignore baseVertex), and once more one vertex further for a line's
+    // second end (unused by points). vertex_demand leaves one spare vertex for that binding.
+    if (!state.indexBufferBound) {
+      pass.SetIndexBuffer(gfx::g_indexBuffer, wgpu::IndexFormat::Uint16, 0, wgpu::kWholeSize);
+      state.indexBufferBound = true;
+    }
+    pass.SetVertexBuffer(0, gfx::g_vertexBuffer, data.vertRange.offset, wgpu::kWholeSize);
+    pass.SetVertexBuffer(1, gfx::g_vertexBuffer, data.vertRange.offset + data.vtxStride, wgpu::kWholeSize);
+    state.vertexBufferBound = false;
+    pass.DrawIndexed(data.indexCount, data.instanceCount,
+                     static_cast<uint32_t>(data.idxRange.offset / sizeof(uint16_t)));
     return;
   }
   if (data.vtxStride != 0) {

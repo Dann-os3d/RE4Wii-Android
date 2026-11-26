@@ -2172,9 +2172,16 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   } else {
     config.shaderConfig.lineMode = 0;
   }
-  // Expanded lines and points read neighbouring vertices by instance and keep vertex pulling.
-  config.shaderConfig.vtxInput = webgpu::g_vertexLoader && config.shaderConfig.lineMode == 0 &&
-                                 native_vertex_layout(config.shaderConfig).valid;
+  // Expanded lines and points take their vertices as instance inputs (pipeline.cpp): a line instance
+  // reads its two ends through two bindings of the same buffer, so it needs twice the locations. The
+  // PowerVR Rogue GM9446 (OPPO CPH2209, 1.2) breaks storage-buffer reads in the vertex stage, and the
+  // pulled attache case grid lines and selection box filled screen quadrants there.
+  const auto nativeLayout = native_vertex_layout(config.shaderConfig);
+  const u32 inputLocations = config.shaderConfig.lineMode == 1 || config.shaderConfig.lineMode == 2
+                                 ? 2u * nativeLayout.locationCount
+                                 : nativeLayout.locationCount;
+  config.shaderConfig.vtxInput = webgpu::g_vertexLoader && nativeLayout.valid &&
+                                 inputLocations <= NativeVertexLayout::MaxLocations;
   config.shaderConfig.dualTexEnabled = (g_gxState.dualTex & 1u) != 0;
   config.shaderConfig.tevSwapTable = g_gxState.tevSwapTable;
   for (u8 i = 0; i < g_gxState.numTevStages; ++i) {
