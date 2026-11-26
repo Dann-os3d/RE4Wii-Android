@@ -70,5 +70,10 @@ void ImportFromApp(const std::string& text);
 constexpr int kMouseButtonCount = 5;
 void SetMouseButtons(uint32_t mask);
 bool MouseButtonBound(int button);
+// The mask SetMouseButtons last got, and the code Bind takes for a mouse button.
+uint32_t MouseButtons();
+int MouseCode(int button);
+// "Space", "Mouse Right": the name Config.toml and the Keybinds tab use for a code Bind takes.
+std::string CodeLabel(int code);
 
 } // namespace Keybinds

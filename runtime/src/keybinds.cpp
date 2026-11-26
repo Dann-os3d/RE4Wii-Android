@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -67,6 +68,13 @@ constexpr int kMouseCodeBase = 600;
 constexpr const char* kMouseNames[kMouseButtonCount] = {"Mouse Left", "Mouse Right", "Mouse Middle", "Mouse X1",
                                                         "Mouse X2"};
 std::atomic<uint32_t> g_mouseButtons{0};
+std::atomic<uint64_t> g_mouseReleasedMs{0};  // when the last held mouse button went up (FixedHeldLocked)
+
+uint64_t SteadyMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
 
 int MouseIndex(SDL_Scancode code) {
     const int i = static_cast<int>(code) - kMouseCodeBase;
@@ -173,6 +181,9 @@ std::string KeyLabel(int action) {
 }
 
 // Like CubeEvil4's fixed keys: Enter and Keypad Enter confirm (A) in every menu while no action has them.
+// Not while a mouse button is held or was just let go: some keyboard + mouse dongles (Instant USB
+// Keyboard 30fa:2031, KBM report 11-26) send Return with every click, so aiming (right click = R)
+// fired the gun (R + A).
 static bool FixedHeldLocked(int action, const bool* keys, int count) {
     if (action != kA) return false;
     for (const SDL_Scancode fixed : {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER}) {
@@ -180,7 +191,17 @@ static bool FixedHeldLocked(int action, const bool* keys, int count) {
         const bool bound = std::any_of(g_codes.begin(), g_codes.end(), [&](const std::vector<SDL_Scancode>& codes) {
             return std::find(codes.begin(), codes.end(), fixed) != codes.end();
         });
-        if (!bound) return true;
+        if (bound) continue;
+        const uint64_t releasedMs = g_mouseReleasedMs.load(std::memory_order_relaxed);
+        if (g_mouseButtons.load(std::memory_order_relaxed) != 0 ||
+            (releasedMs != 0 && SteadyMs() - releasedMs < 150)) {
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+                RT_LOGF(RT_TAG_RUNTIME, "keyboard: Enter with a mouse click is not A (the mouse sends it)\n");
+            }
+            continue;
+        }
+        return true;
     }
     return false;
 }
@@ -203,7 +224,17 @@ bool Held(int action) {
     return keys != nullptr && FixedHeldLocked(action, keys, count);
 }
 
-void SetMouseButtons(uint32_t mask) { g_mouseButtons.store(mask, std::memory_order_relaxed); }
+uint32_t MouseButtons() { return g_mouseButtons.load(std::memory_order_relaxed); }
+
+int MouseCode(int button) { return button >= 0 && button < kMouseButtonCount ? kMouseCodeBase + button : 0; }
+
+std::string CodeLabel(int code) { return code > 0 ? CodeName(static_cast<SDL_Scancode>(code)) : "None"; }
+
+void SetMouseButtons(uint32_t mask) {
+    if (g_mouseButtons.exchange(mask, std::memory_order_relaxed) != 0 && mask == 0) {
+        g_mouseReleasedMs.store(SteadyMs(), std::memory_order_relaxed);
+    }
+}
 
 bool MouseButtonBound(int button) {
     std::lock_guard<std::mutex> lock(g_mutex);

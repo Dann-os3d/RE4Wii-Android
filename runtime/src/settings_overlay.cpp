@@ -549,6 +549,20 @@ struct RebindState {
 } g_rebind;
 std::string g_classicKeyNotice;  // says which action a key just left
 
+// SDL's mouse buttons (bit 0 left, 1 middle, 2 right, 3 X1, 4 X2). Keyboard Keys also count the
+// buttons Keybinds got from SetMouseButtons (0 left, 1 right, 2 middle): on Android the captured mouse
+// reaches the runtime only that way.
+uint32_t RebindMouseMask(RebindKind kind) {
+    uint32_t mouse = SDL_GetMouseState(nullptr, nullptr);
+    if (kind == RebindKind::ClassicKey) {
+        const uint32_t held = Keybinds::MouseButtons();
+        mouse |= ((held & 1u) ? SDL_BUTTON_LMASK : 0u) | ((held & 2u) ? SDL_BUTTON_RMASK : 0u) |
+                 ((held & 4u) ? SDL_BUTTON_MMASK : 0u) | ((held & 8u) ? SDL_BUTTON_X1MASK : 0u) |
+                 ((held & 16u) ? SDL_BUTTON_X2MASK : 0u);
+    }
+    return mouse;
+}
+
 void BeginRebind(RebindKind kind, uint16_t target, const char* label, bool secondary = false) {
     g_rebind = {};
     g_rebind.active = true;
@@ -562,7 +576,7 @@ void BeginRebind(RebindKind kind, uint16_t target, const char* label, bool secon
     int count = 0;
     const bool* keys = SDL_GetKeyboardState(&count);
     std::copy_n(keys, std::min(count, static_cast<int>(g_rebind.keys.size())), g_rebind.keys.begin());
-    g_rebind.mouse = SDL_GetMouseState(nullptr, nullptr);
+    g_rebind.mouse = RebindMouseMask(kind);
     const int index = PADGetIndexForPort(g_rebind.port);
     if (kind == RebindKind::Controller && index >= 0) {
         if (auto* pad = PADGetSDLGamepadForIndex(index)) {
@@ -605,10 +619,12 @@ void CompleteRebind(uint32_t value) {
         return;
     } else if (capture.kind == RebindKind::ClassicKey) {
         const int scancode = static_cast<int32_t>(value) == PAD_KEY_INVALID ? 0 : static_cast<int>(value);
-        const int moved = Keybinds::Bind(capture.target, capture.secondary ? 1 : 0, scancode);
+        const int slot = capture.secondary ? 1 : 0;
+        const int moved = Keybinds::Bind(capture.target, slot, scancode);
+        // CodeLabel, not SDL_GetScancodeName: mouse buttons are codes past SDL's scancodes.
         g_classicKeyNotice = moved < 0 ? std::string()
-                                       : std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(scancode))) +
-                                             " moved from " + Keybinds::ActionName(moved) + " to " + capture.label + ".";
+                                       : Keybinds::CodeLabel(scancode) + " moved from " +
+                                             Keybinds::ActionName(moved) + " to " + capture.label + ".";
         g_rebind.active = false;
         return;
     } else if (capture.kind == RebindKind::KeyboardButton) {
@@ -633,7 +649,7 @@ void DrawRebindPrompt() {
         ImGui::Text("Rebind: %s", g_rebind.label.c_str());
         ImGui::TextUnformatted(g_rebind.kind == RebindKind::Controller
             ? "Press a controller button, pull a trigger, or move a stick."
-            : g_rebind.kind == RebindKind::MuteHotkey || g_rebind.kind == RebindKind::ClassicKey
+            : g_rebind.kind == RebindKind::MuteHotkey
                 ? "Press a keyboard key."
                 : "Press a keyboard key or click a mouse button.");
         ImGui::TextUnformatted("Release any held input first. Backspace or Delete clears the mapping.");
@@ -659,11 +675,22 @@ void DrawRebindPrompt() {
                 if (keys[i] && !g_rebind.keys[i] && !reserved) CompleteRebind(i);
                 g_rebind.keys[i] = keys[i];
             }
-            const uint32_t mouse = SDL_GetMouseState(nullptr, nullptr);
-            for (int i = 1; i <= 5 && g_rebind.active; ++i)
-                if (!overControl && g_rebind.kind != RebindKind::MuteHotkey &&
-                    g_rebind.kind != RebindKind::ClassicKey &&
-                    (mouse & ~g_rebind.mouse & (1u << (i - 1))) != 0) CompleteRebind(static_cast<uint32_t>(-i - 1));
+            // Keyboard Keys take mouse buttons too (Keybinds "Mouse Left" ...), as 1.2's Java Keyboard
+            // Keys did (KBM report 11-26).
+            const uint32_t mouse = RebindMouseMask(g_rebind.kind);
+            for (int i = 1; i <= 5 && g_rebind.active; ++i) {
+                if (overControl || g_rebind.kind == RebindKind::MuteHotkey ||
+                    (mouse & ~g_rebind.mouse & (1u << (i - 1))) == 0) {
+                    continue;
+                }
+                if (g_rebind.kind == RebindKind::ClassicKey) {
+                    // SDL button i: 1 left, 2 middle, 3 right, 4 X1, 5 X2.
+                    static constexpr int kKeybindsButton[6] = {0, 0, 2, 1, 3, 4};
+                    CompleteRebind(static_cast<uint32_t>(Keybinds::MouseCode(kKeybindsButton[i])));
+                } else {
+                    CompleteRebind(static_cast<uint32_t>(-i - 1));
+                }
+            }
             g_rebind.mouse = mouse;
         } else if (g_rebind.active && SDL_GetKeyboardFocus() != nullptr && g_rebind.kind == RebindKind::Controller) {
             auto* pad = SDL_GetGamepadFromID(g_rebind.instance);
