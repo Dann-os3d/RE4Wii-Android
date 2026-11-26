@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 
 #include "timebase_contract.h"
@@ -139,6 +140,17 @@ void OS_HLE_TakeIdleSteps(uint64_t* out) {
     g_idleStepNanos.fill(0);
 }
 
+// Ported from WiiCompiled #420 (fba77bf): run switch-thread callback on a scratch CpuContext
+// so callback arguments/writes do not clobber the live thread context's r3/r4.
+static bool SwitchCallbackScratchEnabled() noexcept
+{
+    static const bool enabled = [] {
+        const char* env = std::getenv("RE4_SWITCH_CB_SCRATCH");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    return enabled;
+}
+
 static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext* cpu)
 {
     try {
@@ -148,6 +160,15 @@ static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext
         }
 
         if (TranslatedFunctionRegistry::FindByAddressPtr(callbackAddr)) {
+            if (SwitchCallbackScratchEnabled()) {
+                const CpuContext* live = cpu ? cpu : &GetPersistentCpuContext();
+                CpuContext callbackCpu = *live;
+                callbackCpu.gpr[3] = oldCtx;
+                callbackCpu.gpr[4] = newCtx;
+                CpuContextScope scope(&callbackCpu);
+                InvokeIndirectCpu(callbackAddr, &callbackCpu);
+                return;
+            }
             CpuContext* ctx = cpu ? cpu : &GetPersistentCpuContext();
             ctx->gpr[3] = oldCtx;
             ctx->gpr[4] = newCtx;

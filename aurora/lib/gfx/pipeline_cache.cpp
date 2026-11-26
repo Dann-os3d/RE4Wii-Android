@@ -37,12 +37,6 @@ struct CachedPipeline {
   uint32_t room = 0;  // the room it was last recorded with (aurora_set_pipeline_room)
 };
 
-struct PendingPipeline {
-  PipelineRef hash;
-  uint32_t firstFrameUsed = UINT32_MAX;
-  NewPipelineCallback create;
-};
-
 struct PipelineCacheWrite {
   ShaderType type;
   PipelineRef hash;
@@ -50,6 +44,23 @@ struct PipelineCacheWrite {
   ByteBuffer config;
   uint32_t firstFrameUsed = UINT32_MAX;
 };
+
+struct PendingPipeline {
+  PipelineRef hash;
+  uint32_t firstFrameUsed = UINT32_MAX;
+  NewPipelineCallback create;
+  std::optional<PipelineCacheWrite> cacheWrite;
+};
+
+// Ported from Aurora 5ffb07e: only persist pipeline configs after a successful compile,
+// so a bad config cannot get stuck in SQLite and crash every future startup.
+static bool persist_after_compile_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* env = std::getenv("AURORA_PERSIST_AFTER_COMPILE");
+    return !(env != nullptr && env[0] == '0');
+  }();
+  return enabled;
+}
 
 struct SdlVfsSqliteFile {
   sqlite3_file base;
@@ -499,7 +510,8 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
     const bool skipUnreadyGxPipeline = deferGxPipeline && g_skipUnreadyGxPipelines.load(std::memory_order_relaxed);
     auto pipelineIt = g_pipelines.find(hash);
     if (pipelineIt != g_pipelines.end()) {
-      if (persist && firstFrameUsed < pipelineIt->second.firstFrameUsed) {
+      if (persist && firstFrameUsed < pipelineIt->second.firstFrameUsed &&
+          (!persist_after_compile_enabled() || pipelineIt->second.pipeline)) {
         pipelineIt->second.firstFrameUsed = firstFrameUsed;
         cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
       }
@@ -508,7 +520,12 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
       if (pending != nullptr && firstFrameUsed < pending->firstFrameUsed) {
         pending->firstFrameUsed = firstFrameUsed;
         if (persist) {
-          cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+          auto write = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+          if (persist_after_compile_enabled()) {
+            pending->cacheWrite = std::move(write);
+          } else {
+            cacheWrite = std::move(write);
+          }
         }
       }
       if (g_pipelineFrameActive && !deferGxPipeline) {
@@ -531,16 +548,22 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
           syncCreate = true;
         } else {
           auto& targetQueue = deferGxPipeline ? g_priorityPipelines : g_backgroundPipelines;
-          targetQueue.emplace_back(PendingPipeline{
+          PendingPipeline entry{
               .hash = hash,
               .firstFrameUsed = firstFrameUsed,
               .create = std::move(cb),
-          });
+          };
+          if (persist) {
+            auto write = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+            if (persist_after_compile_enabled()) {
+              entry.cacheWrite = std::move(write);
+            } else {
+              cacheWrite = std::move(write);
+            }
+          }
+          targetQueue.emplace_back(std::move(entry));
           g_pendingPipelines.insert(hash);
           ++queuedPipelines;
-          if (persist) {
-            cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
-          }
           notifyWorker = true;
         }
       }
@@ -566,7 +589,7 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
       if (inserted) {
         ++createdPipelines;
       }
-      if (persist) {
+      if (persist && (!persist_after_compile_enabled() || pipeline)) {
         cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
       }
       notifyWaiters = true;
@@ -1101,6 +1124,11 @@ static void note_pipeline_queue_drained() {
 static void compile_pending_pipeline(PendingPipeline pending) {
   const auto createStart = std::chrono::steady_clock::now();
   auto result = pending.create();
+  const bool compiled = static_cast<bool>(result);
+  std::optional<PipelineCacheWrite> deferredWrite;
+  if (compiled && pending.cacheWrite) {
+    deferredWrite = std::move(pending.cacheWrite);
+  }
   g_createNanos += static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - createStart).count());
   {
@@ -1113,6 +1141,9 @@ static void compile_pending_pipeline(PendingPipeline pending) {
     if (inserted) {
       ++createdPipelines;
     }
+  }
+  if (deferredWrite) {
+    enqueue_pipeline_cache_write(std::move(*deferredWrite));
   }
   g_pipelineCv.notify_all();
   --queuedPipelines;

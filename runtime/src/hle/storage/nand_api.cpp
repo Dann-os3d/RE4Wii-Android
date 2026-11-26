@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 
 #ifdef __linux__
 #include <linux/fs.h>
@@ -253,6 +254,15 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
     return NAND_RESULT_OK;
 }
 
+// Ported from WiiCompiled #408 (549b14a): validate [bufferPtr, bufferPtr + length) before host read/write.
+static bool NandBoundsCheckEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("RE4_NAND_BOUNDS_CHECK");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    return enabled;
+}
+
 extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length) {
     RE4_NAND_TRACE("NANDRead fileInfo=0x%08X fd=%d len=%u\n", fileInfoPtr,
                      fileInfoPtr ? static_cast<int32_t>(Memory::Read32(fileInfoPtr)) : -1, length);
@@ -265,7 +275,19 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
         return NAND_RESULT_INVALID;
     }
 
-    uint8_t* buffer = (uint8_t*)Memory::GetPointer(bufferPtr);
+    uint8_t* buffer = nullptr;
+    if (NandBoundsCheckEnabled()) {
+        if (length == 0) {
+            return 0;
+        }
+        if (!Memory::Contains(bufferPtr, length)) {
+            LogNandError("NANDRead", "invalid buffer 0x%08X length=%u", bufferPtr, length);
+            return NAND_RESULT_INVALID;
+        }
+        buffer = Memory::GetPointer(bufferPtr, length);
+    } else {
+        buffer = (uint8_t*)Memory::GetPointer(bufferPtr);
+    }
     if (!buffer) {
         return NAND_RESULT_INVALID;
     }
@@ -288,7 +310,19 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
         return NAND_RESULT_INVALID;
     }
 
-    const uint8_t* buffer = (const uint8_t*)Memory::GetPointer(bufferPtr);
+    const uint8_t* buffer = nullptr;
+    if (NandBoundsCheckEnabled()) {
+        if (length == 0) {
+            return 0;
+        }
+        if (!Memory::Contains(bufferPtr, length)) {
+            LogNandError("NANDWrite", "invalid buffer 0x%08X length=%u", bufferPtr, length);
+            return NAND_RESULT_INVALID;
+        }
+        buffer = Memory::GetPointer(bufferPtr, length);
+    } else {
+        buffer = (const uint8_t*)Memory::GetPointer(bufferPtr);
+    }
     if (!buffer) {
         return NAND_RESULT_INVALID;
     }

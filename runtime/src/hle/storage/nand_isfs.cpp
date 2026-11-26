@@ -6,6 +6,7 @@
 
 #include "discord_presence.h"
 #include "runtime_log.h"
+#include <cstdlib>
 
 extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx);
 
@@ -467,6 +468,15 @@ extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
 }
 PPC_NATIVE_OVERRIDE(801C2F98, NAND_IOS_Close_HLE, int32_t, (uint32_t fd), (fd));
 
+// Ported from WiiCompiled #408 (549b14a): validate [bufferPtr, bufferPtr + length) before host read/write.
+static bool IsfsBoundsCheckEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("RE4_NAND_BOUNDS_CHECK");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    return enabled;
+}
+
 extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t length) {
     auto* handle = GetHandle(fd);
     if (!handle || !handle->file) {
@@ -474,11 +484,23 @@ extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t l
         return ISFS_EINVAL;
     }
     
-    if (!bufferPtr || length == 0) {
+    if (length == 0) {
         return 0;
     }
-    
-    uint8_t* buffer = (uint8_t*)Memory::GetPointer(bufferPtr);
+
+    uint8_t* buffer = nullptr;
+    if (IsfsBoundsCheckEnabled()) {
+        if (!Memory::Contains(bufferPtr, length)) {
+            LogNandError("IOS_Read", "invalid buffer 0x%08X length=%u", bufferPtr, length);
+            return ISFS_EINVAL;
+        }
+        buffer = Memory::GetPointer(bufferPtr, length);
+    } else {
+        if (!bufferPtr) {
+            return 0;
+        }
+        buffer = (uint8_t*)Memory::GetPointer(bufferPtr);
+    }
     if (!buffer) {
         LogNandError("IOS_Read", "invalid buffer ptr 0x%08X", bufferPtr);
         return ISFS_EINVAL;
@@ -498,11 +520,23 @@ extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t 
         return ISFS_EINVAL;
     }
     
-    if (!bufferPtr || length == 0) {
+    if (length == 0) {
         return 0;
     }
-    
-    const uint8_t* buffer = (const uint8_t*)Memory::GetPointer(bufferPtr);
+
+    const uint8_t* buffer = nullptr;
+    if (IsfsBoundsCheckEnabled()) {
+        if (!Memory::Contains(bufferPtr, length)) {
+            LogNandError("IOS_Write", "invalid buffer 0x%08X length=%u", bufferPtr, length);
+            return ISFS_EINVAL;
+        }
+        buffer = Memory::GetPointer(bufferPtr, length);
+    } else {
+        if (!bufferPtr) {
+            return 0;
+        }
+        buffer = (const uint8_t*)Memory::GetPointer(bufferPtr);
+    }
     if (!buffer) {
         LogNandError("IOS_Write", "invalid buffer ptr 0x%08X", bufferPtr);
         return ISFS_EINVAL;
