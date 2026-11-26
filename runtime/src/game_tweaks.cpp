@@ -1179,6 +1179,11 @@ bool PlayerAiming() {
     return PlayerAimingImpl();
 }
 
+bool EventRunning() {
+    uint32_t pg = 0;
+    return Memory::TryRead32(0x8043D580u, pg) && GuestPointer(pg) && StatusBit(pg, 76);
+}
+
 void SetAutoRun(bool on) {
     g_autoRun.store(on, std::memory_order_relaxed);
 }

@@ -1538,6 +1538,61 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
             const bool rendererBound = waited > 3000000u || gpuBound;
             aurora_report_frame_late(retracesElapsed > gameRetraces && rendererBound);
         }
+        // Cutscenes keep real time (GitHub #41: voices ahead of the picture). An event counts its own
+        // frames (29.97 a second) and starts its voice stream once, which then plays on the audio clock.
+        // RE4's main loop drops the retraces a late frame ran over (vsync_cnt = 0), so every late frame
+        // left the picture further behind the voice (Redmi r104s00: 28.5 game fps, ~0.5 s per 10 s).
+        // In an event, a game behind real time gets its next retraces at once (catch-up) until it is
+        // level again. A stall over 1 s (loading) is forgiven instead of raced through.
+        // RE4_EVENT_CATCHUP=0 turns it off; the drift is logged at the end of every event either way.
+        {
+            static const bool s_catchUpOn = [] {
+                const char* v = std::getenv("RE4_EVENT_CATCHUP");
+                return v == nullptr || v[0] != '0';
+            }();
+            static bool s_inEvent = false;
+            static Clock::time_point s_evStart{};
+            static uint64_t s_evFrames = 0, s_evCatchUpFrames = 0;
+            static int64_t s_evMaxBehind = 0, s_evForgiven = 0;
+            const Clock::time_point evNow = Clock::now();
+            const int64_t frameNanos =
+                static_cast<int64_t>(retraceNanos) * static_cast<int64_t>(GameTweaks::RetracesPerFrame());
+            if (!GameTweaks::EventRunning() || frameNanos <= 0) {
+                if (s_inEvent) {
+                    const int64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(evNow - s_evStart).count();
+                    const int64_t behind = wall - s_evForgiven - static_cast<int64_t>(s_evFrames) * frameNanos;
+                    RT_LOGF(RT_TAG_VI,
+                            "event clock: %llu frames in %.2f s, picture behind real time %.0f ms at the end "
+                            "(max %.0f), %llu catch-up frames, %.0f ms of stalls forgiven, catch-up %s\n",
+                            static_cast<unsigned long long>(s_evFrames), wall / 1e9, behind / 1e6,
+                            s_evMaxBehind / 1e6, static_cast<unsigned long long>(s_evCatchUpFrames),
+                            s_evForgiven / 1e6, s_catchUpOn ? "on" : "off (RE4_EVENT_CATCHUP=0)");
+                    VI_HLE_SetCatchUpRetrace(0);
+                }
+                s_inEvent = false;
+            } else if (!s_inEvent) {
+                s_inEvent = true;
+                s_evStart = evNow;
+                s_evFrames = s_evCatchUpFrames = 0;
+                s_evMaxBehind = s_evForgiven = 0;
+            } else {
+                ++s_evFrames;
+                const int64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(evNow - s_evStart).count();
+                int64_t behind = wall - s_evForgiven - static_cast<int64_t>(s_evFrames) * frameNanos;
+                if (behind > 1000000000) {
+                    s_evForgiven += behind;
+                    behind = 0;
+                }
+                s_evMaxBehind = std::max(s_evMaxBehind, behind);
+                const bool catchUp = s_catchUpOn && behind > frameNanos / 2;
+                if (catchUp) {
+                    ++s_evCatchUpFrames;
+                }
+                VI_HLE_SetCatchUpRetrace(
+                    catchUp ? std::chrono::duration_cast<std::chrono::nanoseconds>(evNow.time_since_epoch()).count()
+                            : 0);
+            }
+        }
 #if defined(__ANDROID__) || defined(__linux__)
         {
             // Late frames against on-time ones: the game thread's own CPU time, its waits for the GX
