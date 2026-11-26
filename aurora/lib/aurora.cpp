@@ -2407,7 +2407,11 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
         anchor = s_lastGroupEnd;
       }
       const auto shift = std::chrono::duration_cast<std::chrono::nanoseconds>(anchor - rawAnchor);
-      if (shift > spacing / 2 && presentationJobs.size() > 1) {
+      // A group one slot late (the usual case on a GPU near its limit, e.g. Adreno 618 at 60 FPS Full)
+      // only slides by that slot and keeps both pictures; dropping there threw away nearly every
+      // in-between picture (2026-11-26 Redmi room 101: 30.8 new pictures/s, 123 of ~150 groups slid).
+      // Only a backlog of more than one slot drops an in-between slot.
+      if (shift > spacing + spacing / 2 && presentationJobs.size() > 1) {
         // Drop one in-between slot so this group takes one fewer vsync and drains the lead.
         presentationJobs.erase(presentationJobs.begin());
         for (size_t i = 0; i < presentationJobs.size(); ++i) {
