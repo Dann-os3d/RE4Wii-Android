@@ -1271,6 +1271,7 @@ uint32_t s_lastPacedRetraceCount = ~0u;
 // grid. Guarantees consecutive sealed frames never share an anchor (see the
 // comment at the stamping site). Producer-thread only, like the memo above.
 uint64_t s_lastPresentAnchorNanos = 0;
+uint64_t s_lastPresentEndNanos = 0;
 
 // Sleeps to the same VI retrace boundary VIWaitForRetrace targets, servicing alarms every 1 ms so audio
 // DMA and timers keep running, then delivers that retrace so guest logic starts exactly on the grid.
@@ -1570,18 +1571,77 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         // same grid, so this stays the single cadence authority. Anchors must also be strictly
         // monotonic: two frames sealed before lastRetrace advances would collide on one boundary and
         // burst-present, so a colliding anchor steps onto the next grid point instead of repeating it.
-        uint64_t anchorNanos = baseNanos + retraceNanos;
-        if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
-            anchorNanos = s_lastPresentAnchorNanos + periodNanos;
+        // RE4_PRESENT_DRAIN=0 keeps the legacy monotonic cursor (A/B); default ON drains an
+        // ahead-of-real-time 60 FPS anchor back to normal depth by skipping one in-between slot
+        // per frame (1 vsync reclaimed/frame) without burst-presenting. 30 FPS stays untouched.
+        static const bool s_presentDrain = [] {
+            const char* v = std::getenv("RE4_PRESENT_DRAIN");
+            const bool on = v == nullptr || v[0] != '0';
+            RT_LOGF(RT_TAG_VI, "present anchor drain: %s\n", on ? "on" : "off (RE4_PRESENT_DRAIN=0)");
+            return on;
+        }();
+        const uint64_t rawAnchorNanos = baseNanos + retraceNanos;
+        uint64_t anchorNanos = rawAnchorNanos;
+        bool pushed = false;
+        bool drained = false;
+        if (s_presentDrain && aurora_frame_generation_active() && frameRetraces > 1u) {
+            const bool producerLate = retracesElapsed > frameRetraces;
+            pushed = s_lastPresentEndNanos != 0 && rawAnchorNanos + retraceNanos / 2u < s_lastPresentEndNanos;
+            if (pushed) {
+                anchorNanos = s_lastPresentEndNanos;
+                drained = !producerLate;
+                s_lastPresentEndNanos = anchorNanos + retraceNanos;
+            } else {
+                s_lastPresentEndNanos = anchorNanos + (producerLate ? retraceNanos : periodNanos);
+            }
+        } else {
+            pushed = s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos;
+            if (pushed) {
+                anchorNanos = s_lastPresentAnchorNanos + periodNanos;
+            }
+            s_lastPresentEndNanos = anchorNanos + periodNanos;
         }
         s_lastPresentAnchorNanos = anchorNanos;
+        aurora_set_present_drain(drained);
         aurora_set_present_schedule(anchorNanos, periodNanos);
+        {
+            static Clock::time_point s_anchorLogStart{};
+            static uint32_t s_anchorFrames = 0, s_anchorPushed = 0, s_anchorDrained = 0;
+            static uint32_t s_anchorStreak = 0, s_anchorMaxStreak = 0;
+            static double s_anchorLeadMaxMs = 0.0;
+            const Clock::time_point logNow = Clock::now();
+            if (s_anchorLogStart == Clock::time_point{}) s_anchorLogStart = logNow;
+            ++s_anchorFrames;
+            if (pushed) {
+                ++s_anchorPushed;
+                ++s_anchorStreak;
+                if (s_anchorStreak > s_anchorMaxStreak) s_anchorMaxStreak = s_anchorStreak;
+            } else {
+                s_anchorStreak = 0;
+            }
+            if (drained) ++s_anchorDrained;
+            const double leadMs = anchorNanos > rawAnchorNanos
+                                      ? static_cast<double>(anchorNanos - rawAnchorNanos) / 1e6
+                                      : 0.0;
+            if (leadMs > s_anchorLeadMaxMs) s_anchorLeadMaxMs = leadMs;
+            if (logNow - s_anchorLogStart >= std::chrono::seconds(5)) {
+                // Only windows that pushed an anchor: a steady game stays out of console.log.
+                if (s_anchorPushed != 0) RT_LOGF(RT_TAG_VI,
+                        "present anchor: pushed %u/%u frames (drained %u), streak %u (max %u), lead %.1f ms (max %.1f ms)\n",
+                        s_anchorPushed, s_anchorFrames, s_anchorDrained, s_anchorStreak, s_anchorMaxStreak, leadMs, s_anchorLeadMaxMs);
+                s_anchorLogStart = logNow;
+                s_anchorFrames = s_anchorPushed = s_anchorDrained = s_anchorMaxStreak = 0;
+                s_anchorLeadMaxMs = 0.0;
+            }
+        }
     } else {
         // Retrace-context presents (VI black, boot) have no display period of
         // their own to subdivide; present as soon as the frame is ready. The
         // schedule grid is gone, so the anchor cursor must not constrain the
         // next paced frame.
         s_lastPresentAnchorNanos = 0;
+        s_lastPresentEndNanos = 0;
+        aurora_set_present_drain(false);
         aurora_set_present_schedule(0, 0);
     }
 
@@ -1684,6 +1744,17 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
                             span, s_sumFrames / span, (steps - s_sumStepBase) / span,
                             static_cast<unsigned long long>(skipped - s_sumSkipBase), s_sumMs / s_sumFrames,
                             s_sumCpu / s_sumFrames, s_sumSlow);
+                    if (TranslatedFunctionRegistry::RawDispatchMemoStatsEnabled()) {
+                        uint64_t lookups = 0, misses = 0;
+                        TranslatedFunctionRegistry::TakeRawDispatchMemoStats(lookups, misses);
+                        const double missPct = lookups != 0 ? (100.0 * static_cast<double>(misses) / static_cast<double>(lookups)) : 0.0;
+                        RT_LOGF(RT_TAG_VI,
+                                "dispatch memo %.0f s: %llu lookups, %llu misses (%.2f%%)\n",
+                                span,
+                                static_cast<unsigned long long>(lookups),
+                                static_cast<unsigned long long>(misses),
+                                missPct);
+                    }
                     // Frame interpolation (60 FPS switch): of the frames sealed since the last line, how
                     // many were too late for their slot, could not replay, or matched few draws.
                     if (aurora_get_frame_gen_lite()) {

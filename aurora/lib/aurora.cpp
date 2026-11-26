@@ -1253,6 +1253,7 @@ struct PresentationJob {
   bool duplicated = false;
   // Whole display periods the group slid forward at encode time (late group).
   uint32_t slidPeriods = 0;
+  std::chrono::nanoseconds slidShift{};
   // Interpolated groups only: the presenter calls Present() this much before presentAt. The schedule
   // anchors a group on the retrace after the frame sealed, so without it the in-between slot went out
   // on that vsync and the game's own picture one vsync later: about 10 ms more input delay at 60 FPS
@@ -1261,7 +1262,85 @@ struct PresentationJob {
   std::chrono::nanoseconds presentLead{};
   // Time the job was handed to the presenter, so arrival cadence stays independent of presenter holds.
   PresentClock::time_point readyAt{};
+  // When the game frame this picture shows (the newer one for an in-between picture) read its input.
+  PresentClock::time_point inputSampleAt{};
 };
+
+// aurora_note_input_sample: the game's latest controller read, and the input age of each present.
+std::atomic<int64_t> g_inputSampleNanos{0};
+void record_input_age(const PresentationJob& job) noexcept {
+  if (job.inputSampleAt == PresentClock::time_point{}) return;
+  static PresentClock::time_point s_windowStart{};
+  static double s_sumMs = 0.0, s_maxMs = 0.0;
+  static double s_nativeSumMs = 0.0, s_nativeMaxMs = 0.0;
+  static double s_interpSumMs = 0.0, s_interpMaxMs = 0.0;
+  static double s_slidTotalMs = 0.0;
+  static double s_nativeDeltaSumMs = 0.0, s_interpDeltaSumMs = 0.0;
+  static uint32_t s_count = 0, s_nativeCount = 0, s_interpolated = 0;
+  static uint32_t s_nativeDeltaCount = 0, s_interpDeltaCount = 0;
+  static uint32_t s_slidGroups = 0;
+  static uint32_t s_lastSlidFrame = UINT32_MAX;
+  const auto now = PresentClock::now();
+  const double ageMs = std::chrono::duration<double, std::milli>(now - job.inputSampleAt).count();
+  if (ageMs < 0.0 || ageMs > 1000.0) return;
+  if (s_windowStart == PresentClock::time_point{}) s_windowStart = now;
+  s_sumMs += ageMs;
+  s_maxMs = (std::max)(s_maxMs, ageMs);
+  ++s_count;
+  if (job.interpolated) {
+    ++s_interpolated;
+    s_interpSumMs += ageMs;
+    s_interpMaxMs = (std::max)(s_interpMaxMs, ageMs);
+  } else {
+    ++s_nativeCount;
+    s_nativeSumMs += ageMs;
+    s_nativeMaxMs = (std::max)(s_nativeMaxMs, ageMs);
+  }
+  if (job.slidPeriods != 0 && job.logicalFrame != s_lastSlidFrame) {
+    s_lastSlidFrame = job.logicalFrame;
+    ++s_slidGroups;
+    s_slidTotalMs += std::chrono::duration<double, std::milli>(job.slidShift).count();
+  }
+  if (job.presentAt != PresentClock::time_point{}) {
+    const double deltaMs = std::chrono::duration<double, std::milli>(now - job.presentAt).count();
+    if (job.interpolated) {
+      s_interpDeltaSumMs += deltaMs;
+      ++s_interpDeltaCount;
+    } else {
+      s_nativeDeltaSumMs += deltaMs;
+      ++s_nativeDeltaCount;
+    }
+  }
+  if (now - s_windowStart >= std::chrono::seconds(5)) {
+    const auto fmtAge = [](uint32_t n, double sum, double mx) -> std::string {
+      if (n == 0) return "none";
+      return fmt::format("avg {:.1f} max {:.1f} ({})", sum / n, mx, n);
+    };
+    const auto fmtDelta = [](uint32_t n, double sum) -> std::string {
+      if (n == 0) return "none";
+      return fmt::format("{:+.1f} ms", sum / n);
+    };
+    Log.info("input age: avg {:.1f} ms, max {:.1f} ms over {} presents ({} in-between); "
+             "native {}, in-between {}; slid {} groups ({:.1f} ms); "
+             "present-presentAt native {}, in-between {}",
+             s_sumMs / s_count, s_maxMs, s_count, s_interpolated,
+             fmtAge(s_nativeCount, s_nativeSumMs, s_nativeMaxMs),
+             fmtAge(s_interpolated, s_interpSumMs, s_interpMaxMs),
+             s_slidGroups, s_slidTotalMs,
+             fmtDelta(s_nativeDeltaCount, s_nativeDeltaSumMs),
+             fmtDelta(s_interpDeltaCount, s_interpDeltaSumMs));
+    s_windowStart = now;
+    s_sumMs = s_maxMs = 0.0;
+    s_nativeSumMs = s_nativeMaxMs = 0.0;
+    s_interpSumMs = s_interpMaxMs = 0.0;
+    s_slidTotalMs = 0.0;
+    s_nativeDeltaSumMs = s_interpDeltaSumMs = 0.0;
+    s_count = s_nativeCount = s_interpolated = 0;
+    s_nativeDeltaCount = s_interpDeltaCount = 0;
+    s_slidGroups = 0;
+    s_lastSlidFrame = UINT32_MAX;
+  }
+}
 
 std::array<std::vector<std::shared_ptr<PresentationImage>>, gx::MaxInterpolatedFrames + 1>
     g_presentationImagePools;
@@ -1453,6 +1532,7 @@ bool present_presentation_job(const PresentationJob& job) {
           if (presentStatus == wgpu::Status::Success) {
             presented = true;
             picture_rhythm_shown(shownVsync);
+            record_input_age(job);
             record_successful_present(
                 job.interpolated, job.logicalFrame, acquireDuration, encodeDuration,
                 finishDuration, submitDuration, presentDuration,
@@ -1999,15 +2079,27 @@ struct SealedFrameContext {
   uint64_t scheduleBaseNanos = 0;
   uint64_t scheduleIntervalNanos = 0;
   uint32_t interpolatedFrameCount = 0;
+  uint32_t drainOriginalJobCount = 1;
   uint32_t snapshotWidth = 1;
   uint32_t snapshotHeight = 1;
   uint32_t logicalFrame = 0;
+  PresentClock::time_point inputSampleAt{};
   bool interpolationActive = false;
   bool replayInterpolatedFrames = false;
+  bool drainSlot = false; // drop in-between slot once to drain an ahead-of-real-time schedule
   bool metalfxEnabled = false;
   bool skipDraw = false;  // frameskip: encode only the texture bakes, present nothing
   bool lite = false;      // 60 FPS Lite: one reprojected picture before this frame's own
 };
+
+std::atomic<bool> g_presentDrainRequested{false};
+bool present_drain_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* v = std::getenv("RE4_PRESENT_DRAIN");
+    return v == nullptr || v[0] != '0';
+  }();
+  return enabled;
+}
 
 // Frameskip (aurora_set_frameskip). The copy destinations of the frame being recorded and of the one
 // before: a frame that copies somewhere new (or makes a new copy texture) is always drawn, since a
@@ -2065,17 +2157,28 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx) {
   gfx::g_stats.interpolatedFrameCount = 0;
   // Latched before the producer's next gfx::begin_frame() calls
   // gx::begin_frame_interpolation(), which resets both of these.
+  const bool drainRequested = g_presentDrainRequested.exchange(false, std::memory_order_acq_rel);
   ctx.interpolatedFrameCount = gx::interpolated_frame_count();
   ctx.interpolationActive = ctx.interpolatedFrameCount != 0;
-  ctx.replayInterpolatedFrames = ctx.interpolationActive && gx::frame_interpolation_replay_safe();
-  // 60 FPS Lite runs on the interpolation's bookkeeping (one in-between slot with half-way
-  // uniforms per draw) but builds that slot from the warped picture plus a redraw of the draws that
-  // moved by themselves, instead of replaying every draw. A frame without a replayable slot (late,
-  // or split by a CPU readback) goes out alone, the interpolation's own back-off.
-  ctx.lite = gfx::frame_gen_lite::enabled() && !gfx::frame_gen_lite::held() && ctx.interpolatedFrameCount == 1 &&
-             ctx.replayInterpolatedFrames;
-  if (ctx.lite) {
+  ctx.drainOriginalJobCount = ctx.interpolatedFrameCount + 1;
+  ctx.drainSlot = present_drain_enabled() && drainRequested && ctx.interpolationActive;
+  if (ctx.drainSlot) {
+    // Producer-side drain: render only the native frame on this vsync so the schedule reclaims
+    // one display refresh without burst-presenting.
+    ctx.interpolatedFrameCount = 0;
     ctx.replayInterpolatedFrames = false;
+    ctx.lite = false;
+  } else {
+    ctx.replayInterpolatedFrames = ctx.interpolationActive && gx::frame_interpolation_replay_safe();
+    // 60 FPS Lite runs on the interpolation's bookkeeping (one in-between slot with half-way
+    // uniforms per draw) but builds that slot from the warped picture plus a redraw of the draws that
+    // moved by themselves, instead of replaying every draw. A frame without a replayable slot (late,
+    // or split by a CPU readback) goes out alone, the interpolation's own back-off.
+    ctx.lite = gfx::frame_gen_lite::enabled() && !gfx::frame_gen_lite::held() && ctx.interpolatedFrameCount == 1 &&
+               ctx.replayInterpolatedFrames;
+    if (ctx.lite) {
+      ctx.replayInterpolatedFrames = false;
+    }
   }
   ctx.skipDraw = decide_frameskip(take_frame_copy_novelty(), ctx.interpolationActive);
   ctx.scheduleBaseNanos = g_presentScheduleBaseNanos.load(std::memory_order_acquire);
@@ -2084,6 +2187,9 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx) {
   ctx.snapshotWidth = (std::max)(windowSize.native_fb_width, 1u);
   ctx.snapshotHeight = (std::max)(windowSize.native_fb_height, 1u);
   ctx.logicalFrame = gfx::current_frame();
+  if (const int64_t ns = g_inputSampleNanos.load(std::memory_order_acquire); ns != 0) {
+    ctx.inputSampleAt = PresentClock::time_point{std::chrono::nanoseconds{ns}};
+  }
   ctx.metalfxEnabled = g_metalfxRequested.load();
   // Latched before webgpu::clear_present_source_override() in the producer's
   // next gfx::begin_frame().
@@ -2276,35 +2382,77 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   submitEncodedSlot(encoder);
   }
 
-  // A group that finished encoding past its anchor slides forward by whole display periods, never
-  // per slot. The cursor keeps two groups off one anchor, which bursts then holds for a period.
+  // A group that finished encoding past its anchor slides forward without burst-presenting.
+  // With RE4_PRESENT_DRAIN=1 (default), track the previous group's end (next free vsync), slide in
+  // single-slot steps, and drop one in-between slot on a slid group so the queue drains back to
+  // normal depth within 1-2 frames instead of latching +period behind.
   static PresentClock::time_point s_lastGroupAnchor{};
+  static PresentClock::time_point s_lastGroupEnd{};
   if (ctx.interpolationActive && ctx.scheduleIntervalNanos != 0 && !presentationJobs.empty() &&
       presentationJobs.front().presentAt != PresentClock::time_point{}) {
+    const uint32_t nominalJobCount = ctx.drainSlot ? ctx.drainOriginalJobCount : presentationJobCount;
+    const uint64_t spacingNanos = ctx.scheduleIntervalNanos / nominalJobCount;
+    const std::chrono::nanoseconds spacing{static_cast<int64_t>(spacingNanos)};
     const std::chrono::nanoseconds interval{static_cast<int64_t>(ctx.scheduleIntervalNanos)};
-    auto anchor = presentationJobs.front().presentAt;
+    const auto rawAnchor = presentationJobs.front().presentAt;
+    auto anchor = rawAnchor;
     const auto now = PresentClock::now();
-    if (now > anchor) {
-      const auto behind = std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor);
-      const uint64_t periods =
-          static_cast<uint64_t>(behind.count()) / ctx.scheduleIntervalNanos + 1u;
-      anchor += std::chrono::nanoseconds{static_cast<int64_t>(periods * ctx.scheduleIntervalNanos)};
-    }
-    if (s_lastGroupAnchor != PresentClock::time_point{} && anchor <= s_lastGroupAnchor) {
-      anchor = s_lastGroupAnchor + interval;
-    }
-    const auto shift =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(anchor - presentationJobs.front().presentAt);
-    if (shift.count() > 0) {
-      const uint32_t slidPeriods = static_cast<uint32_t>(
-          (static_cast<uint64_t>(shift.count()) + ctx.scheduleIntervalNanos - 1u) /
-          ctx.scheduleIntervalNanos);
-      for (auto& job : presentationJobs) {
-        job.presentAt += shift;
-        job.slidPeriods = slidPeriods;
+    if (present_drain_enabled()) {
+      if (now > anchor) {
+        const auto behind = std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor);
+        const uint64_t steps = static_cast<uint64_t>(behind.count()) / spacingNanos + 1u;
+        anchor += std::chrono::nanoseconds{static_cast<int64_t>(steps * spacingNanos)};
       }
+      if (s_lastGroupEnd != PresentClock::time_point{} && anchor + spacing / 2 < s_lastGroupEnd) {
+        anchor = s_lastGroupEnd;
+      }
+      const auto shift = std::chrono::duration_cast<std::chrono::nanoseconds>(anchor - rawAnchor);
+      if (shift > spacing / 2 && presentationJobs.size() > 1) {
+        // Drop one in-between slot so this group takes one fewer vsync and drains the lead.
+        presentationJobs.erase(presentationJobs.begin());
+        for (size_t i = 0; i < presentationJobs.size(); ++i) {
+          presentationJobs[i].presentAt = anchor + spacing * static_cast<int64_t>(i);
+        }
+      } else if (shift.count() > 0) {
+        for (auto& job : presentationJobs) {
+          job.presentAt += shift;
+        }
+      }
+      if (shift.count() > 0) {
+        const uint32_t slidPeriods = static_cast<uint32_t>(
+            (static_cast<uint64_t>(shift.count()) + spacingNanos - 1u) / spacingNanos);
+        for (auto& job : presentationJobs) {
+          job.slidPeriods = slidPeriods;
+          job.slidShift = shift;
+        }
+      }
+      s_lastGroupEnd = anchor + spacing * static_cast<int64_t>(presentationJobs.size());
+      s_lastGroupAnchor = anchor;
+    } else {
+      if (now > anchor) {
+        const auto behind = std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor);
+        const uint64_t periods =
+            static_cast<uint64_t>(behind.count()) / ctx.scheduleIntervalNanos + 1u;
+        anchor += std::chrono::nanoseconds{static_cast<int64_t>(periods * ctx.scheduleIntervalNanos)};
+      }
+      if (s_lastGroupAnchor != PresentClock::time_point{} && anchor <= s_lastGroupAnchor) {
+        anchor = s_lastGroupAnchor + interval;
+      }
+      const auto shift =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(anchor - rawAnchor);
+      if (shift.count() > 0) {
+        const uint32_t slidPeriods = static_cast<uint32_t>(
+            (static_cast<uint64_t>(shift.count()) + ctx.scheduleIntervalNanos - 1u) /
+            ctx.scheduleIntervalNanos);
+        for (auto& job : presentationJobs) {
+          job.presentAt += shift;
+          job.slidPeriods = slidPeriods;
+          job.slidShift = shift;
+        }
+      }
+      s_lastGroupAnchor = anchor;
+      s_lastGroupEnd = anchor + interval;
     }
-    s_lastGroupAnchor = anchor;
     // Each slot presents at the same point of its retrace as a native frame (retrace + 6.5 ms), not on
     // the retrace itself. AURORA_INTERP_PRESENT_LEAD=0 keeps the old timing (A/B).
     static const bool s_presentLead = [] {
@@ -2314,9 +2462,8 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       return on;
     }();
     if (s_presentLead) {
-      const uint64_t spacing = ctx.scheduleIntervalNanos / presentationJobCount;
-      const uint64_t offset = (std::min)(kNativePresentOffsetNanos, spacing / 2);
-      const std::chrono::nanoseconds lead{static_cast<int64_t>(spacing - offset)};
+      const uint64_t offset = (std::min)(kNativePresentOffsetNanos, spacingNanos / 2);
+      const std::chrono::nanoseconds lead{static_cast<int64_t>(spacingNanos - offset)};
       for (auto& job : presentationJobs) {
         job.presentLead = lead;
       }
@@ -2325,6 +2472,10 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
     // No schedule (interpolation off, boot/black presents): the grid is gone,
     // so the cursor must not constrain the next scheduled group.
     s_lastGroupAnchor = {};
+    s_lastGroupEnd = {};
+  }
+  for (auto& job : presentationJobs) {
+    job.inputSampleAt = ctx.inputSampleAt;
   }
 
   if (pendingFrameCapture.has_value()) {
@@ -2778,11 +2929,24 @@ void aurora_get_frame_worker_totals(AuroraFrameWorkerTotals* totals) {
 bool aurora_wait_for_frame_worker_for(uint32_t timeoutMicros) {
   return aurora::wait_for_frame_worker_for(std::chrono::microseconds(timeoutMicros));
 }
+void aurora_note_input_sample() {
+  aurora::g_inputSampleNanos.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count(),
+                           std::memory_order_release);
+}
+
 void aurora_set_present_schedule(uint64_t baseNanos, uint64_t intervalNanos) {
   aurora::g_presentScheduleBaseNanos.store(baseNanos, std::memory_order_release);
   aurora::g_presentScheduleIntervalNanos.store(intervalNanos, std::memory_order_release);
 #ifdef AURORA_ENABLE_GX
   aurora::gx::set_frame_interpolation_source_period(intervalNanos);
+#endif
+}
+void aurora_set_present_drain(bool drain) {
+#ifdef AURORA_ENABLE_GX
+  aurora::g_presentDrainRequested.store(drain, std::memory_order_release);
+#else
+  (void)drain;
 #endif
 }
 void aurora_set_frameskip(int mode) {
