@@ -45,6 +45,7 @@ u32 GXEndDisplayList() {
   }
 
   __gx->inDispList = 0;
+  __GXInvalidateVtxState();
 
   return bytesWritten;
 }
@@ -69,6 +70,7 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
   // GX thread: copy the list into the FIFO stream; the GX thread decodes it in order.
   if (aurora::gx::thread::offload()) {
     aurora::gx::fifo::write_data(data, nbytes);
+    __GXInvalidateVtxState();
     aurora::gx::fifo::drain();
     aurora::gx::thread::sync_after(aurora::gx::thread::kSyncAfterDisplayList);
     return;
@@ -77,6 +79,7 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
   // Decode the display list immediately while its borrowed resources are valid.
   aurora::gx::fifo::drain();
   aurora::gx::fifo::process(static_cast<const u8*>(data), nbytes, true);
+  __GXInvalidateVtxState();
 }
 
 void GXCallDisplayListLE(const void* data, u32 nbytes) {
@@ -95,6 +98,7 @@ void GXCallDisplayListLE(const void* data, u32 nbytes) {
     aurora::gx::thread::post([copy = std::move(copy)] {
       aurora::gx::fifo::process(copy.data(), static_cast<u32>(copy.size()), false);
     });
+    __GXInvalidateVtxState();
     return;
   }
 
@@ -103,5 +107,6 @@ void GXCallDisplayListLE(const void* data, u32 nbytes) {
 
   // Process the display list through the command processor (little-endian)
   aurora::gx::fifo::process(static_cast<const u8*>(data), nbytes, false);
+  __GXInvalidateVtxState();
 }
 }

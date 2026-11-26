@@ -13,6 +13,7 @@
 #include <vector>
 #include <filesystem>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string_view>
 #include <utility>
@@ -407,10 +408,59 @@ static std::string tev_op(GXTevOp op, GXTevBias bias, GXTevScale scale, std::str
   }
 }
 
+// Ported from Aurora 4998dcc: avoid provably-redundant tev_overflow_* calls.
+// Set AURORA_TEV_OVERFLOW_ELIDE=0 to emit byte-identical legacy WGSL (A/B testing).
+static bool tev_overflow_elide_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* env = std::getenv("AURORA_TEV_OVERFLOW_ELIDE");
+    return !(env != nullptr && env[0] == '0');
+  }();
+  return enabled;
+}
+
+static bool tev_color_arg_is_normalized(GXTevColorArg arg, const std::array<bool, MaxTevRegs>& colorNormalized,
+                                        const std::array<bool, MaxTevRegs>& alphaNormalized) noexcept {
+  switch (arg) {
+  case GX_CC_CPREV:
+    return colorNormalized[GX_TEVPREV];
+  case GX_CC_APREV:
+    return alphaNormalized[GX_TEVPREV];
+  case GX_CC_C0:
+    return colorNormalized[GX_TEVREG0];
+  case GX_CC_A0:
+    return alphaNormalized[GX_TEVREG0];
+  case GX_CC_C1:
+    return colorNormalized[GX_TEVREG1];
+  case GX_CC_A1:
+    return alphaNormalized[GX_TEVREG1];
+  case GX_CC_C2:
+    return colorNormalized[GX_TEVREG2];
+  case GX_CC_A2:
+    return alphaNormalized[GX_TEVREG2];
+  default:
+    return true;
+  }
+}
+
+static bool tev_alpha_arg_is_normalized(GXTevAlphaArg arg,
+                                        const std::array<bool, MaxTevRegs>& alphaNormalized) noexcept {
+  switch (arg) {
+  case GX_CA_APREV:
+    return alphaNormalized[GX_TEVPREV];
+  case GX_CA_A0:
+    return alphaNormalized[GX_TEVREG0];
+  case GX_CA_A1:
+    return alphaNormalized[GX_TEVREG1];
+  case GX_CA_A2:
+    return alphaNormalized[GX_TEVREG2];
+  default:
+    return true;
+  }
+}
+
 static std::string tev_color_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bool clamp,
                                 std::string_view a, std::string_view b, std::string_view c, std::string_view d) {
-  const auto overflow = [](std::string_view reg) { return fmt::format("tev_overflow_vec3f({})", reg); };
-  std::string expr = tev_op(op, bias, scale, overflow(a), overflow(b), overflow(c), d, "vec3(0)"sv, "vec3f"sv);
+  std::string expr = tev_op(op, bias, scale, a, b, c, d, "vec3(0)"sv, "vec3f"sv);
   return clamp ? fmt::format("clamp({}, vec3f(0.0), vec3f(1.0))", expr)
                : fmt::format("clamp({}, vec3f(-1024.0 / 255.0), vec3f(1023.0 / 255.0))", expr);
 }
@@ -432,16 +482,13 @@ static bool alpha_compare_uses_color_inputs(GXTevOp op) noexcept {
 static std::string tev_alpha_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bool clamp,
                                 std::string_view a, std::string_view b, std::string_view c, std::string_view d,
                                 std::string_view colorA, std::string_view colorB) {
-  const auto scalarOverflow = [](std::string_view reg) { return fmt::format("tev_overflow_f32({})", reg); };
   std::string expr;
   if (alpha_compare_uses_color_inputs(op)) {
-    const auto colorOverflow = [](std::string_view reg) { return fmt::format("tev_overflow_vec3f({})", reg); };
     // GX alpha compares R8/GR16/BGR24 using the color combiner's A/B inputs, while C and D remain the scalar alpha-combiner inputs.
-    expr = tev_op(op, bias, scale, colorOverflow(colorA), colorOverflow(colorB), scalarOverflow(c), d, "0.0"sv,
-                  "f32"sv);
+    expr = tev_op(op, bias, scale, colorA, colorB, c, d, "0.0"sv, "f32"sv);
   } else {
     // The numeric RGB8 op aliases are the alpha combiner's A8 compares and therefore continue to compare scalar alpha A/B inputs here.
-    expr = tev_op(op, bias, scale, scalarOverflow(a), scalarOverflow(b), scalarOverflow(c), d, "0.0"sv, "f32"sv);
+    expr = tev_op(op, bias, scale, a, b, c, d, "0.0"sv, "f32"sv);
   }
   return clamp ? fmt::format("clamp({}, 0.0, 1.0)", expr) : fmt::format("clamp({}, -1024.0 / 255.0, 1023.0 / 255.0)", expr);
 }
@@ -1207,11 +1254,24 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
     return fmt::format("tex{}_fixed_uv", texCoordId);
   };
 
+  const bool elideTevOverflow = tev_overflow_elide_enabled();
   static std::array regName{"prev"sv, "tevreg0"sv, "tevreg1"sv, "tevreg2"sv};
+  std::array<bool, MaxTevRegs> colorNormalized{};
+  std::array<bool, MaxTevRegs> alphaNormalized{};
   for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
     const auto& stage = config.tevStages[idx];
     std::string colorA = color_arg_reg(stage.colorPass.a, idx, config, stage);
     std::string colorB = color_arg_reg(stage.colorPass.b, idx, config, stage);
+    const bool colorANormalized =
+        elideTevOverflow && tev_color_arg_is_normalized(stage.colorPass.a, colorNormalized, alphaNormalized);
+    const bool colorBNormalized =
+        elideTevOverflow && tev_color_arg_is_normalized(stage.colorPass.b, colorNormalized, alphaNormalized);
+    const auto wrap_color_arg = [](std::string_view expr, bool normalized) {
+      if (normalized) {
+        return fmt::format("vec3f({})", expr);
+      }
+      return fmt::format("tev_overflow_vec3f({})", expr);
+    };
     fragmentFn += fmt::format("\n    // TEV stage {}", idx);
     if (alpha_compare_uses_color_inputs(stage.alphaOp.op)) {
       const std::string colorAName = fmt::format("tev_stage{}_color_a", idx);
@@ -1221,32 +1281,45 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
       colorA = colorAName;
       colorB = colorBName;
     }
+    const std::string wrappedColorA = wrap_color_arg(colorA, colorANormalized);
+    const std::string wrappedColorB = wrap_color_arg(colorB, colorBNormalized);
     {
+      const std::string colorC = color_arg_reg(stage.colorPass.c, idx, config, stage);
+      const bool colorCNormalized =
+          elideTevOverflow && tev_color_arg_is_normalized(stage.colorPass.c, colorNormalized, alphaNormalized);
       std::string_view outReg = regName[stage.colorOp.outReg];
       std::string op = tev_color_op(
-          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, stage.colorOp.clamp, colorA, colorB,
-          color_arg_reg(stage.colorPass.c, idx, config, stage), color_arg_reg(stage.colorPass.d, idx, config, stage));
+          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, stage.colorOp.clamp, wrappedColorA, wrappedColorB,
+          wrap_color_arg(colorC, colorCNormalized), color_arg_reg(stage.colorPass.d, idx, config, stage));
       fragmentFn += fmt::format("\n    {0} = vec4f({1}, {0}.a);", outReg, op);
+      colorNormalized[stage.colorOp.outReg] = stage.colorOp.clamp;
     }
     {
+      const auto alpha_arg = [&](GXTevAlphaArg arg) {
+        auto value = alpha_arg_reg(arg, idx, config, stage);
+        if (elideTevOverflow && tev_alpha_arg_is_normalized(arg, alphaNormalized)) {
+          return value;
+        }
+        return fmt::format("tev_overflow_f32({})", value);
+      };
       std::string_view outReg = regName[stage.alphaOp.outReg];
       std::string op = tev_alpha_op(
           stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, stage.alphaOp.clamp,
-          alpha_arg_reg(stage.alphaPass.a, idx, config, stage), alpha_arg_reg(stage.alphaPass.b, idx, config, stage),
-          alpha_arg_reg(stage.alphaPass.c, idx, config, stage), alpha_arg_reg(stage.alphaPass.d, idx, config, stage),
-          colorA, colorB);
+          alpha_arg(stage.alphaPass.a), alpha_arg(stage.alphaPass.b), alpha_arg(stage.alphaPass.c),
+          alpha_arg_reg(stage.alphaPass.d, idx, config, stage), wrappedColorA, wrappedColorB);
       fragmentFn += fmt::format("\n    {0}.a = {1};", outReg, op);
+      alphaNormalized[stage.alphaOp.outReg] = stage.alphaOp.clamp;
     }
   }
 
-  {
-    const auto& lastStage = config.tevStages[config.tevStageCount - 1];
-    if (lastStage.colorOp.outReg != 0) {
-      fragmentFn += fmt::format("\n    prev = vec4f({0}.rgb, prev.a);", regName[lastStage.colorOp.outReg]);
-    }
-    if (lastStage.alphaOp.outReg != 0) {
-      fragmentFn += fmt::format("\n    prev.a = {0}.a;", regName[lastStage.alphaOp.outReg]);
-    }
+  const auto& lastStage = config.tevStages[config.tevStageCount - 1];
+  const bool prevColorNormalized = elideTevOverflow && colorNormalized[lastStage.colorOp.outReg];
+  const bool prevAlphaNormalized = elideTevOverflow && alphaNormalized[lastStage.alphaOp.outReg];
+  if (lastStage.colorOp.outReg != 0) {
+    fragmentFn += fmt::format("\n    prev = vec4f({0}.rgb, prev.a);", regName[lastStage.colorOp.outReg]);
+  }
+  if (lastStage.alphaOp.outReg != 0) {
+    fragmentFn += fmt::format("\n    prev.a = {0}.a;", regName[lastStage.alphaOp.outReg]);
   }
 
   const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;
@@ -1804,7 +1877,13 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
         "var tex{0}_samp: sampler;",
         i, i * 2, i * 2 + 1);
   }
-  fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
+  if (!prevColorNormalized && !prevAlphaNormalized) {
+    fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
+  } else if (!prevColorNormalized) {
+    fragmentFn += "\n    prev = vec4f(tev_overflow_vec3f(prev.rgb), prev.a);";
+  } else if (!prevAlphaNormalized) {
+    fragmentFn += "\n    prev.a = tev_overflow_f32(prev.a);";
+  }
   if (config.alphaCompare) {
     const auto comp0 = alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0);
     const auto comp1 = alpha_compare(config.alphaCompare.comp1, config.alphaCompare.ref1);

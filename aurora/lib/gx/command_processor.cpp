@@ -362,6 +362,15 @@ static inline void mark_pipeline_state_dirty() noexcept {
     }                                                                                                                  \
   } while (0)
 
+// Ported from Aurora ca307d7: accept identity matrix writes to GX_IDENTITY (0x0F0) and GX_PTIDENTITY (0x5F4).
+static bool xf_identity_load_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* env = std::getenv("AURORA_XF_IDENTITY_LOAD");
+    return !(env != nullptr && env[0] == '0');
+  }();
+  return enabled;
+}
+
 static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
   if (addr < 0x78) {
     // Position matrices (0x0000 - 0x0077)
@@ -393,6 +402,15 @@ static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
       flat[i] = read_f32(data + i * 4, bigEndian);
     }
     g_gxState.stateDirty = true;
+    return true;
+  } else if (addr == 0x0F0 && (len == 8 || len == 12) && xf_identity_load_enabled()) {
+    // GX_IDENTITY is synthesized by the shader; identity writes are harmless.
+    for (u32 i = 0; i < len; ++i) {
+      const u32 expected = i % 5 == 0 ? 0x3F800000u : 0u;
+      if (read_u32(data + i * 4, bigEndian) != expected) {
+        return false;
+      }
+    }
     return true;
   } else if (addr >= 0x400 && addr < 0x45A) {
     // Normal matrices (0x400-0x459)
@@ -427,6 +445,15 @@ static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
       flat[startOffset + i] = read_f32(data + i * 4, bigEndian);
     }
     g_gxState.stateDirty = true;
+    return true;
+  } else if (addr == 0x5F4 && len == 12 && xf_identity_load_enabled()) {
+    // GX_PTIDENTITY is synthesized by the shader, like GX_IDENTITY above.
+    for (u32 i = 0; i < len; ++i) {
+      const u32 expected = i % 5 == 0 ? 0x3F800000u : 0u;
+      if (read_u32(data + i * 4, bigEndian) != expected) {
+        return false;
+      }
+    }
     return true;
   } else if (addr >= 0x600 && addr < 0x680) {
     // Lights (0x600-0x67F) - 8 lights, 16 values each

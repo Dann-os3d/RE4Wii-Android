@@ -1125,12 +1125,24 @@ gfx::ClipRect scale_logical_scissor_rect(const gfx::ClipRect& logicalScissor) no
   const float right = logical_to_target_x(static_cast<float>(logicalScissor.x + logicalScissor.width));
   const float bottom = logical_to_target_y(static_cast<float>(logicalScissor.y + logicalScissor.height));
 
-  const auto mappedLeft = std::clamp(static_cast<int32_t>(std::floor(left)), 0, static_cast<int32_t>(targetWidth));
-  const auto mappedTop = std::clamp(static_cast<int32_t>(std::floor(top)), 0, static_cast<int32_t>(targetHeight));
-  const auto mappedRight =
-      std::clamp(static_cast<int32_t>(std::ceil(right)), mappedLeft, static_cast<int32_t>(targetWidth));
-  const auto mappedBottom =
-      std::clamp(static_cast<int32_t>(std::ceil(bottom)), mappedTop, static_cast<int32_t>(targetHeight));
+  // Ported from Aurora 8ac23b5: pixel-center rule matching how the rasterizer fills a viewport-mapped quad.
+  static const bool pixelCenterScissor = [] {
+    const char* env = std::getenv("AURORA_SCISSOR_PIXEL_CENTER");
+    return !(env != nullptr && env[0] == '0');
+  }();
+
+  const auto mappedLeft = std::clamp(
+      static_cast<int32_t>(pixelCenterScissor ? std::ceil(left - 0.5f) : std::floor(left)), 0,
+      static_cast<int32_t>(targetWidth));
+  const auto mappedTop = std::clamp(
+      static_cast<int32_t>(pixelCenterScissor ? std::ceil(top - 0.5f) : std::floor(top)), 0,
+      static_cast<int32_t>(targetHeight));
+  const auto mappedRight = std::clamp(
+      static_cast<int32_t>(pixelCenterScissor ? std::ceil(right - 0.5f) : std::ceil(right)), mappedLeft,
+      static_cast<int32_t>(targetWidth));
+  const auto mappedBottom = std::clamp(
+      static_cast<int32_t>(pixelCenterScissor ? std::ceil(bottom - 0.5f) : std::ceil(bottom)), mappedTop,
+      static_cast<int32_t>(targetHeight));
 
   return {
       .x = mappedLeft,

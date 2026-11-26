@@ -11,6 +11,8 @@
 
 #include "tracy/Tracy.hpp"
 
+extern "C" void __GXInvalidateVtxState();
+
 namespace aurora::gx::fifo {
 static Module Log("aurora::gx::fifo");
 
@@ -26,6 +28,7 @@ uint32_t sDlWritePos = 0;
 
 void init() {
   constexpr uint32_t initialCapacity = 64 * 1024;
+  __GXInvalidateVtxState();
   reset_cp_register_cache();
   free(detail::sBufferData);
   detail::sBufferData = static_cast<uint8_t*>(malloc(initialCapacity));
@@ -129,6 +132,7 @@ void drain() {
 const uint8_t* get_buffer_data() { return detail::sBufferData; }
 uint32_t get_buffer_size() { return detail::sBufferSize; }
 void clear_buffer() {
+  __GXInvalidateVtxState();
   detail::sBufferSize = 0;
 }
 
