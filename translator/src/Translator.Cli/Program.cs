@@ -425,6 +425,9 @@ int RunTranslateRecursive(string[] argsTail)
     var elideStackPreservedFprMask = HasFlag(argsTail, "--elide-stack-preserved-fpr-mask");
     if (elideStackPreservedFprMask)
         Console.WriteLine("[translator] Stack-preserved nonvolatile FPR guard elision enabled (--elide-stack-preserved-fpr-mask).");
+    var disableDirtyWriteback = HasFlag(argsTail, "--no-dirty-writeback");
+    if (disableDirtyWriteback)
+        Console.WriteLine("[translator] Dirty-register writeback disabled (--no-dirty-writeback).");
     var threadsOption = OptionValue(argsTail, "--threads");
     var maxThreads = threadsOption != null ? Math.Max(1, ParseInt(threadsOption)) : Math.Max(1, Environment.ProcessorCount);
     // Discovery batches: cheap front-end-only work items, so the batch is sized
@@ -1134,7 +1137,8 @@ int RunTranslateRecursive(string[] argsTail)
                          ModOverridableCallTargets: modOverridableCallTargets,
                          OmitXerSoInCompare: omitXerSo,
                          SplitCr: splitCr,
-                         ElideStackPreservedFprMask: elideStackPreservedFprMask),
+                         ElideStackPreservedFprMask: elideStackPreservedFprMask,
+                         EnableDirtyWriteback: !disableDirtyWriteback),
                     residentPolicy,
                     address);
             }
@@ -3632,7 +3636,8 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--prune-stale"),
         new("--omit-xer-so"),
         new("--split-cr"),
-        new("--elide-stack-preserved-fpr-mask")
+        new("--elide-stack-preserved-fpr-mask"),
+        new("--no-dirty-writeback")
     }),
     "translate-mod" => (null, new CommandOption[]
     {

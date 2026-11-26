@@ -38,7 +38,9 @@ internal static class CxxLinearCodeGeneratorEmitExtensions
         bool gqrConstantsRequireRuntimeGuard = false,
         bool enableLeafAbiSpillElision = false,
         IReadOnlySet<uint>? modOverridableCallTargets = null,
-        bool enableGpuFifoBurstCoalescing = true) =>
+        bool enableGpuFifoBurstCoalescing = true,
+        bool splitCr = false,
+        bool enableDirtyWriteback = true) =>
         generator.EmitWithFacts(
             entryPoint: entryPoint,
             ssa: ssa,
@@ -63,5 +65,7 @@ internal static class CxxLinearCodeGeneratorEmitExtensions
             gqrConstantsRequireRuntimeGuard: gqrConstantsRequireRuntimeGuard,
             enableLeafAbiSpillElision: enableLeafAbiSpillElision,
             modOverridableCallTargets: modOverridableCallTargets,
-            enableGpuFifoBurstCoalescing: enableGpuFifoBurstCoalescing).Code;
+            enableGpuFifoBurstCoalescing: enableGpuFifoBurstCoalescing,
+            splitCr: splitCr,
+            enableDirtyWriteback: enableDirtyWriteback).Code;
 }

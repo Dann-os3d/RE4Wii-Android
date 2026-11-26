@@ -73,7 +73,8 @@ public sealed record TranslationOptions(
     bool LeafInliningAllowMultiBlockCallees = true,
     bool OmitXerSoInCompare = false,
     bool SplitCr = false,
-    bool ElideStackPreservedFprMask = false)
+    bool ElideStackPreservedFprMask = false,
+    bool EnableDirtyWriteback = true)
 {
     public static TranslationOptions Default { get; } = new();
 }
@@ -773,7 +774,8 @@ public sealed class FunctionTranslator
             sda2DoubleAt: _sda2DoubleAt,
             omitXerSoInCompare: options.OmitXerSoInCompare,
             splitCr: options.SplitCr,
-            elideStackPreservedFprMask: options.ElideStackPreservedFprMask);
+            elideStackPreservedFprMask: options.ElideStackPreservedFprMask,
+            enableDirtyWriteback: options.EnableDirtyWriteback);
     }
 
     private static IrTracePpc CreateTrace(PpcInstruction instruction)

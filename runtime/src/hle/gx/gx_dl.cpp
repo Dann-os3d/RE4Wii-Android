@@ -2,6 +2,7 @@
 #include "gx_stream_common.h"
 #include "gx_cp_decode.h"
 #include "isa/big_endian.h"
+#include "memory_access.h"
 
 #include <chrono>
 #include <cmath>
@@ -1265,6 +1266,34 @@ static void SubmitLytDrawPacket(const uint8_t* packet, uint32_t packetBytes) {
     SyncAppliedVtxStateFromHleReal();
 }
 
+// A span inside one fully mapped 1 MiB page resolves straight from the page bias, the pointer
+// Contains + GuestToHostPtr would give after two table lookups. Ported from WiiCompiled #403.
+static bool GxDlPageBiasEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("RE4_GX_DL_PAGE_BIAS");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    return enabled;
+}
+
+static const uint8_t* ResolveDisplayListArray(uint32_t base, uint32_t span) {
+#if !defined(__APPLE__)
+    if (GxDlPageBiasEnabled() && base != 0 && span != 0) {
+        const uint32_t page = base >> MemoryInline::kPageShift;
+        const uint32_t last = base + span - 1u;
+        if (last >= base && (last >> MemoryInline::kPageShift) == page) {
+            if (const uintptr_t bias = MemoryInline::g_fullPageBias[page]; bias != 0) {
+                return reinterpret_cast<const uint8_t*>((bias - 1u) + base);
+            }
+        }
+    }
+#endif
+    if (!Memory::Contains(base, span)) {
+        return nullptr;
+    }
+    return static_cast<const uint8_t*>(GuestToHostPtr(base, span));
+}
+
 static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX_ATTR>& maxIdx,
                                             const std::array<bool, GX_VA_MAX_ATTR>& sawIdx,
                                             GXVtxFmt vtxfmt,
@@ -1323,11 +1352,7 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
             return env != nullptr ? static_cast<uint32_t>(std::max(0, std::atoi(env))) : 256u;
         }();
         const bool needsPack = arr.stride > 0xffu || (s_gxThread && span <= kSnapshotMaxBytes);
-        if (!Memory::Contains(arr.base, span)) {
-            ok = false;
-            continue;
-        }
-        const uint8_t* hostPtr = static_cast<const uint8_t*>(GuestToHostPtr(arr.base, span));
+        const uint8_t* hostPtr = ResolveDisplayListArray(arr.base, span);
         if (!hostPtr) {
             ok = false;
             continue;
@@ -1471,11 +1496,7 @@ static bool ApplyAuroraIndexedXFArraysForDisplayList(const std::array<uint32_t, 
             continue;
         }
         const uint32_t span = maxXfIdx[attr] * arr.stride + bytes;
-        if (!Memory::Contains(arr.base, span)) {
-            ok = false;
-            continue;
-        }
-        const uint8_t* hostPtr = static_cast<const uint8_t*>(GuestToHostPtr(arr.base, span));
+        const uint8_t* hostPtr = ResolveDisplayListArray(arr.base, span);
         if (!hostPtr) {
             ok = false;
             continue;

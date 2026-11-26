@@ -680,7 +680,9 @@ public class FlagElisionCodeGenTests
 
         Assert.Contains("ctx->cr = (ctx->cr & 0x0FFFFFFFu) | (cr0 << 28);", code, StringComparison.Ordinal);
         Assert.Contains("cr0 = (ctx->cr >> 28) & 0xFu;", code, StringComparison.Ordinal);
-        Assert.Contains("ctx->cr = (ctx->cr & 0x0FFFFF0Fu) | (cr0 << 28) | (cr6 << 4);", code, StringComparison.Ordinal);
+        // With dirty-register writeback enabled, cr0 was reloaded after the call and is clean at return;
+        // only dirty cr6 needs to be published on exit.
+        Assert.Contains("ctx->cr = (ctx->cr & 0xFFFFFF0Fu) | (cr6 << 4);", code, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -400,9 +400,29 @@ public:
     // generated-table binary search alongside it pushed the whole function past
     // the inliner's budget and out-of-lined the probe itself, which is the part
     // every bctrl executes.
+    static bool RawDispatchMemoStatsEnabled() noexcept {
+        static const bool enabled = [] {
+            const char* s = std::getenv("RE4_DISPATCH_STATS");
+            if (s != nullptr && s[0] != '\0') {
+                return s[0] != '0';
+            }
+            const char* prof = std::getenv("RE4_PROFILE");
+            return prof != nullptr && prof[0] != '\0';
+        }();
+        return enabled;
+    }
+
+    static void TakeRawDispatchMemoStats(uint64_t& lookups, uint64_t& misses) noexcept {
+        lookups = rawMemoLookups_.exchange(0, std::memory_order_relaxed);
+        misses = rawMemoMisses_.exchange(0, std::memory_order_relaxed);
+    }
+
     static MKW_PPC_FORCE_INLINE const RawDispatchRecord* FindRawByAddressPtr(uint32_t address) {
         if (!lookupPublished_.load(std::memory_order_acquire)) {
             return nullptr;
+        }
+        if (RawDispatchMemoStatsEnabled()) [[unlikely]] {
+            rawMemoLookups_.fetch_add(1, std::memory_order_relaxed);
         }
 
         auto& cached = IndirectRawDispatchMemo()[
@@ -411,6 +431,9 @@ public:
             return cached.record;
         }
 
+        if (RawDispatchMemoStatsEnabled()) [[unlikely]] {
+            rawMemoMisses_.fetch_add(1, std::memory_order_relaxed);
+        }
         return FindRawByAddressPtrMiss(address, cached);
     }
     // Look up a registered function by host (native) address.
@@ -457,6 +480,8 @@ private:
     // dispatch storage. Header-inlined cache hits are enabled only after that
     // release publication, so a pre-finalization miss can never poison them.
     inline static std::atomic_bool lookupPublished_{false};
+    inline static std::atomic<uint64_t> rawMemoLookups_{0};
+    inline static std::atomic<uint64_t> rawMemoMisses_{0};
     static constexpr size_t kMaxRuntimeRedirects = 4;
     inline static const RawDispatchRecord* runtimeRedirects_[kMaxRuntimeRedirects]{};
     inline static size_t runtimeRedirectCount_ = 0;
