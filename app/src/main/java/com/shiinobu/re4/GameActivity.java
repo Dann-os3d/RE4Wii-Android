@@ -22,6 +22,8 @@ import org.libsdl.app.SDLActivity;
  * The game: SDL's activity running libmain.so (the translated game, its runtime, SDL and Dawn,
  * linked into one library), with the on-screen Classic Controller on top.
  */
+// Adapted from CubeEvil4-Android (https://github.com/Andiweli/CubeEvil4-Android), port/android-decomp/app/src/main/java/com/ast/re4decomp/CoreActivity.java, commit 4e13b97b,
+// GPL-3.0-or-later. Changes: unbuffered joystick dispatch and InputDelay logging wired into SDLActivity.
 public final class GameActivity extends SDLActivity
         implements TouchControlsView.Listener, GyroAim.Listener {
     private static final String TAG = "RE4";
@@ -29,6 +31,7 @@ public final class GameActivity extends SDLActivity
     /** Player 1's on-screen Classic Controller (runtime/src/android/android_bridge.cpp); RE4 reads no remote motion. */
     static native void nativeSetTouchState(int buttons);
     static native void nativeSetTouchSticks(float leftX, float leftY, float rightX, float rightY);
+    static native void nativeSetGyroAim(float x, float y);
     /** A gamepad key of a pad Android lists only as buttons (dispatchKeyEvent): SDL_GamepadButton, 30/31 = L2/R2. */
     static native void nativeButtonsPad(int sdlButton, boolean down, String name);
     static native void nativeTouchLook(float yawDelta, float lookUp, boolean held);
@@ -61,16 +64,51 @@ public final class GameActivity extends SDLActivity
     /** Settings > Display > Camera Distance (1 = the game's view). */
     static native void nativeSetCameraDistance(float distance);
     static native void nativeSetSpeedrunMode(boolean on);
+    static native void nativeSetMouseCameraLocked(boolean locked);
+    static native void nativeSetSpeedrunOverlay(int corner, int sizePercent, int opacityPercent, int shows);
     static native void nativeSetAutoRun(boolean on);
     static native void nativeSetToggleAim(boolean on);
     static native int nativeAimLatched();
-    /** Settings > Controls: gamepad layout, Toggle Run and the mouse (virtual_remote.h). */
+    /** Settings > Controls: gamepad layout and Toggle Run (virtual_remote.h). Keyboard and mouse are F10's. */
     static native void nativeSetStickOptions(boolean swapSticks, boolean invertRightY, int rightAxisX,
             int rightAxisY);
     static native void nativeSetControlOptions(boolean alternate, boolean swapFace, int deadZone, int range,
-            boolean toggleRun, boolean mouseAim, float mouseSensitivity);
-    /** Settings > Controls > Keyboard Keys (keybinds.h SetFromApp; "" = the default layout). */
-    static native void nativeSetKeyboardKeys(String keys);
+            boolean toggleRun);
+    /** Gamepad camera / aim sensitivity (0.25..3.0) and Invert Aim Y (virtual_remote.h). */
+    static native void nativeSetGamepadSensitivity(float camera, float aim, boolean invertAimY);
+    static native void nativeSetGamepadCamera(boolean locked);
+    static native void nativeSetLeftStickAxes(int axisX, int axisY);
+    /** Once: the old Settings > Controls keyboard / mouse rows into Config.toml, where F10 keeps them now. */
+    static native void nativeImportKeyboardMouse(String keys, float keyboardCamera, float keyboardAim,
+            boolean keyboardInvertCameraY, boolean mouseAim, float mouseCamera, float mouseAimSensitivity,
+            boolean mouseInvertCameraY, boolean mouseInvertAimY, boolean mouseCameraLocked);
+    /** The F10 window is up: touches and the mouse go to it. */
+    static native boolean nativeF10Open();
+    /** The tab and sub-tab F10 opens on next (Controls=3: 2 Gamepad, 3 Keyboard & Mouse). */
+    static native void nativeF10Page(int tab, int subTab);
+    /** App-owned F10 options mirror ("k=v|k=v") pushed from Java on every apply. */
+    static native void nativeSetAppOptions(String entries);
+    /** Pending app-owned edits made in F10 ("k=v|k=v") for Java to persist and apply, else null. */
+    static native String nativeTakeAppOptions();
+    /** True once after F10's System > Phone Settings button closed F10 and asked for Android Settings. */
+    static native boolean nativeTakeOpenPhoneSettings();
+    /** Reloads GeckoCodes/RB4E08.ini in native after Android Settings adds, toggles or deletes a custom code. */
+    static native void nativeReloadCustomCheats();
+
+    private static volatile boolean customCheatsBridge = true;
+
+    /** Safe wrapper called by SettingsMenu after editing GeckoCodes/RB4E08.ini while playing. */
+    static void reloadCustomCheats() {
+        if (!customCheatsBridge || SDLActivity.mBrokenLibraries) return;
+        try {
+            nativeReloadCustomCheats();
+        } catch (UnsatisfiedLinkError e) {
+            customCheatsBridge = false;
+            Log.e(TAG, "custom cheats bridge missing from libmain.so", e);
+        }
+    }
+    /** F10's Mouse Aim: the mouse goes to the game rather than pressing the touch controls. */
+    static native boolean nativeMouseAim();
     /** A tap on the picture: answers the quick-time prompt on screen. */
     static native void nativeQteTap();
     /** Knife by Swipe: +1 high, -1 low, 0 straight. */
@@ -131,6 +169,31 @@ public final class GameActivity extends SDLActivity
     static native void nativeSetBattery(int percent, float tempC);
     /** The Back menu: pause the game while it is open (true), carry on (false). */
     static native void nativeSetMenuPause(boolean paused);
+    /** Writes one diagnostic line into the native console.log transcript. */
+    static native void nativeLog(String message);
+    /** Channel-0 WPAD motor state: bits 0..3 = last 4 samples, bits 8..31 = sample counter. */
+    static native int nativeRumbleState();
+
+    private static volatile boolean nativeLogBridge = true;
+    private static volatile boolean rumbleBridge = true;
+
+    /** Logs a line to both Android logcat and the native console.log file. */
+    static void logNative(String message) {
+        Log.i(TAG, message);
+        if (SDLActivity.mBrokenLibraries) return;
+        if (nativeLogBridge) {
+            try {
+                nativeLog(message);
+                return;
+            } catch (UnsatisfiedLinkError e) {
+                nativeLogBridge = false;
+            }
+        }
+        try {
+            org.libsdl.app.SDLSurface.auroraNativeLogSurfaceEvent(message);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
 
     /** How long leaving the app waits for the backup save and the pause, before SDL's own pause. */
     private static final long SUSPEND_WAIT_MS = 1500;
@@ -140,6 +203,21 @@ public final class GameActivity extends SDLActivity
     private AppSettings settings;
     private TouchControlsView touch;
     private GyroAim gyro;
+    private final InputDelay inputDelay = new InputDelay();
+    private final ControllerLog controllerLog = new ControllerLog();
+    private android.hardware.input.InputManager inputManager;
+    private boolean inputListenerRegistered;
+    private boolean unbufferedJoystickRequested;
+    // Game vibration (Item 5): routed via RumbleTarget to controller (API 31+) or phone vibrator.
+    private android.os.Vibrator vibrator;
+    private android.os.VibratorManager padMotors;
+    private boolean phoneAmplitude, padAmplitude, vibrating;
+    private int rumbleTarget = RumbleTarget.TARGET_NONE;
+    private int lastPadId = -1;
+    private int rumbleFrames = -1, rumbleLevel;
+    private long rumbleSeen, rumbleUntil;
+    private String rumbleLogLine = "";
+    private boolean resumed, hasFocus = true;
     /** The touch sticks as the view last sent them, and the gyro's sight tilt added while aiming. */
     private final float[] touchSticks = new float[4];
     private float gyroX, gyroY;
@@ -162,6 +240,36 @@ public final class GameActivity extends SDLActivity
         final int width = Math.round(longSide * (float) lines / shortSide) & ~1;
         mSurface.getHolder().setFixedSize(width, lines);  // the game is landscape (sensorLandscape)
         Log.i(TAG, "display resolution: " + width + "x" + lines + " on a " + longSide + "x" + shortSide + " screen");
+    }
+
+    /**
+     * Android 11+: deliver joystick, mouse and captured relative-mouse motion events right away
+     * instead of batching them until the next display refresh (up to ~17 ms of extra latency).
+     * Called once after the SDL surface view exists.
+     */
+    private void requestUnbufferedJoystick() {
+        if (unbufferedJoystickRequested || Build.VERSION.SDK_INT < 30 || mSurface == null) return;
+        unbufferedJoystickRequested = true;
+        final int sources = android.view.InputDevice.SOURCE_CLASS_JOYSTICK
+                | android.view.InputDevice.SOURCE_CLASS_POINTER
+                | android.view.InputDevice.SOURCE_MOUSE
+                | android.view.InputDevice.SOURCE_MOUSE_RELATIVE;
+        mSurface.requestUnbufferedDispatch(sources);
+        final android.view.View content = getContentView();
+        if (content != null && content != mSurface) {
+            content.requestUnbufferedDispatch(sources);
+        }
+        final android.view.View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.requestUnbufferedDispatch(sources);
+        }
+    }
+
+    private void noteInputDelay(android.view.InputDevice device) {
+        final String label = (device == null ? "?" : "\"" + device.getName() + "\"")
+                + (Build.VERSION.SDK_INT >= 30 ? ", motion unbuffered" : "");
+        final String line = inputDelay.due(android.os.SystemClock.uptimeMillis(), label);
+        if (line != null) logNative(line);
     }
 
     /**
@@ -216,6 +324,8 @@ public final class GameActivity extends SDLActivity
         try {
             final String driverOff = GpuDrivers.checkLastStart(this, settings);
             if (driverOff != null) Toast.makeText(this, driverOff, Toast.LENGTH_LONG).show();
+            final String cheatsOff = GeckoCodes.checkCrashRecovery(this);
+            if (cheatsOff != null) Toast.makeText(this, cheatsOff, Toast.LENGTH_LONG).show();
             GpuDrivers.applyToGame(this, settings);
         } catch (Exception e) {
             notePrepareError(prepareErrors, "gpu drivers", e);
@@ -309,6 +419,8 @@ public final class GameActivity extends SDLActivity
         }
         super.onCreate(savedInstanceState);
         applyDisplayResolution();
+        requestUnbufferedJoystick();
+        allowVirtualKbm = "1".equals(Os.getenv("RE4_KBM_TEST"));
         nativeReady = !SDLActivity.mBrokenLibraries;
         if (nativeReady) {
             nativeSetDeviceName(deviceName());
@@ -324,6 +436,7 @@ public final class GameActivity extends SDLActivity
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         touch = new TouchControlsView(this);
         touch.setListener(this);
+        setUpVibrator();
         applyControlSettings();
         addContentView(touch, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -408,6 +521,7 @@ public final class GameActivity extends SDLActivity
     private void startLayoutEdit() {
         touch.release();
         menuOpen = true;
+        stopRumbleLoop();
         setMenuPause(true);
         layoutEditor.open();
     }
@@ -519,9 +633,65 @@ public final class GameActivity extends SDLActivity
             } else if (now - lastTapScreen > 600) {
                 touch.setMenuMode(false);
             }
+            if (nativeReady) pollF10();
             menuPoll.postDelayed(this, 100);
         }
     };
+
+    private boolean f10Bridge = true;
+    private boolean appOptionsBridge = true;
+    /** Active once a real physical keyboard key or mouse event arrives; a finger touch ends it. */
+    private boolean kbmMode;
+    private boolean kbmNoticeShown;
+    private boolean allowVirtualKbm;
+
+    /** Drains pending app-owned edits from F10 into AppSettings + Config.toml and re-applies live settings. */
+    private void drainF10Options() {
+        if (!nativeReady || !appOptionsBridge) return;
+        final String changes;
+        try {
+            changes = nativeTakeAppOptions();
+        } catch (UnsatisfiedLinkError e) {
+            appOptionsBridge = false;
+            Log.e(TAG, "F10 options bridge missing from libmain.so", e);
+            return;
+        }
+        if (changes == null || changes.isEmpty()) return;
+        settings = new AppSettings(this);
+        if (F10Options.apply(settings, changes)) {
+            try {
+                AppFiles.writeConfig(this, settings);
+            } catch (Exception e) {
+                Log.e(TAG, "could not save Config.toml after F10 edit", e);
+            }
+            applyLiveSettings();
+        }
+    }
+
+    /** F10 up: the touch controls step aside so touches and the mouse reach its window (SDL, ImGui). */
+    private void pollF10() {
+        drainF10Options();
+        if (!f10Bridge) return;
+        try {
+            if (appOptionsBridge && nativeTakeOpenPhoneSettings()) {
+                touch.setOverlayOpen(false);
+                openPhoneMenu();
+                return;
+            }
+            final boolean open = nativeF10Open();
+            touch.setOverlayOpen(open);
+            touch.setMousePassThrough(open || kbmMode || nativeMouseAim());
+        } catch (UnsatisfiedLinkError e) {
+            f10Bridge = false;
+            Log.e(TAG, "F10 bridge missing from libmain.so", e);
+        }
+    }
+
+    /** F10 pressed through SDL, as a keyboard's own (settings_overlay.cpp toggles the window on its key-down). */
+    static void pressF10() {
+        org.libsdl.app.SDLActivity.onNativeKeyDown(android.view.KeyEvent.KEYCODE_F10);
+        org.libsdl.app.SDLActivity.onNativeKeyUp(android.view.KeyEvent.KEYCODE_F10);
+    }
 
     @Override
     public void onTap(float x, float y) {
@@ -554,6 +724,7 @@ public final class GameActivity extends SDLActivity
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (nativeReady) {
             nativeSetBackground(false);  // the game carries on where it stopped
             if (menuOpen) setMenuPause(true);  // ...unless its menu is still open
@@ -567,11 +738,16 @@ public final class GameActivity extends SDLActivity
         menuPoll.removeCallbacks(pollMenu);
         menuPoll.post(pollMenu);
         hideSystemBars();
+        registerInputListener();
         startGyro();
+        startRumbleLoop();
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
+        unregisterInputListener();
+        stopRumbleLoop();
         if (nativeReady) {
             // Before SDL's pause stops the game thread: let the game write its backup Quick Save (in
             // case Android ends the app while it is away) and pause itself. Bounded: a save that takes
@@ -636,10 +812,13 @@ public final class GameActivity extends SDLActivity
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        this.hasFocus = hasFocus;
         if (hasFocus) {
             hideSystemBars();
-        } else if (touch != null) {
-            touch.release();  // a dialog or the shade took the screen: let go of every button
+            startRumbleLoop();
+        } else {
+            stopRumbleLoop();
+            if (touch != null) touch.release();  // a dialog or the shade took the screen: let go of every button
         }
     }
 
@@ -651,18 +830,168 @@ public final class GameActivity extends SDLActivity
     /** SDL takes the Back key as keyboard input before onBackPressed: the Back menu gets it first. */
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
-        if (touch != null && event.getAction() == android.view.KeyEvent.ACTION_DOWN && fromGamepad(event.getSource())) {
+        final int action = event.getAction();
+        final android.view.InputDevice keyDevice = event.getDevice();
+        final boolean gamepadKey = (keyDevice != null ? isPadDevice(keyDevice) : fromGamepad(event.getSource()))
+                || android.view.KeyEvent.isGamepadButton(event.getKeyCode());
+        if (gamepadKey && (action == android.view.KeyEvent.ACTION_DOWN || action == android.view.KeyEvent.ACTION_UP)
+                && event.getRepeatCount() == 0) {
+            if (action == android.view.KeyEvent.ACTION_DOWN) {
+                notePadUsed(event.getDevice());
+                logControllerDevice(event.getDevice());
+                if (!ControllerLog.knownGamepadKey(event.getKeyCode())
+                        && controllerLog.firstKey(event.getDeviceId(), event.getKeyCode())) {
+                    final android.view.InputDevice d = event.getDevice();
+                    logNative("[input] unmapped key "
+                            + android.view.KeyEvent.keyCodeToString(event.getKeyCode())
+                            + " (" + event.getKeyCode() + ", scan=" + event.getScanCode()
+                            + ") on \"" + (d == null ? "?" : d.getName()) + "\"");
+                }
+            }
+            inputDelay.button(event.getEventTime(), android.os.SystemClock.uptimeMillis());
+            noteInputDelay(event.getDevice());
+        }
+        if (touch != null && action == android.view.KeyEvent.ACTION_DOWN && gamepadKey) {
             touch.gamepadUsed();
         }
         if (event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
             if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled()) {
-                onMenu();
+                if (touch != null && touch.overlayOpen()) {
+                    pressF10();  // Back closes F10
+                } else if (kbmMode && nativeReady) {
+                    pressF10();  // KB&M mode: Back opens F10 instead of the phone menu
+                } else {
+                    openPhoneMenu();
+                }
             }
             return true;
         }
         if (buttonsPadKey(event)) return true;
-        if (mouseClickKey(event)) return true;
+        if (mouseClickKey(event)) {
+            if (action == android.view.KeyEvent.ACTION_DOWN && !menuOpen
+                    && (layoutEditor == null || !layoutEditor.isOpen())
+                    && isPhysicalKeyboardOrMouseKey(event)) {
+                enterKbmMode();
+            }
+            return true;
+        }
+        if (action == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
+                && !gamepadKey && !menuOpen && (layoutEditor == null || !layoutEditor.isOpen())
+                && isPhysicalKeyboardOrMouseKey(event)) {
+            enterKbmMode();
+        }
         return super.dispatchKeyEvent(event);
+    }
+
+    /** Switches to KB&M mode: hides touch buttons, routes Back/gear to F10, and shows a notice once per session. */
+    private void enterKbmMode() {
+        if (!kbmMode) {
+            kbmMode = true;
+            if (touch != null) {
+                touch.setKbmMode(true);
+                touch.setMousePassThrough(true);
+            }
+        }
+        if (!kbmNoticeShown) {
+            kbmNoticeShown = true;
+            Toast.makeText(this, Tr.t("Keyboard & mouse detected: press F10 for all settings."),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** A finger touching the screen leaves KB&M mode (touch buttons and phone Back menu come back). */
+    private void exitKbmMode() {
+        if (!kbmMode) return;
+        kbmMode = false;
+        if (touch != null) {
+            touch.setKbmMode(false);
+            if (nativeReady && f10Bridge) {
+                try {
+                    touch.setMousePassThrough(touch.overlayOpen() || nativeMouseAim());
+                } catch (UnsatisfiedLinkError ignored) {
+                    touch.setMousePassThrough(touch.overlayOpen());
+                }
+            }
+        }
+    }
+
+    /** Real physical keyboard key (not IME / virtual / gamepad / phone system key) or real mouse key event. */
+    private boolean isPhysicalKeyboardOrMouseKey(android.view.KeyEvent event) {
+        final int key = event.getKeyCode();
+        if (key == android.view.KeyEvent.KEYCODE_BACK
+                || key == android.view.KeyEvent.KEYCODE_HOME
+                || key == android.view.KeyEvent.KEYCODE_APP_SWITCH
+                || key == android.view.KeyEvent.KEYCODE_MENU
+                || key == android.view.KeyEvent.KEYCODE_POWER
+                || key == android.view.KeyEvent.KEYCODE_SLEEP
+                || key == android.view.KeyEvent.KEYCODE_WAKEUP
+                || key == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                || key == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+                || key == android.view.KeyEvent.KEYCODE_VOLUME_MUTE
+                || key == android.view.KeyEvent.KEYCODE_MUTE
+                || key == android.view.KeyEvent.KEYCODE_CAMERA
+                || key == android.view.KeyEvent.KEYCODE_HEADSETHOOK
+                || key == android.view.KeyEvent.KEYCODE_ASSIST
+                || key == android.view.KeyEvent.KEYCODE_VOICE_ASSIST
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_PLAY
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_STOP
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_REWIND
+                || key == android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                || (event.getFlags() & android.view.KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
+            return false;
+        }
+        final android.view.InputDevice d = event.getDevice();
+        if (d == null) return false;
+        if (d.isVirtual() && !allowVirtualKbm) return false;
+        if (isPadDevice(d) || fromGamepad(d.getSources())) return false;
+        if (event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                || d.supportsSource(android.view.InputDevice.SOURCE_MOUSE)) {
+            return true;
+        }
+        return d.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+    }
+
+    /** Real mouse motion / click / hover event (SOURCE_MOUSE or captured SOURCE_MOUSE_RELATIVE, non-virtual). */
+    private boolean isRealMouseEvent(android.view.MotionEvent event) {
+        if (!event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                && !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE)) {
+            return false;
+        }
+        final android.view.InputDevice d = event.getDevice();
+        return d != null && (!d.isVirtual() || allowVirtualKbm);
+    }
+
+    private static boolean isFingerTouch(android.view.MotionEvent event) {
+        if (event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                || event.isFromSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE)) {
+            return false;
+        }
+        final int idx = event.getActionIndex();
+        final int tool = event.getToolType(idx);
+        return tool == android.view.MotionEvent.TOOL_TYPE_FINGER
+                || tool == android.view.MotionEvent.TOOL_TYPE_STYLUS;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (!menuOpen && (layoutEditor == null || !layoutEditor.isOpen())) {
+            if (isRealMouseEvent(event)) {
+                enterKbmMode();
+            } else if (kbmMode && !(touch != null && touch.overlayOpen())
+                    && event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
+                    && isFingerTouch(event)) {
+                // Gear tap stays in KB&M mode so onMenu() opens F10; any other finger touch restores touch mode.
+                if (touch == null || !touch.isOnMenuGear(event.getX(), event.getY())) {
+                    exitKbmMode();
+                    return true;  // wake-up tap restores touch controls without pressing a button
+                }
+            }
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     /**
@@ -733,15 +1062,56 @@ public final class GameActivity extends SDLActivity
         return true;
     }
 
-    /** Touch Controls Auto: a gamepad's stick moved past half way hides them too. */
+    /** Touch Controls Auto: any controller stick, trigger or hat move hides them too. */
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
-        if (touch != null && fromGamepad(event.getSource()) && event.getAction() == android.view.MotionEvent.ACTION_MOVE
-                && (Math.abs(event.getAxisValue(android.view.MotionEvent.AXIS_X)) > 0.5f
-                        || Math.abs(event.getAxisValue(android.view.MotionEvent.AXIS_Y)) > 0.5f)) {
-            touch.gamepadUsed();
+        if (!menuOpen && (layoutEditor == null || !layoutEditor.isOpen()) && isRealMouseEvent(event)) {
+            enterKbmMode();
+        }
+        if (fromGamepad(event.getSource()) && event.getAction() == android.view.MotionEvent.ACTION_MOVE) {
+            final android.view.InputDevice d = event.getDevice();
+            notePadUsed(d);
+            logControllerDevice(d);
+            noteUnreadAxes(event, d);
+            final long oldest = event.getHistorySize() > 0 ? event.getHistoricalEventTime(0) : event.getEventTime();
+            inputDelay.stick(event.getEventTime(), oldest, android.os.SystemClock.uptimeMillis());
+            noteInputDelay(event.getDevice());
+            if (touch != null && TouchShowRule.moved(
+                    event.getAxisValue(android.view.MotionEvent.AXIS_X),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_Y),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_Z),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_RZ),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_RX),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_RY),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_RTRIGGER),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_BRAKE),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_GAS),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_HAT_X),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_HAT_Y))) {
+                touch.gamepadUsed();
+            }
         }
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    private static boolean hasConnectedGamepad() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            final android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+            if (isPadDevice(d)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * A real controller: gamepad/joystick sources and either stick axes or an external device. Some
+     * phones expose the fingerprint reader as a built-in gamepad with no axes (Redmi "uinput-fpc"),
+     * which must not count as a connected controller.
+     */
+    private static boolean isPadDevice(android.view.InputDevice d) {
+        if (d == null || d.isVirtual() || !fromGamepad(d.getSources())) return false;
+        final int joystick = android.view.InputDevice.SOURCE_JOYSTICK;
+        return (d.getSources() & joystick) == joystick || d.isExternal();
     }
 
     private static boolean fromGamepad(int source) {
@@ -883,6 +1253,7 @@ public final class GameActivity extends SDLActivity
      */
     void restartForSession() {
         runOnUiThread(() -> {
+            drainF10Options();
             final Intent intent = new Intent(this, LauncherActivity.class)
                     .putExtra(LauncherActivity.EXTRA_RESTART_GAME, true)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -893,6 +1264,8 @@ public final class GameActivity extends SDLActivity
 
     @Override
     protected void onDestroy() {
+        unregisterInputListener();
+        stopRumbleLoop();
         if (multicastLock != null && multicastLock.isHeld()) {
             multicastLock.release();
         }
@@ -932,20 +1305,33 @@ public final class GameActivity extends SDLActivity
         }
     }
 
+    private boolean gyroBridge = true;
+
     @Override
     public void onGyroAim(float x, float y) {
         if (x == gyroX && y == gyroY) return;
         gyroX = x;
         gyroY = y;
+        if (!nativeReady) return;
+        if (gyroBridge) {
+            try {
+                nativeSetGyroAim(x, y);
+                return;
+            } catch (UnsatisfiedLinkError e) {
+                gyroBridge = false;
+                Log.w(TAG, "gyro aim bridge missing from libmain.so, falling back to touch sticks");
+            }
+        }
         pushSticks();
     }
 
-    /** The touch sticks, plus the gyro moving the sight while R or L is held on the touch controls. */
+    /** The touch sticks (plus fallback gyro only when nativeSetGyroAim is missing in an older .so). */
     private void pushSticks() {
         if (!nativeReady) return;
         final boolean aim = touch != null && touch.aiming();
-        final float lx = Math.max(-1f, Math.min(1f, touchSticks[0] + (aim ? gyroX : 0f)));
-        float ly = Math.max(-1f, Math.min(1f, touchSticks[1] + (aim ? gyroY : 0f)));
+        final boolean addGyro = !gyroBridge && aim;
+        final float lx = Math.max(-1f, Math.min(1f, touchSticks[0] + (addGyro ? gyroX : 0f)));
+        float ly = Math.max(-1f, Math.min(1f, touchSticks[1] + (addGyro ? gyroY : 0f)));
         try {
             // RE4's Aim option Normal (the default) aims up with the stick up, the way the touch drag,
             // the right touch stick and the gyro give it (+y = up); Reverse is flipped back so the
@@ -971,17 +1357,18 @@ public final class GameActivity extends SDLActivity
     }
 
     private void applyControlSettings() {
-        touch.setControlsVisible(settings.touchControls());
-        touch.setAutoHide(settings.touchShow() == 0);
+        touch.setTouchShowMode(TouchShowRule.fromPrefs(settings.touchControls(), settings.touchShow()));
+        touch.setControllerConnected(hasConnectedGamepad());
+        chooseRumble("settings");
         touch.setKnifeSwipe(settings.knifeSwipe());
-        touch.setMousePassThrough(settings.mouseAim());
         touch.setHaptics(settings.haptics());
         touch.setTouchCamera(settings.touchCamera());
         touch.setSwipeCamera(settings.swipeCamera());
         touch.setStyle(TouchControlsView.STYLE_MODERN);  // one look only, from PR #3
         touch.setInvertCamera(settings.invertCamera());
-        touch.setCameraSensitivity(settings.cameraSensitivity());
-        touch.setAimSensitivity(settings.aimSensitivity());
+        touch.setInvertCameraY(settings.touchInvertCameraY());
+        touch.setCameraSensitivity(settings.touchCameraSensitivity());
+        touch.setAimSensitivity(settings.touchAimSensitivity());
         if (layoutEditor != null && layoutEditor.isOpen()) return;  // the editor holds unsaved changes
         touch.setOpacity(settings.touchOpacity());
         touch.setFixedStick(settings.fixedStick());
@@ -1019,6 +1406,8 @@ public final class GameActivity extends SDLActivity
             nativeSetLaserColor(settings.laserColor());
             nativeSetCameraDistance(settings.cameraDistanceFactor());
             nativeSetSpeedrunMode(settings.speedrunMode());
+            nativeSetSpeedrunOverlay(settings.speedrunCorner(), settings.speedrunSize(), settings.speedrunOpacity(),
+                    settings.speedrunShows());
             nativeSetCrosshair(settings.crosshair(), settings.crosshairSize());
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "laser / camera bridge missing from libmain.so", e);
@@ -1028,22 +1417,38 @@ public final class GameActivity extends SDLActivity
             nativeSetToggleAim(settings.toggleAim());
             try {
                 nativeSetControlOptions(settings.altControls(), settings.swapFace(), settings.stickDeadZone(),
-                        settings.stickRange(), settings.toggleRun(), settings.mouseAim(), settings.mouseSensitivity());
+                        settings.stickRange(), settings.toggleRun());
             } catch (UnsatisfiedLinkError e) {
                 Log.e(TAG, "control options bridge missing from libmain.so", e);
             }
             try {
-                final int[] rightAxes = StickAxes.right(settings.rightStickAxes());
-                nativeSetStickOptions(settings.swapSticks(), settings.invertRightY(), rightAxes[0], rightAxes[1]);
+                nativeSetGamepadSensitivity(settings.gamepadCameraSensitivity(), settings.gamepadAimSensitivity(),
+                        settings.gamepadInvertAimY());
             } catch (UnsatisfiedLinkError e) {
-                Log.e(TAG, "stick options bridge missing from libmain.so", e);
+                Log.e(TAG, "gamepad sensitivity bridge missing from libmain.so", e);
             }
             try {
-                nativeSetKeyboardKeys(KeyboardKeys.forGame(settings.keyboardKeys()));
+                nativeSetGamepadCamera(settings.gamepadCameraLocked());
             } catch (UnsatisfiedLinkError e) {
-                Log.e(TAG, "keyboard keys bridge missing from libmain.so", e);
+                Log.e(TAG, "gamepad camera bridge missing from libmain.so", e);
             }
-            nativeSetAimSensitivity(settings.aimSensitivity());
+            applyStickAxes();
+            // 1.3: the keyboard and mouse rows moved to F10 (Config.toml). The old ones go there once;
+            // values F10 already saved stay. Before, these were sent at every apply and overrode the
+            // keys set in F10, which looked like the mapping resetting after a restart.
+            if (!settings.keyboardMouseMoved()) {
+                try {
+                    nativeImportKeyboardMouse(KeyboardKeys.forGame(settings.keyboardKeys()),
+                            settings.keyboardCameraSensitivity(), settings.keyboardAimSensitivity(),
+                            settings.keyboardInvertCameraY(), settings.mouseAim(), settings.mouseCameraSensitivity(),
+                            settings.mouseAimSensitivity(), settings.mouseInvertCameraY(), settings.mouseInvertAimY(),
+                            settings.mouseCameraLocked());
+                    settings.setKeyboardMouseMoved();
+                } catch (UnsatisfiedLinkError e) {
+                    Log.e(TAG, "keyboard / mouse import bridge missing from libmain.so", e);
+                }
+            }
+            nativeSetAimSensitivity(settings.gamepadAimSensitivity());
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "auto run / aim bridge missing from libmain.so", e);
         }
@@ -1063,6 +1468,14 @@ public final class GameActivity extends SDLActivity
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "live settings bridge missing from libmain.so", e);
         }
+        if (appOptionsBridge) {
+            try {
+                nativeSetAppOptions(F10Options.encode(settings));
+            } catch (UnsatisfiedLinkError e) {
+                appOptionsBridge = false;
+                Log.e(TAG, "F10 options bridge missing from libmain.so", e);
+            }
+        }
     }
 
     /** A change in the in-game settings: everything that applies while playing, at once. */
@@ -1075,7 +1488,282 @@ public final class GameActivity extends SDLActivity
     }
 
     private void startGyro() {
-        if (gyro != null) gyro.start(settings.gyroAim(), settings.gyroSensitivity(), settings.gyroInvertY());
+        if (gyro != null) {
+            gyro.setController(activeGamepad());
+            gyro.start(settings.gyroAim(), settings.gyroSource(), settings.gyroAimSensitivity(),
+                    settings.gyroInvertY(), settings.gyroInvertX());
+        }
+    }
+
+    // --- game vibration (RumbleTarget + ~16 ms poller, adapted from CubeEvil4 CoreActivity) ----
+
+    /** Minimum pulse length (ms) so 3-5 frame gunshots are felt clearly; longer for stronger rumble. */
+    static int rumblePulseMs(int level) {
+        return 150 + 40 * Math.max(1, Math.min(4, level));
+    }
+
+    @SuppressWarnings("deprecation")
+    private void setUpVibrator() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            final android.os.VibratorManager vm =
+                    (android.os.VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+            vibrator = vm == null ? null : vm.getDefaultVibrator();
+        } else {
+            vibrator = (android.os.Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        }
+        if (vibrator != null && !vibrator.hasVibrator()) vibrator = null;
+        phoneAmplitude = vibrator != null && Build.VERSION.SDK_INT >= 26 && vibrator.hasAmplitudeControl();
+        chooseRumble("start");
+    }
+
+    private void applyStickAxes() {
+        if (!nativeReady || settings == null) return;
+        try {
+            final int[] rightAxes = StickAxes.right(settings.rightStickAxes(), activeGamepad());
+            nativeSetStickOptions(settings.swapSticks(), settings.invertRightY(), rightAxes[0], rightAxes[1]);
+            final int[] leftAxes = StickAxes.left(settings.leftStickAxes(), activeGamepad());
+            nativeSetLeftStickAxes(leftAxes[0], leftAxes[1]);
+        } catch (UnsatisfiedLinkError e) {
+            Log.e(TAG, "stick options bridge missing from libmain.so", e);
+        }
+    }
+
+    private void notePadUsed(android.view.InputDevice device) {
+        if (!isPadDevice(device)) return;
+        if (device.getId() == lastPadId) return;
+        lastPadId = device.getId();
+        chooseRumble("controller used");
+        if (gyro != null) gyro.setController(device);
+        applyStickAxes();
+    }
+
+    // --- session-wide hot-plug listener + ControllerLog (Item 8) --------------------------------
+
+    private final android.hardware.input.InputManager.InputDeviceListener inputDeviceListener =
+            new android.hardware.input.InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int deviceId) {
+                    onControllerTopologyChanged(deviceId, "added", false);
+                }
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {
+                    onControllerTopologyChanged(deviceId, "changed", true);
+                }
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                    onControllerTopologyChanged(deviceId, "removed", true);
+                }
+            };
+
+    private void registerInputListener() {
+        if (inputManager == null) {
+            inputManager = (android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE);
+        }
+        if (inputManager != null && !inputListenerRegistered) {
+            inputManager.registerInputDeviceListener(inputDeviceListener, menuPoll);
+            inputListenerRegistered = true;
+        }
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            logControllerDevice(android.view.InputDevice.getDevice(id));
+        }
+    }
+
+    private void unregisterInputListener() {
+        if (inputManager != null && inputListenerRegistered) {
+            inputManager.unregisterInputDeviceListener(inputDeviceListener);
+            inputListenerRegistered = false;
+        }
+    }
+
+    private void onControllerTopologyChanged(int deviceId, String why, boolean forget) {
+        if (forget) controllerLog.forget(deviceId);
+        if ("removed".equals(why) && deviceId == lastPadId) {
+            lastPadId = -1;
+        }
+        final android.view.InputDevice d = "removed".equals(why) ? null : android.view.InputDevice.getDevice(deviceId);
+        if (d != null) logControllerDevice(d);
+        if (touch != null) touch.setControllerConnected(hasConnectedGamepad());
+        final android.view.InputDevice active = activeGamepad();
+        if (gyro != null) gyro.setController(active);
+        chooseRumble("device " + why);
+        applyStickAxes();
+    }
+
+    private void logControllerDevice(android.view.InputDevice device) {
+        if (!isPadDevice(device)) return;
+        if (!controllerLog.firstDevice(device.getId())) return;
+        final int mode = settings != null ? settings.rightStickAxes() : StickAxes.AUTO;
+        logNative(ControllerLog.describeDevice(device, mode));
+    }
+
+    private void noteUnreadAxes(android.view.MotionEvent event, android.view.InputDevice device) {
+        if (device == null || device.isVirtual()) return;
+        for (android.view.InputDevice.MotionRange r : device.getMotionRanges()) {
+            if ((r.getSource() & android.view.InputDevice.SOURCE_CLASS_JOYSTICK) == 0) continue;
+            final int axis = r.getAxis();
+            if (ControllerLog.readAxis(axis)) continue;
+            final float span = r.getMax() - r.getMin();
+            if (!(span > 0f)) continue;
+            final float val = event.getAxisValue(axis);
+            final float mid = (r.getMin() + r.getMax()) * 0.5f;
+            if (Math.abs(val - mid) / (span * 0.5f) > 0.5f && controllerLog.firstAxis(device.getId(), axis)) {
+                logNative(String.format(java.util.Locale.ROOT,
+                        "[input] unread axis %s (%d, val=%.2f) on \"%s\"",
+                        StickAxes.axisName(axis), axis, val, device.getName()));
+            }
+        }
+    }
+
+    private android.view.InputDevice activeGamepad() {
+        if (lastPadId >= 0) {
+            final android.view.InputDevice d = android.view.InputDevice.getDevice(lastPadId);
+            if (isPadDevice(d)) return d;
+        }
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            final android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+            if (isPadDevice(d)) {
+                lastPadId = id;
+                return d;
+            }
+        }
+        return null;
+    }
+
+    private void chooseRumble(String why) {
+        cancelRumble();
+        padMotors = null;
+        padAmplitude = false;
+        final android.view.InputDevice d = activeGamepad();
+        android.os.VibratorManager vm = null;
+        int motors = 0;
+        boolean amplitude = true, external = false;
+        if (Build.VERSION.SDK_INT >= RumbleTarget.PAD_SDK && d != null) {
+            try {
+                vm = d.getVibratorManager();
+                final int[] ids = vm.getVibratorIds();
+                motors = ids.length;
+                for (int id : ids) amplitude &= vm.getVibrator(id).hasAmplitudeControl();
+                external = d.isExternal();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "rumble: controller motors: " + e);
+                motors = 0;
+            }
+        }
+        final int mode = settings != null ? settings.gameVibration() : RumbleTarget.AUTO;
+        rumbleTarget = RumbleTarget.choose(mode, Build.VERSION.SDK_INT, motors > 0, external, vibrator != null);
+        if (rumbleTarget == RumbleTarget.TARGET_PAD) {
+            padMotors = vm;
+            padAmplitude = amplitude;
+        }
+        final String targetDesc = rumbleTarget == RumbleTarget.TARGET_PAD && d != null
+                ? "controller \"" + d.getName() + "\" (" + motors + " motors)"
+                : rumbleTarget == RumbleTarget.TARGET_PHONE ? "phone"
+                : "none";
+        final String line = "[rumble] target=" + targetDesc + " (mode=" + RumbleTarget.modeName(mode) + ")";
+        if (!line.equals(rumbleLogLine)) {
+            rumbleLogLine = line;
+            logNative(line + " [" + why + "]");
+        }
+    }
+
+    private void cancelRumble() {
+        try {
+            if (vibrator != null) vibrator.cancel();
+            if (padMotors != null && Build.VERSION.SDK_INT >= RumbleTarget.PAD_SDK) padMotors.cancel();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "rumble: cancel: " + e);
+        }
+        vibrating = false;
+        rumbleLevel = 0;
+        rumbleUntil = 0;
+    }
+
+    private void startRumbleLoop() {
+        if (!resumed || !hasFocus || menuOpen || (layoutEditor != null && layoutEditor.isOpen())) return;
+        menuPoll.removeCallbacks(rumbleTick);
+        menuPoll.post(rumbleTick);
+    }
+
+    private void stopRumbleLoop() {
+        menuPoll.removeCallbacks(rumbleTick);
+        cancelRumble();
+    }
+
+    private final Runnable rumbleTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!resumed || !hasFocus || menuOpen || (layoutEditor != null && layoutEditor.isOpen())) {
+                cancelRumble();
+                return;
+            }
+            if (nativeReady && rumbleBridge && rumbleTarget != RumbleTarget.TARGET_NONE) {
+                final int r;
+                try {
+                    r = nativeRumbleState();
+                } catch (UnsatisfiedLinkError e) {
+                    rumbleBridge = false;
+                    return;
+                }
+                final long now = android.os.SystemClock.uptimeMillis();
+                final int frames = r >>> 8;
+                if (frames != rumbleFrames) {
+                    rumbleFrames = frames;
+                    rumbleSeen = now;
+                }
+                final int level = now - rumbleSeen < 200 ? Integer.bitCount(r & 0xF) : 0;
+                if (now >= rumbleUntil) {
+                    vibrating = false;
+                    rumbleLevel = 0;
+                }
+                if (level > 0 && (!vibrating || level > rumbleLevel || now >= rumbleUntil - 40)) {
+                    vibrateGame(level);
+                    rumbleLevel = level;
+                    rumbleUntil = now + rumblePulseMs(level);
+                    vibrating = true;
+                }
+            }
+            menuPoll.postDelayed(this, 16);
+        }
+    };
+
+    @SuppressWarnings("deprecation")
+    private void vibrateGame(int level) {
+        final int ms = rumblePulseMs(level);
+        if (rumbleTarget == RumbleTarget.TARGET_PAD && padMotors != null && Build.VERSION.SDK_INT >= RumbleTarget.PAD_SDK) {
+            try {
+                final int strength = padAmplitude ? 230 + 25 * level / 4 : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+                padMotors.vibrate(
+                        android.os.CombinedVibration.createParallel(
+                                android.os.VibrationEffect.createOneShot(ms, strength)),
+                        android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_MEDIA));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "rumble: controller: " + e);
+                padMotors = null;
+                rumbleTarget = RumbleTarget.TARGET_NONE;
+            }
+            return;
+        }
+        if (rumbleTarget != RumbleTarget.TARGET_PHONE || vibrator == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                final int strength = phoneAmplitude ? 230 + 25 * level / 4 : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+                final android.os.VibrationEffect effect = android.os.VibrationEffect.createOneShot(ms, strength);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    vibrator.vibrate(effect,
+                            android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_MEDIA));
+                } else {
+                    vibrator.vibrate(effect, new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_GAME).build());
+                }
+            } else {
+                vibrator.vibrate(ms);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "rumble: phone: " + e);
+            vibrator = null;
+        }
     }
 
     private void hideSystemBars() {
@@ -1094,10 +1782,24 @@ public final class GameActivity extends SDLActivity
             layoutEditor.save();  // Back while editing: keep what was arranged
             return;
         }
+        if (kbmMode && nativeReady) {
+            pressF10();
+            return;
+        }
+        openPhoneMenu();
+    }
+
+    /** Opens the Android Settings pause menu (even while in KB&M mode, e.g. from F10 > System > Phone Settings). */
+    private void openPhoneMenu() {
+        if (layoutEditor != null && layoutEditor.isOpen()) {
+            layoutEditor.save();  // Back while editing: keep what was arranged
+            return;
+        }
         touch.release();
         final boolean inSession = nativeReady && nativeSessionActive();
         // The game stands still while the menu is open (no backup save: it isn't leaving the screen).
         menuOpen = true;
+        stopRumbleLoop();
         setMenuPause(true);
         new PauseMenu(inSession).show();
     }
@@ -1110,6 +1812,8 @@ public final class GameActivity extends SDLActivity
     private final class PauseMenu {
         private final android.app.Dialog dialog;
         private final android.widget.LinearLayout tabs;
+        private final android.widget.LinearLayout subTabs;
+        private final android.view.View subRule;
         private final android.widget.ScrollView rowsScroll;
         private final SettingsMenu menu;
         private final int[] sections = SettingsMenu.gameSections();
@@ -1156,9 +1860,38 @@ public final class GameActivity extends SDLActivity
             window.addView(root, new android.widget.LinearLayout.LayoutParams(
                     android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
+            // Option E: full-height left rail for main tabs, vertical rule, and right column with
+            // full-width sub-tabs (hidden when a section has no groups) above the scrollable rows.
+            final android.widget.LinearLayout body = new android.widget.LinearLayout(a);
+            body.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            root.addView(body, new android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
             tabs = new android.widget.LinearLayout(a);
-            root.addView(tabs, Ui.matchWidth(0));
-            root.addView(Ui.line(a));
+            tabs.setOrientation(android.widget.LinearLayout.VERTICAL);
+            body.addView(tabs, new android.widget.LinearLayout.LayoutParams(
+                    dp(132), android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+
+            final android.view.View vrule = line();
+            final android.widget.LinearLayout.LayoutParams vruleParams = new android.widget.LinearLayout.LayoutParams(
+                    1, android.widget.LinearLayout.LayoutParams.MATCH_PARENT);
+            vruleParams.leftMargin = dp(8);
+            vruleParams.rightMargin = dp(8);
+            body.addView(vrule, vruleParams);
+
+            final android.widget.LinearLayout col = new android.widget.LinearLayout(a);
+            col.setOrientation(android.widget.LinearLayout.VERTICAL);
+            body.addView(col, new android.widget.LinearLayout.LayoutParams(
+                    0, android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
+            subTabs = new android.widget.LinearLayout(a);
+            subTabs.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            subTabs.setVisibility(android.view.View.GONE);
+            col.addView(subTabs, Ui.matchWidth(0));
+
+            subRule = Ui.line(a);
+            subRule.setVisibility(android.view.View.GONE);
+            col.addView(subRule);
 
             final android.widget.LinearLayout rows = new android.widget.LinearLayout(a);
             rows.setOrientation(android.widget.LinearLayout.VERTICAL);
@@ -1168,7 +1901,7 @@ public final class GameActivity extends SDLActivity
             rowsScroll.setScrollBarStyle(android.view.View.SCROLLBARS_OUTSIDE_OVERLAY);
             rowsScroll.setPadding(0, 0, dp(8), 0);
             rowsScroll.addView(rows);
-            root.addView(rowsScroll, new android.widget.LinearLayout.LayoutParams(
+            col.addView(rowsScroll, new android.widget.LinearLayout.LayoutParams(
                     android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
             root.addView(Ui.line(a));
 
@@ -1200,16 +1933,21 @@ public final class GameActivity extends SDLActivity
             root.addView(footer, Ui.matchWidth(dp(2)));
 
             menu = new SettingsMenu(a, rows, true, GameActivity.this::applyLiveSettings);
+            menu.subTabsChanged = this::renderSubTabs;
             menu.pendingChanged = this::showPending;
             showPending();
             menu.systemRows = GameActivity.this::systemRows;
-            // Settings > Mouse and Keyboard > Controller Settings (F10): F10 pressed through SDL, as a
-            // keyboard's own (settings_overlay.cpp toggles the bar on its key-down), once the game runs again.
-            menu.openControllerBar = () -> {
+            // Settings > Controls > Keyboard & Mouse / Controllers (F10): F10 opens on that page once the
+            // game runs again.
+            menu.openF10 = (tab, subTab) -> {
                 close();
                 tabs.postDelayed(() -> {
-                    org.libsdl.app.SDLActivity.onNativeKeyDown(android.view.KeyEvent.KEYCODE_F10);
-                    org.libsdl.app.SDLActivity.onNativeKeyUp(android.view.KeyEvent.KEYCODE_F10);
+                    try {
+                        nativeF10Page(tab, subTab);
+                    } catch (UnsatisfiedLinkError e) {
+                        Log.e(TAG, "F10 page bridge missing from libmain.so", e);
+                    }
+                    pressF10();
                 }, 250);
             };
             // A new language: the window is made again around the same tab (the game stays paused).
@@ -1225,7 +1963,7 @@ public final class GameActivity extends SDLActivity
             final android.widget.FrameLayout backdrop = new android.widget.FrameLayout(a);
             backdrop.setBackgroundColor(android.graphics.Color.argb(166, 0, 0, 0));
             final android.util.DisplayMetrics screen = getResources().getDisplayMetrics();
-            final int width = Math.min(dp(800), Math.round(screen.widthPixels * 0.84f));  // wide enough for eight tabs at full size
+            final int width = Math.min(dp(820), Math.round(screen.widthPixels * 0.88f));
             final int height = Math.round(screen.heightPixels * 0.9f);
             backdrop.addView(window, new android.widget.FrameLayout.LayoutParams(width, height,
                     android.view.Gravity.CENTER));
@@ -1240,6 +1978,35 @@ public final class GameActivity extends SDLActivity
                 w.setLayout(android.view.WindowManager.LayoutParams.MATCH_PARENT,
                         android.view.WindowManager.LayoutParams.MATCH_PARENT);
             }
+            dialog.setOnKeyListener((d, keyCode, event) -> {
+                if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+                if (keyCode == android.view.KeyEvent.KEYCODE_BUTTON_L1) {
+                    stepSection(-1);
+                    return true;
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_BUTTON_R1) {
+                    stepSection(1);
+                    return true;
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_BUTTON_L2) {
+                    if (menu.stepGroup(-1)) rowsScroll.scrollTo(0, 0);
+                    return true;
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_BUTTON_R2) {
+                    if (menu.stepGroup(1)) rowsScroll.scrollTo(0, 0);
+                    return true;
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_BUTTON_X
+                        || keyCode == android.view.KeyEvent.KEYCODE_BUTTON_Y) {
+                    return menu.toggleFocusedInfo(dialog.getCurrentFocus());
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_BUTTON_B
+                        || keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) {
+                    close();
+                    return true;
+                }
+                return false;
+            });
             dialog.setOnShowListener(d -> SystemBars.hide(w));
             dialog.setOnCancelListener(d -> resumeFromMenu());
             dialog.setOnDismissListener(d -> hideSystemBars());
@@ -1251,6 +2018,23 @@ public final class GameActivity extends SDLActivity
         private void close() {
             dialog.dismiss();
             resumeFromMenu();
+        }
+
+        private void stepSection(int delta) {
+            int pos = 0;
+            for (int i = 0; i < sections.length; ++i) {
+                if (sections[i] == menu.section()) {
+                    pos = i;
+                    break;
+                }
+            }
+            for (int step = 1; step <= sections.length; ++step) {
+                final int next = sections[((pos + delta * step) % sections.length + sections.length) % sections.length];
+                if (!SettingsMenu.disabled(next)) {
+                    select(next);
+                    return;
+                }
+            }
         }
 
         /** A footer button: ImGui's, the primary one (Resume) in the brighter blue. */
@@ -1271,7 +2055,45 @@ public final class GameActivity extends SDLActivity
             return params;
         }
 
-        /** The tabs, ImGui buttons sharing the width: the open one in the brighter blue. */
+        /** Full-width sub-tab strip for sections that have groups; hidden for sections without groups. */
+        private void renderSubTabs(java.util.List<String> names, int selected) {
+            subTabs.removeAllViews();
+            if (names.isEmpty()) {
+                subTabs.setVisibility(android.view.View.GONE);
+                subRule.setVisibility(android.view.View.GONE);
+                return;
+            }
+            subTabs.setVisibility(android.view.View.VISIBLE);
+            subRule.setVisibility(android.view.View.VISIBLE);
+            for (int i = 0; i < names.size(); ++i) {
+                final int idx = i;
+                final boolean on = i == selected;
+                final android.widget.TextView tab = Ui.chip(GameActivity.this,
+                        names.get(i).toUpperCase(java.util.Locale.ROOT), on, true, v -> {
+                            menu.selectGroup(idx);
+                            rowsScroll.scrollTo(0, 0);
+                        });
+                tab.setPadding(dp(4), 0, dp(4), 0);
+                tab.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
+                tab.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                if (on) {
+                    // Option E active sub-tab: Frame fill with a 2 dp GrabOn bottom bar.
+                    final android.graphics.drawable.GradientDrawable base = Ui.box(GameActivity.this, Ui.FRAME, 0, 0);
+                    final android.graphics.drawable.GradientDrawable bar = Ui.box(GameActivity.this, Ui.GRAB_ON, 0, 0);
+                    final android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
+                            new android.graphics.drawable.Drawable[] {base, bar});
+                    layers.setLayerGravity(1, android.view.Gravity.BOTTOM | android.view.Gravity.FILL_HORIZONTAL);
+                    layers.setLayerHeight(1, dp(2));
+                    tab.setBackground(layers);
+                }
+                final android.widget.LinearLayout.LayoutParams params = new android.widget.LinearLayout.LayoutParams(
+                        0, dp(28), 1f);
+                if (i > 0) params.leftMargin = dp(2);
+                subTabs.addView(tab, params);
+            }
+        }
+
+        /** Main tabs stacked evenly along the full height of the left rail. */
         private void select(int section) {
             menu.show(section);
             rowsScroll.scrollTo(0, 0);
@@ -1280,20 +2102,13 @@ public final class GameActivity extends SDLActivity
                 final android.widget.TextView tab = Ui.chip(GameActivity.this,
                         SettingsMenu.name(id).toUpperCase(java.util.Locale.ROOT), id == section,
                         !SettingsMenu.disabled(id), v -> select(id));
-                tab.setPadding(dp(2), 0, dp(2), 0);
-                // 11 sp, smaller once laid out when the name is wider than its tab (eight tabs share a row).
-                tab.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
-                tab.post(() -> {
-                    final float room = tab.getWidth() - tab.getPaddingLeft() - tab.getPaddingRight();
-                    float sp = 11;
-                    while (sp > 7 && tab.getPaint().measureText(tab.getText().toString()) > room) {
-                        sp -= 0.5f;
-                        tab.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sp);
-                    }
-                });
+                tab.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
+                tab.setPadding(dp(10), 0, dp(10), 0);
+                tab.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+                tab.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 final android.widget.LinearLayout.LayoutParams params = new android.widget.LinearLayout.LayoutParams(
-                        0, dp(28), 1f);
-                if (tabs.getChildCount() > 0) params.leftMargin = dp(2);
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+                if (tabs.getChildCount() > 0) params.topMargin = dp(2);
                 tabs.addView(tab, params);
             }
         }
@@ -1305,6 +2120,7 @@ public final class GameActivity extends SDLActivity
     private void resumeFromMenu() {
         menuOpen = false;
         setMenuPause(false);
+        startRumbleLoop();
     }
 
     private android.view.View line() {

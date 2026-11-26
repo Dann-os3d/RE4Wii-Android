@@ -38,6 +38,8 @@ bool g_backupWritten = false;    // the game thread's: a Quick Save of ours is o
 Clock::time_point g_saveDeadline;
 std::atomic<uint64_t> g_pausedNs{0};
 std::atomic<bool> g_paused{false};
+void (*g_pausedTick)() = nullptr;  // guarded by g_mutex: RequestPauseWithTick's
+constexpr auto kPausedTickPeriod = std::chrono::milliseconds(16);
 
 bool NandBusy() {
     return false;
@@ -97,11 +99,19 @@ void RequestPause(bool backup) {
     g_pauseRequested.store(true, std::memory_order_release);
 }
 
+void RequestPauseWithTick(void (*tick)()) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_pauseWanted = true;
+    g_pausedTick = tick;
+    g_pauseRequested.store(true, std::memory_order_release);
+}
+
 void RequestResume() {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_pauseWanted = false;
         g_backupWanted = false;
+        g_pausedTick = nullptr;
         g_pauseRequested.store(false, std::memory_order_release);
     }
     g_wake.notify_all();
@@ -187,7 +197,17 @@ uint64_t OnRetrace() {
     g_paused.store(true, std::memory_order_release);
     {
         std::unique_lock<std::mutex> lock(g_mutex);
-        g_wake.wait(lock, [] { return !g_pauseWanted; });
+        while (g_pauseWanted) {
+            if (void (*tick)() = g_pausedTick; tick != nullptr) {
+                // The tick may resume the game itself (F10 pressed again): run it unlocked.
+                lock.unlock();
+                tick();
+                lock.lock();
+                g_wake.wait_for(lock, kPausedTickPeriod, [] { return !g_pauseWanted; });
+            } else {
+                g_wake.wait(lock);
+            }
+        }
     }
     g_paused.store(false, std::memory_order_release);
     const uint64_t pausedNs =

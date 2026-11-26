@@ -70,6 +70,7 @@
 #include "netplay_ui.h"
 #include "netplay_start.h"
 #include "netplay_session.h"
+#include "custom_cheats.h"
 #include "frame_input.h"
 #include "det_clock.h"
 #include "game_folder.h"
@@ -83,6 +84,7 @@
 #include "aurora_events.h"
 #include "display_settings.h"
 #include "graphics_info.h"
+#include "virtual_remote.h"
 #include "wii_remote_input.h"
 #include "discord_presence.h"
 #include "fiber_manager.h"
@@ -800,6 +802,7 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
 
 void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = {},
                        const uint32_t* missingGuestTarget = nullptr) {
+    CustomCheats::OnNativeCrash();
     const std::filesystem::path runDirectory = GetRunCrashDirectory();
     std::string fileName = "crash_";
     fileName.append(reason);
@@ -1245,6 +1248,7 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
     if (s_inCrashHandler.test_and_set()) {
         std::_Exit(EXIT_FAILURE);
     }
+    CustomCheats::OnNativeCrash();
 
     // Report the structured exception with detailed information
     ReportStructuredException(info);
@@ -1347,6 +1351,7 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     if (s_inCrashHandler.test_and_set()) {
         std::_Exit(EXIT_FAILURE);
     }
+    CustomCheats::OnNativeCrash();
 
     ReportUnhandledSignalFault(sig, faultAddress);
 #if defined(__ANDROID__) && defined(__aarch64__)
@@ -1420,6 +1425,7 @@ void AbortSignalHandler(int signum) {
     if (g_abortSignalHandled.test_and_set()) {
         std::_Exit(EXIT_FAILURE);
     }
+    CustomCheats::OnNativeCrash();
 
     // abort() bypasses atexit, so the guest-memory fault summary has to be
     // emitted here too. It is idempotent, so a later AtExitHandler is a no-op.
@@ -1619,6 +1625,7 @@ int RuntimeMain(int argc, char** argv) {
             throw std::invalid_argument("The game runtime does not accept command-line options; use Config.toml through the installed host.");
         }
         RuntimeConfigFile::LogLoadedConfig();
+        CustomCheats::CheckCrashRecoveryAtStartup();
 #if !defined(__ANDROID__)
         RT_LOG(RT_TAG_RUNTIME) << "translation: " << RuntimeConfig::kTranslationModeLabel << std::endl;
 #endif
@@ -1972,6 +1979,9 @@ int RuntimeMain(int argc, char** argv) {
         DisplaySettings::OnFrameBoundary(auroraInfo.windowSize.native_fb_width,
                                          auroraInfo.windowSize.native_fb_height);
         settings_overlay::InitializeRuntimeSettings();
+#if !defined(__ANDROID__)
+        VirtualRemote::LoadDeviceSensitivitiesFromConfig();
+#endif
         static constexpr const char* kAspectNames[] = {"original 4:3", "16:9", "fill"};
         RT_LOG(RT_TAG_CONFIG) << "display aspect=" << kAspectNames[displaySettings.aspect]
                   << " SCGetAspectRatio=" << (configWidescreen ? 1 : 0)

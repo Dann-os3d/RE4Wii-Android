@@ -1,4 +1,5 @@
 #include "netplay/game_layout.h"
+#include "netplay_session.h"
 #include "netplay_lobby.h"
 #include "netplay_ui.h"
 #include "settings_overlay.h"
@@ -11,6 +12,7 @@
 #include "keybinds.h"
 #include "game_graphics_options.h"
 #include "cheats.h"
+#include "custom_cheats.h"
 #include "game_tweaks.h"
 #include "music_attenuation.h"
 #include "runtime_config.h"
@@ -25,6 +27,9 @@
 #include "minimap.h"
 #include "crosshair.h"
 #include "system_stats.h"
+#include "host_suspend.h"
+#include "netplay_start.h"
+#include "virtual_remote.h"
 
 #include <imgui.h>
 #include <SDL3/SDL_events.h>
@@ -37,6 +42,8 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <optional>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -47,9 +54,8 @@
 #include <limits>
 #include <iostream>
 #include <string>
-#include <filesystem>
-#include <fstream>
 #include <iterator>
+#include <unordered_map>
 #include <vector>
 #include <string_view>
 #include <utility>
@@ -64,10 +70,14 @@ double VI_HLE_LockedDisplayPeriodMs();  // vi.cpp
 void VI_HLE_SetOverlayTiming(bool enabled);
 uint32_t VI_HLE_PresentedFramesTotal();
 uint64_t VI_HLE_IdleNanosTotal();
+void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace);
+extern std::atomic_bool g_auroraFrameActive;  // vi.cpp
 
 #include <dolphin/pad.h>
 
 extern "C" void PAD_HLE_SetRumbleEnabled(bool enabled);
+extern "C" void WPAD_HLE_SetRumbleEnabled(bool enabled);
+extern "C" void WPAD_HLE_StopAllMotors();
 #include <dolphin/vi.h>
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
@@ -296,11 +306,31 @@ std::string NativeBindingConfig(uint32_t binding) {
 }
 
 
+void PausedTick();
+void PersistDisplayModeIfChanged();
+std::atomic<bool> g_pausedByF10{false};  // the app's thread reads it too (OverlayHoldsPause)
+
+// Android Settings' "Open" rows: packed (tab << 8) | subTab F10 opens on next (RequestPage), -1 = where it was.
+std::atomic<int> g_requestedPage{-1};
+// The app's old keyboard / mouse settings, moved once into Config.toml on the game thread (HandleEvents).
+std::mutex g_importMutex;
+std::optional<KeyboardMouseImport> g_pendingImport;
+
+// F10 Settings open pauses the game: the game thread then only pumps events and draws the window
+// (PausedTick). Not in network play, whose clock never stops, nor before the game shows.
 void SetTopBarVisible(bool visible) {
     if (g_topBarVisible == visible) {
         return;
     }
     g_topBarVisible = visible;
+    if (visible) VirtualRemote::ReleaseMouse();  // the pointer is needed in the window
+    if (visible && !DetClock::Enabled() && !StartupScreenVisible()) {
+        HostSuspend::RequestPauseWithTick(&PausedTick);
+        g_pausedByF10 = true;
+    } else if (!visible && g_pausedByF10) {
+        g_pausedByF10 = false;
+        HostSuspend::RequestResume();
+    }
 }
 
 void ApplyConfiguredMappings() {
@@ -863,6 +893,7 @@ void DrawRumbleSettings() {
     ImGui::SeparatorText("Vibration");
     if (ImGui::Checkbox("Controller vibration", &g_rumbleEnabled)) {
         PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
+        WPAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
         RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
         if (!g_rumbleEnabled) {
             // Stop whatever is already running: the game will not send another
@@ -871,6 +902,7 @@ void DrawRumbleSettings() {
                 PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD,
             };
             PADControlAllMotors(stopAll.data());
+            WPAD_HLE_StopAllMotors();
         }
     }
     if (ImGui::IsItemHovered()) {
@@ -878,7 +910,7 @@ void DrawRumbleSettings() {
     }
 }
 
-void DrawControllerSettings() {
+void DrawControllerSettings(bool classicKeyboard = true) {
     for (int port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
         const std::string label = "Port " + std::to_string(port + 1);
         ImGui::RadioButton(label.c_str(), &g_controllerPort, port);
@@ -890,7 +922,7 @@ void DrawControllerSettings() {
     ImGui::Separator();
     const uint32_t selectedGamePort = static_cast<uint32_t>(g_controllerPort);
     const bool keyboardOnPort = DrawKeyboardSettings(selectedGamePort);
-    if (selectedGamePort == 0) {
+    if (classicKeyboard && selectedGamePort == 0) {
         DrawClassicKeyboardSettings();
     }
     if (keyboardOnPort) {
@@ -1082,83 +1114,6 @@ void DrawControllerSettings() {
     }
     DrawExpressionSettings();
     DrawRumbleSettings();
-}
-
-void DrawAudioSettings() {
-    ImGui::SetNextItemWidth(220.0f);
-    if (ImGui::SliderInt("Master", &g_audioVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_audioVolumePercent) / 100.0f;
-        AudioBackend::Instance().SetMasterVolume(volume);
-        RuntimeConfigFile::SetAudioVolume(volume);
-    }
-    if (ImGui::SliderInt("Music", &g_musicVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_musicVolumePercent) / 100.0f;
-        MusicAttenuation::SetMusicVolume(volume);
-        RuntimeConfigFile::SetMusicVolume(volume);
-    }
-    if (ImGui::SliderInt("Sound Effects", &g_soundEffectsVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_soundEffectsVolumePercent) / 100.0f;
-        MusicAttenuation::SetSoundEffectsVolume(volume);
-        RuntimeConfigFile::SetSoundEffectsVolume(volume);
-    }
-    if (ImGui::SliderInt("UI", &g_uiVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_uiVolumePercent) / 100.0f;
-        MusicAttenuation::SetUiVolume(volume);
-        RuntimeConfigFile::SetUiVolume(volume);
-    }
-    if (ImGui::SliderInt("Voices", &g_voicesVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_voicesVolumePercent) / 100.0f;
-        MusicAttenuation::SetVoicesVolume(volume);
-        RuntimeConfigFile::SetVoicesVolume(volume);
-    }
-    const float labelColumn = ImGui::GetCursorPosX() + ImGui::CalcItemWidth();
-    if (ImGui::Checkbox("Mute", &g_audioMuted)) {
-        AudioBackend::Instance().SetMuted(g_audioMuted);
-        RuntimeConfigFile::SetAudioMuted(g_audioMuted);
-    }
-    ImGui::SameLine();
-    DrawKeyBinding("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0,
-                   std::max(60.0f, labelColumn - ImGui::GetCursorPosX()));
-    ImGui::Separator();
-    if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
-        // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
-        // before switching, so the change never lands mid-frame.
-        AxDspHle::SetMixWorkerEnabled(g_audioMixWorker);
-        RuntimeConfigFile::SetAudioMixWorker(g_audioMixWorker);
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Runs the AX/DSP voice mix off the game thread. Turn this off if you "
-            "suspect an audio problem; the mix then runs inline as it used to.");
-    }
-    ImGui::Separator();
-    if (ImGui::Checkbox("Mute game music while external media is playing",
-                        &g_attenuateMusicWhenMediaPlays)) {
-        MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
-        RuntimeConfigFile::SetAttenuateMusicWhenMediaPlays(g_attenuateMusicWhenMediaPlays);
-    }
-#if defined(__APPLE__)
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Detects other apps with active audio output on macOS 14.2 or later. "
-            "Apps that keep an output stream running silently may keep game music muted.");
-    }
-#endif
-    if (g_attenuateMusicWhenMediaPlays) {
-        if (MusicAttenuation::IsExternalMediaPlaying()) {
-            ImGui::TextDisabled("External media is playing; game music is muted.");
-        } else if (!MusicAttenuation::IsMediaControlInitializationComplete()) {
-            ImGui::TextDisabled("Checking external audio...");
-        } else if (!MusicAttenuation::IsMediaControlAvailable()) {
-#if defined(__APPLE__)
-            ImGui::TextDisabled("External audio detection unavailable (requires macOS 14.2 or later).");
-#else
-            ImGui::TextDisabled("Media controls are unavailable.");
-#endif
-        } else {
-            ImGui::TextDisabled("No external media is currently playing.");
-        }
-    }
 }
 
 // LAN Play: this PC's addresses for other players, and the devices asked for rooms directly
@@ -1805,303 +1760,25 @@ void DrawFpsOverlay() {
     ImGui::PopStyleVar(3);
 }
 
-// Stage Select's list: the disc's debug/roominfo.dat (Capcom's AREA JUMP table, as StageSelect.java
-// reads it on Android): u32 stage count, a u32 offset per stage, each stage a u32 count and 0x20-byte
-// records (u16 flag, bit 0 = has a position; u16 room; f32 x, y, z, angle; u32 name offset).
-struct RoomPoint {
-    int stage = 0;
-    uint16_t room = 0;
-    uint8_t point = 0;
-    float x = 0, y = 0, z = 0, angle = 0;
-    std::string label;
-};
-
-const std::vector<RoomPoint>& RoomPoints() {
-    static const std::vector<RoomPoint> points = [] {
-        std::vector<RoomPoint> out;
-        const std::filesystem::path root = RuntimeConfigFile::ResolvedDvdRoot();
-        std::ifstream file(root / "files" / "debug" / "roominfo.dat", std::ios::binary);
-        if (!file) file.open(root / "debug" / "roominfo.dat", std::ios::binary);
-        const std::vector<uint8_t> d((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        const auto u32 = [&](size_t o) -> uint32_t {
-            return o + 4 <= d.size() ? (uint32_t(d[o]) << 24) | (uint32_t(d[o + 1]) << 16) | (uint32_t(d[o + 2]) << 8) | d[o + 3] : 0u;
-        };
-        const auto f32 = [&](size_t o) {
-            const uint32_t bits = u32(o);
-            float f;
-            std::memcpy(&f, &bits, sizeof(f));
-            return f;
-        };
-        const uint32_t stages = std::min(u32(0), 64u);
-        for (uint32_t s = 0; s < stages; ++s) {
-            const uint32_t off = u32(4 + 4 * s);
-            if (off == 0 || off >= d.size()) continue;
-            const uint32_t count = std::min(u32(off), 512u);
-            int lastRoom = -1, point = 0;
-            for (uint32_t i = 0; i < count; ++i) {
-                const size_t r = off + 4 + i * 0x20u;
-                if (r + 0x20 > d.size()) break;
-                RoomPoint p;
-                p.stage = static_cast<int>(s);
-                const bool hasPos = (d[r + 1] & 1) != 0;
-                p.room = static_cast<uint16_t>((d[r + 2] << 8) | d[r + 3]);
-                point = p.room == lastRoom ? point + 1 : 0;
-                lastRoom = p.room;
-                p.point = static_cast<uint8_t>(point);
-                if (hasPos) {
-                    p.x = f32(r + 4);
-                    p.y = f32(r + 8);
-                    p.z = f32(r + 12);
-                    p.angle = f32(r + 16);
-                }
-                std::string name;
-                for (uint32_t o = u32(r + 0x14); o != 0 && o < d.size() && d[o] != 0 && name.size() < 40; ++o) {
-                    name += d[o] >= 0x20 && d[o] < 0x7F ? static_cast<char>(d[o]) : '?';
-                }
-                char label[96];
-                std::snprintf(label, sizeof(label), "%03X.%d  %s##%u_%u", p.room, point, name.c_str(), s, i);
-                p.label = label;
-                out.push_back(std::move(p));
-            }
-        }
-        RT_LOGF(RT_TAG_RUNTIME, "stage select: %zu points from roominfo.dat\n", out.size());
-        return out;
-    }();
-    return points;
-}
-
-// Game menu (Windows; on Android these are in the launcher's Settings): Laser Color, Camera Distance,
-// Speedrun Mode and Stage Select, for this session (RE4_LASER_COLOR / RE4_CAMERA_DISTANCE / RE4_SPEEDRUN
-// set them at start).
-void DrawGameMenu() {
-    static const char* const kLasers[] = {"Red (the game's)", "Blue", "Yellow", "Green"};
-    if (ImGui::BeginMenu("Laser Color")) {
-        for (int i = 0; i < 4; ++i) {
-            if (ImGui::MenuItem(kLasers[i], nullptr, GameTweaks::LaserColor() == i)) GameTweaks::SetLaserColor(i);
-        }
-        ImGui::EndMenu();
-    }
-    static const float kDistances[] = {1.0f, 1.5f, 2.0f};
-    static const char* const kDistanceLabels[] = {"Default", "1.5x", "2x"};
-    if (ImGui::BeginMenu("Camera Distance")) {
-        for (int i = 0; i < 3; ++i) {
-            if (ImGui::MenuItem(kDistanceLabels[i], nullptr, GameTweaks::CameraDistance() == kDistances[i])) {
-                GameTweaks::SetCameraDistance(kDistances[i]);
-            }
-        }
-        ImGui::EndMenu();
-    }
-    if (ImGui::MenuItem("Speedrun Mode", nullptr, GameTweaks::SpeedrunMode())) {
-        GameTweaks::SetSpeedrunMode(!GameTweaks::SpeedrunMode());
-    }
-    static bool s_autoRun = false;
-    if (ImGui::MenuItem("Auto Run", nullptr, s_autoRun)) {
-        s_autoRun = !s_autoRun;
-        GameTweaks::SetAutoRun(s_autoRun);
-    }
-    static bool s_toggleAim = false;
-    if (ImGui::MenuItem("Toggle Aim", nullptr, s_toggleAim)) {
-        s_toggleAim = !s_toggleAim;
-        GameTweaks::SetToggleAim(s_toggleAim);
-    }
-}
-
-// F10 > Cheats opens this window: tabs instead of nested menus (General, Play As, Stage Select),
-// in the case screen's colours (dark leather, brass). Everything is off in Speedrun Mode, as on the phone.
-bool g_cheatsWindowOpen = false;
-
-void CheatsSectionTitle(const char* text) {
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(214, 182, 112, 255));
-    ImGui::TextUnformatted(text);
-    ImGui::PopStyleColor();
-    ImGui::Separator();
-}
-
-// A full-width toggle row: the name on the left, ON / OFF on the right.
-bool CheatsToggle(const char* label, bool on, const char* hint = nullptr) {
-    const float width = ImGui::GetContentRegionAvail().x;
-    ImGui::PushID(label);
-    ImGui::PushStyleColor(ImGuiCol_Button, on ? IM_COL32(92, 74, 38, 255) : IM_COL32(38, 34, 28, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? IM_COL32(120, 96, 50, 255) : IM_COL32(58, 52, 42, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(150, 122, 64, 255));
-    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-    const bool clicked = ImGui::Button(label, ImVec2(width, ImGui::GetFrameHeight() * 1.4f));
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor(3);
-    const ImVec2 max = ImGui::GetItemRectMax();
-    const char* state = on ? "ON" : "OFF";
-    const ImVec2 size = ImGui::CalcTextSize(state);
-    ImGui::GetWindowDrawList()->AddText(
-        ImVec2(max.x - size.x - ImGui::GetStyle().FramePadding.x * 2.0f, max.y - (ImGui::GetItemRectSize().y + size.y) * 0.5f),
-        on ? IM_COL32(240, 210, 130, 255) : IM_COL32(130, 124, 112, 255), state);
-    if (hint && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
-    ImGui::PopID();
-    return clicked;
-}
-
-// A wide action button in brass.
-bool CheatsAction(const char* label, bool enabled = true, float width = 0.0f) {
-    ImGui::BeginDisabled(!enabled);
-    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(110, 86, 44, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(140, 110, 58, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(170, 136, 72, 255));
-    const bool clicked = ImGui::Button(label, ImVec2(width, ImGui::GetFrameHeight() * 1.3f));
-    ImGui::PopStyleColor(3);
-    ImGui::EndDisabled();
-    return clicked;
-}
-
-void DrawCheatsGeneralTab() {
-    CheatsSectionTitle("Player");
-    if (CheatsToggle("Infinite Health", Cheats::InfiniteHealth())) Cheats::SetInfiniteHealth(!Cheats::InfiniteHealth());
-    if (CheatsToggle("Infinite Ammo", Cheats::InfiniteAmmo())) Cheats::SetInfiniteAmmo(!Cheats::InfiniteAmmo());
-    if (CheatsToggle("Item Stack 31,999", Cheats::ItemStackOn(), "Every item stacks up to 31,999 in one slot.")) {
-        Cheats::SetItemStack(!Cheats::ItemStackOn());
-    }
-}
-
-void DrawCheatsPlayAsTab() {
-    static const char* const kChars[] = {"Leon", "Ada", "HUNK", "Krauser", "Wesker"};
-    static const int kCharIds[] = {0, 2, 3, 4, 5};
-    CheatsSectionTitle("Character");
-    ImGui::TextDisabled("Picking one restarts the room where you stand.");
-    ImGui::TextDisabled("Everyone shares Leon's case. A switch puts the character's own weapon and ammo");
-    ImGui::TextDisabled("in it once there is room (Ada Punisher, HUNK TMP, Krauser bow, Wesker Killer7).");
-    ImGui::Spacing();
-    const float spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float cardW = (ImGui::GetContentRegionAvail().x - spacing * 4.0f) / 5.0f;
-    const float cardH = ImGui::GetFrameHeight() * 2.6f;
-    for (int i = 0; i < 5; ++i) {
-        const bool current = Cheats::PlayAs() == kCharIds[i];
-        if (i > 0) ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, current ? IM_COL32(130, 102, 52, 255) : IM_COL32(40, 36, 30, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, current ? IM_COL32(150, 120, 62, 255) : IM_COL32(66, 58, 46, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(170, 136, 72, 255));
-        ImGui::PushStyleColor(ImGuiCol_Border, current ? IM_COL32(230, 200, 120, 255) : IM_COL32(80, 70, 54, 255));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, current ? 2.0f : 1.0f);
-        if (ImGui::Button(kChars[i], ImVec2(cardW, cardH)) && !current) Cheats::SetPlayAs(kCharIds[i]);
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor(4);
-    }
-    ImGui::Spacing();
-    CheatsSectionTitle("Replay Cutscene");
-    const std::string last = Cheats::CutsceneReplayName();
-    ImGui::TextDisabled("Puts the story flags back to just before the last cutscene and restarts the room");
-    ImGui::TextDisabled("there; walk on to see it again (also after switching the character).");
-    ImGui::BeginDisabled(last.empty());
-    if (ImGui::Button(last.empty() ? "Replay (no cutscene yet)" : ("Replay " + last).c_str())) {
-        Cheats::RequestCutsceneReplay();
-    }
-    ImGui::EndDisabled();
-}
-
-void DrawCheatsStageTab() {
-    CheatsSectionTitle("Stage Select");
-    const std::vector<RoomPoint>& points = RoomPoints();
-    if (points.empty()) {
-        ImGui::TextDisabled("debug/roominfo.dat could not be read.");
-        return;
-    }
-    ImGui::TextDisabled("Works in a game (not the title). Click a room, then Go.");
-    static int s_stage = -1;
-    static int s_pick = -1;
-    if (s_stage < 0) s_stage = points.front().stage;
-    char label[32];
-    std::snprintf(label, sizeof(label), "Stage %d", s_stage);
-    ImGui::SetNextItemWidth(160.0f);
-    if (ImGui::BeginCombo("##stage", label)) {
-        int last = -1;
-        for (const RoomPoint& p : points) {
-            if (p.stage == last) continue;
-            last = p.stage;
-            std::snprintf(label, sizeof(label), "Stage %d", p.stage);
-            if (ImGui::Selectable(label, p.stage == s_stage)) {
-                s_stage = p.stage;
-                s_pick = -1;
-            }
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    const bool valid = s_pick >= 0 && s_pick < static_cast<int>(points.size()) && points[s_pick].stage == s_stage;
-    if (CheatsAction("Go", valid, 120.0f)) {
-        const RoomPoint& p = points[s_pick];
-        GameTweaks::RequestRoomJump(p.room, p.point, p.x, p.y, p.z, p.angle);
-        g_cheatsWindowOpen = false;
-        SetTopBarVisible(false);
-    }
-    if (ImGui::BeginChild("##rooms", ImVec2(0.0f, 0.0f), true)) {
-        for (int i = 0; i < static_cast<int>(points.size()); ++i) {
-            if (points[i].stage != s_stage) continue;
-            ImGui::PushID(i);
-            if (ImGui::Selectable(points[i].label.c_str(), s_pick == i)) s_pick = i;
-            ImGui::PopID();
-        }
-    }
-    ImGui::EndChild();
-}
-
-void DrawCheatsWindow() {
-    if (!g_cheatsWindowOpen || !g_topBarVisible) return;
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + viewport->Size.y * 0.5f),
-                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(640.0f, viewport->Size.x - 32.0f), std::min(560.0f, viewport->Size.y - 80.0f)),
-                             ImGuiCond_Appearing);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(24, 21, 17, 245));
-    ImGui::PushStyleColor(ImGuiCol_TitleBg, IM_COL32(52, 42, 26, 255));
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, IM_COL32(84, 66, 34, 255));
-    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(150, 128, 82, 200));
-    ImGui::PushStyleColor(ImGuiCol_Tab, IM_COL32(44, 38, 30, 255));
-    ImGui::PushStyleColor(ImGuiCol_TabHovered, IM_COL32(120, 96, 50, 255));
-    ImGui::PushStyleColor(ImGuiCol_TabActive, IM_COL32(96, 76, 40, 255));
-    ImGui::PushStyleColor(ImGuiCol_CheckMark, IM_COL32(240, 210, 130, 255));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(44, 38, 30, 255));
-    ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(96, 76, 40, 255));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(120, 96, 50, 255));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
-    if (ImGui::Begin("Cheats", &g_cheatsWindowOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
-        const bool speedrun = GameTweaks::SpeedrunMode();
-        if (speedrun) ImGui::TextColored(ImVec4(0.9f, 0.6f, 0.4f, 1.0f), "Speedrun Mode is on (Game menu): cheats stay off.");
-        ImGui::TextDisabled("Cheats change your save: back it up first.");
-        ImGui::BeginDisabled(speedrun);
-        if (ImGui::BeginTabBar("##cheatTabs")) {
-            if (ImGui::BeginTabItem("General")) {
-                DrawCheatsGeneralTab();
-                ImGui::EndTabItem();
-            }
-            if (ImGui::BeginTabItem("Play As")) {
-                DrawCheatsPlayAsTab();
-                ImGui::EndTabItem();
-            }
-            if (ImGui::BeginTabItem("Stage Select")) {
-                DrawCheatsStageTab();
-                ImGui::EndTabItem();
-            }
-            ImGui::EndTabBar();
-        }
-        ImGui::EndDisabled();
-    }
-    ImGui::End();
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(11);
-}
-
 // Speedrun Mode (game_tweaks.cpp): IGT / RTA and the chapter with the last split, in the top right.
 void DrawSpeedrunTimer() {
     char top[64], bottom[64];
     if (!GameTweaks::SpeedrunLines(top, sizeof(top), bottom, sizeof(bottom))) {
         return;
     }
+    const GameTweaks::SpeedrunOverlay look = GameTweaks::SpeedrunOverlaySettings();
+    if (top[0] == '\0' && bottom[0] == '\0') {
+        return;
+    }
     const ImGuiIO& io = ImGui::GetIO();
-    const float ui = std::clamp(io.DisplaySize.y * 0.03f / 13.0f, 1.0f, 3.0f);
+    const float ui = std::clamp(io.DisplaySize.y * 0.03f / 13.0f, 1.0f, 3.0f) * (look.sizePercent / 100.0f);
     constexpr float kMargin = 6.0f;
-    const float topY = g_topBarVisible ? ImGui::GetFrameHeight() + kMargin : kMargin;
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - kMargin * ui, topY), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.42f);
+    const bool right = (look.corner & 1) != 0, lower = (look.corner & 2) != 0;
+    const float x = right ? io.DisplaySize.x - kMargin * ui : kMargin * ui;
+    const float y = lower ? io.DisplaySize.y - kMargin * ui
+                          : (g_topBarVisible ? ImGui::GetFrameHeight() + kMargin : kMargin);
+    ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, lower ? 1.0f : 0.0f));
+    ImGui::SetNextWindowBgAlpha(look.opacityPercent / 100.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * ui, 3.0f * ui));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * ui);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -2110,11 +1787,16 @@ void DrawSpeedrunTimer() {
                                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |
                                         ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::Begin("Speedrun Timer", nullptr, kFlags)) {
-        UseOverlayFont(OverlayTextFont(), 13.0f * ui);
-        BoldText(ImVec4(0.95f, 0.96f, 0.98f, 1.0f), top);
-        UseOverlayFont(OverlayTextFont(), 13.0f * ui * 0.85f);
-        BoldText(ImVec4(1.0f, 0.82f, 0.38f, 1.0f), bottom);
-        PopOverlayFonts();
+        if (top[0] != '\0') {
+            UseOverlayFont(OverlayTextFont(), 13.0f * ui);
+            BoldText(ImVec4(0.95f, 0.96f, 0.98f, 1.0f), top);
+            PopOverlayFonts();
+        }
+        if (bottom[0] != '\0') {
+            UseOverlayFont(OverlayTextFont(), 13.0f * ui * 0.85f);
+            BoldText(ImVec4(1.0f, 0.82f, 0.38f, 1.0f), bottom);
+            PopOverlayFonts();
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
@@ -2324,129 +2006,1555 @@ void DrawExitPrompt() {
     ImGui::EndPopup();
 }
 
+// ---------------------------------------------------------------------------------------------------
+// F10 Settings: one window with the Android Settings menu's tabs, sub-tabs and rows (name | control | i),
+// in its colors (app Ui.java: Dear ImGui StyleColorsDark). Rows only F10 has carry an "F10" tag, rows only
+// on the desktop a "PC" tag, and settings the game reads at start a "Restart" tag. While it is open the
+// game is paused (HostSuspend, with a tick that keeps this window drawn).
+
+// The Android app's Settings rows that the desktop keeps in Config.toml [game] (on Android the app's
+// preferences hold them and GameActivity applies them).
+struct GameOptionDefault {
+    const char* key;
+    double value;
+};
+constexpr GameOptionDefault kGameOptionDefaults[] = {
+    {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
+    {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
+    {"speedrun_shows", 31},   {"brightness", 0},          {"minimap", 0},           {"minimap_markers", 11},
+    {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
+    {"minimap_opacity", 80},  {"disable_fog", 0},         {"draw_distance", 0},     {"frameskip", 0},
+    {"picture_hold", 0},      {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
+    {"toggle_run", 0},        {"alt_controls", 0},        {"stick_dead_zone", 0},   {"stick_range", 100},
+    {"gamepad_camera_sensitivity", 1}, {"gamepad_aim_sensitivity", 1}, {"gamepad_invert_aim_y", 0}, {"gamepad_camera_locked", 0},
+    {"invert_right_y", 0},    {"swap_sticks", 0},         {"keyboard_camera_sensitivity", 1},
+    {"keyboard_aim_sensitivity", 1}, {"keyboard_invert_camera_y", 0}, {"mouse_aim", 1},
+    {"mouse_camera_sensitivity", 1}, {"mouse_aim_sensitivity", 1}, {"mouse_invert_camera_y", 0},
+    {"mouse_invert_aim_y", 0}, {"mouse_camera_locked", 0}, {"cheat_unlock_all", 0},
+    {"cheat_infinite_health", 0}, {"cheat_infinite_ammo", 0}, {"cheat_special_weapons", 0},
+    {"cheat_max_money", 0},   {"cheat_auto_aim", 0},      {"cheat_auto_qte", 0},    {"cheat_item_stack", 0},
+    {"cheat_play_as", 0},     {"cheat_biggest_case", 0},  {"cheat_one_shot", 0},    {"cheat_steady_aim", 0},
+};
+
+double GameOptionDefaultFor(std::string_view key) {
+    for (const auto& option : kGameOptionDefaults) {
+        if (key == option.key) return option.value;
+    }
+    return 0.0;
+}
+
+// Cheats are applied from [game] only once one is set there, so the RE4_* test switches still work.
+bool g_cheatsFromConfig = false;
+int g_startTextureFilter = 0;
+
+#if defined(__ANDROID__)
+// Android: AppSettings (SharedPreferences) owns every option except keyboard / mouse (which F10 owns
+// in Config.toml). F10 reads the mirror Java sends at every applyNativeSettings and queues edits back
+// so Java writes them to SharedPreferences and applies them (one source of truth, no drift).
+std::mutex g_appOptionsMutex;
+std::unordered_map<std::string, double> g_appOptions;
+std::unordered_map<std::string, double> g_pendingAppOptions;
+bool g_startTextureFilterSet = false;
+int g_startSixtyFpsMode = 0;
+bool g_startSixtyFpsModeSet = false;
+std::atomic<bool> g_openPhoneSettings{false};
+
+bool IsF10OwnedOnAndroid(std::string_view key) {
+    return key.rfind("keyboard_", 0) == 0 || key.rfind("mouse_", 0) == 0;
+}
+
+void QueueAppOption(std::string_view key, double value) {
+    std::lock_guard<std::mutex> lock(g_appOptionsMutex);
+    const std::string name(key);
+    g_appOptions[name] = value;
+    g_pendingAppOptions[name] = value;
+}
+
+double MirrorOpt(const char* key, double fallback) {
+    std::lock_guard<std::mutex> lock(g_appOptionsMutex);
+    const auto it = g_appOptions.find(key);
+    return it != g_appOptions.end() ? it->second : fallback;
+}
+#endif
+
+double Opt(const char* key) {
+#if defined(__ANDROID__)
+    if (!IsF10OwnedOnAndroid(key)) {
+        return MirrorOpt(key, GameOptionDefaultFor(key));
+    }
+#endif
+    return RuntimeConfigFile::GameValue(key, GameOptionDefaultFor(key));
+}
+int OptI(const char* key) {
+    return static_cast<int>(std::lround(Opt(key)));
+}
+bool OptB(const char* key) {
+    return OptI(key) != 0;
+}
+
+// Applies the options whose key starts with `changed` (all when empty). On Android only the keyboard
+// and mouse ones: F10 owns those there too, the app's preferences hold the rest.
+void ApplyGameOptions(std::string_view changed = {}) {
+    const auto want = [&](std::string_view prefix) { return changed.empty() || changed.substr(0, prefix.size()) == prefix; };
+    if (want("keyboard")) {
+        VirtualRemote::SetKeyboardSensitivity(static_cast<float>(Opt("keyboard_camera_sensitivity")),
+                                              static_cast<float>(Opt("keyboard_aim_sensitivity")),
+                                              OptB("keyboard_invert_camera_y"));
+    }
+    if (want("mouse")) {
+        VirtualRemote::SetMouseAim(OptB("mouse_aim"), static_cast<float>(Opt("mouse_aim_sensitivity")));
+        VirtualRemote::SetMouseSensitivity(static_cast<float>(Opt("mouse_camera_sensitivity")),
+                                           static_cast<float>(Opt("mouse_aim_sensitivity")),
+                                           OptB("mouse_invert_camera_y"), OptB("mouse_invert_aim_y"));
+        VirtualRemote::SetMouseCameraLocked(OptB("mouse_camera_locked"));
+    }
+#if !defined(__ANDROID__)
+    if (want("laser")) GameTweaks::SetLaserColor(OptI("laser_color"));
+    if (want("crosshair")) Crosshair::Configure(OptI("crosshair"), OptI("crosshair_size"));
+    if (want("camera")) {
+        static constexpr float kDistances[] = {1.0f, 1.5f, 2.0f};
+        GameTweaks::SetCameraDistance(kDistances[std::clamp(OptI("camera_distance"), 0, 2)]);
+    }
+    if (want("speedrun")) {
+        GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
+        GameTweaks::SpeedrunOverlay overlay;
+        overlay.corner = OptI("speedrun_corner");
+        overlay.sizePercent = OptI("speedrun_size");
+        overlay.opacityPercent = OptI("speedrun_opacity");
+        overlay.shows = static_cast<uint32_t>(OptI("speedrun_shows"));
+        GameTweaks::SetSpeedrunOverlay(overlay);
+    }
+    if (want("brightness")) GameTweaks::SetBrightness(OptI("brightness"));
+    if (want("minimap")) {
+        const int markers = OptI("minimap_markers") & 15;
+        const uint32_t flags = (OptB("minimap") ? 1u : 0u) | ((markers & 1) ? 2u : 0u) | ((markers & 2) ? 4u : 0u) |
+                               ((markers & 4) ? 8u : 0u) | (OptI("minimap_orientation") == 1 ? 16u : 0u) |
+                               ((markers & 8) ? 32u : 0u);
+        Minimap::Configure(flags, OptI("minimap_size"), OptI("minimap_corner"), OptI("minimap_zoom"),
+                           OptI("minimap_opacity"));
+    }
+    if (want("disable_fog")) aurora_set_disable_fog(OptB("disable_fog"));
+    if (want("draw_distance")) {
+        static constexpr float kScales[] = {1.0f, 0.75f, 0.5f};
+        GameTweaks::SetDrawDistance(kScales[std::clamp(OptI("draw_distance"), 0, 2)]);
+    }
+    if (want("frameskip")) aurora_set_frameskip(std::clamp(OptI("frameskip"), 0, 2));
+    if (want("picture_hold")) aurora_set_picture_hold(OptB("picture_hold"));
+    if (want("auto_run")) GameTweaks::SetAutoRun(OptB("auto_run"));
+    if (want("toggle_aim")) GameTweaks::SetToggleAim(OptB("toggle_aim"));
+    if (want("toggle_run")) VirtualRemote::SetToggleRun(OptB("toggle_run"));
+    if (want("alt_controls") || want("stick")) {
+        VirtualRemote::SetPadOptions(OptB("alt_controls"), false, OptI("stick_dead_zone"), OptI("stick_range"));
+    }
+    // Per-device camera / aim sensitivity (GameValues migrates the old aim_sensitivity / mouse_sensitivity).
+    if (want("gamepad")) {
+        VirtualRemote::SetGamepadSensitivity(static_cast<float>(Opt("gamepad_camera_sensitivity")),
+                                             static_cast<float>(Opt("gamepad_aim_sensitivity")),
+                                             OptB("gamepad_invert_aim_y"));
+    }
+    if (want("gamepad_camera_locked")) VirtualRemote::SetGamepadCameraLocked(OptB("gamepad_camera_locked"));
+    if (want("swap_sticks") || want("invert_right_y")) {
+        VirtualRemote::SetStickOptions(OptB("swap_sticks"), OptB("invert_right_y"), -1, -1);
+    }
+    if (want("cheat") && (g_cheatsFromConfig || !changed.empty())) {
+        g_cheatsFromConfig = true;
+        Cheats::SetFromLauncher(OptB("cheat_unlock_all"), OptB("cheat_infinite_health"), OptB("cheat_infinite_ammo"),
+                                OptB("cheat_special_weapons"), OptB("cheat_max_money"), OptB("cheat_auto_aim"),
+                                OptB("cheat_auto_qte"), OptB("cheat_item_stack"), OptI("cheat_play_as"),
+                                OptB("cheat_biggest_case"), OptB("cheat_one_shot"), OptB("cheat_steady_aim"));
+    }
+#endif
+}
+
+void SetOpt(const char* key, double value) {
+#if defined(__ANDROID__)
+    if (!IsF10OwnedOnAndroid(key)) {
+        QueueAppOption(key, value);
+        return;
+    }
+#endif
+    RuntimeConfigFile::SetGameValue(key, value);
+    ApplyGameOptions(key);
+}
+
+namespace f10 {
+constexpr ImU32 kAccent = IM_COL32(51, 105, 173, 255);    // #3369AD TabActive
+constexpr ImU32 kAccentHi = IM_COL32(66, 150, 250, 255);  // #4296FA
+constexpr ImU32 kFrame = IM_COL32(29, 47, 72, 255);       // #1D2F48 FrameBg
+constexpr ImU32 kTitle = IM_COL32(41, 74, 122, 255);      // #294A7A TitleBgActive
+constexpr ImU32 kBorder = IM_COL32(74, 74, 85, 255);
+constexpr ImU32 kMuted = IM_COL32(128, 128, 128, 255);
+constexpr ImU32 kSecondary = IM_COL32(200, 200, 200, 255);
+constexpr ImU32 kPending = IM_COL32(245, 185, 66, 255);  // amber: waits for Restart
+constexpr ImU32 kPcTag = IM_COL32(120, 165, 225, 255);
+constexpr ImU32 kRail = IM_COL32(20, 20, 20, 255);
+
+enum : unsigned { kTagF10 = 1u, kTagPc = 2u, kTagRestart = 4u };
+
+// Sizes follow the font (Roboto, as in the app), which follows the window's height.
+float Scale() {
+    return ImGui::GetFontSize() / 18.0f;
+}
+
+ImVec4 Color(ImU32 color) {
+    return ImGui::ColorConvertU32ToFloat4(color);
+}
+
+struct Row {
+    float x0 = 0.0f;
+    float width = 0.0f;
+    float control = 0.0f;
+    ImGuiID id = 0;
+};
+Row g_row;
+ImGuiID g_openHelp = 0;
+int g_tab = 0;
+std::array<int, 16> g_subTab{};
+
+void Chip(const char* text, ImU32 color, bool filled) {
+    ImGui::SameLine(0.0f, 6.0f * Scale());
+    const ImVec2 size = ImGui::CalcTextSize(text);
+    const float frame = ImGui::GetFrameHeight();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float padX = 4.0f * Scale();
+    const float boxH = size.y + 2.0f;
+    const ImVec2 a(p.x, p.y + (frame - boxH) * 0.5f);
+    const ImVec2 b(p.x + size.x + padX * 2.0f, a.y + boxH);
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    if (filled) {
+        list->AddRectFilled(a, b, color, 3.0f);
+    } else {
+        list->AddRect(a, b, color, 3.0f);
+    }
+    list->AddText(ImVec2(a.x + padX, a.y + 1.0f), filled ? IM_COL32_WHITE : color, text);
+    ImGui::Dummy(ImVec2(b.x - a.x, frame));
+}
+
+// The name and its tags on the left; the cursor ends at the control column, whose width it returns.
+float RowBegin(const char* name, unsigned tags = 0) {
+    ImGui::PushID(name);
+    g_row.id = ImGui::GetID("##row");
+    g_row.x0 = ImGui::GetCursorPosX();
+    g_row.width = ImGui::GetContentRegionAvail().x;
+    g_row.control = std::min(330.0f * Scale(), g_row.width * 0.5f);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(name);
+    if (tags & kTagF10) Chip("F10", kAccent, true);
+    if (tags & kTagPc) Chip("PC", kPcTag, false);
+    if (tags & kTagRestart) Chip("Restart", kPending, false);
+    const float info = ImGui::GetFrameHeight();
+    ImGui::SameLine(g_row.x0 + g_row.width - info - ImGui::GetStyle().ItemSpacing.x - g_row.control);
+    return g_row.control;
+}
+
+bool InfoButton(bool open) {
+    const float d = ImGui::GetFrameHeight();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton("##info", ImVec2(d, d));
+    const ImU32 color = open || ImGui::IsItemHovered() ? kAccentHi : kMuted;
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    const ImVec2 center(p.x + d * 0.5f, p.y + d * 0.5f);
+    list->AddCircle(center, d * 0.36f, color, 0, 1.5f);
+    const ImVec2 size = ImGui::CalcTextSize("i");
+    list->AddText(ImVec2(center.x - size.x * 0.5f, center.y - size.y * 0.5f), color, "i");
+    return clicked;
+}
+
+// The `i` slot is always there (empty without help), so every control column lines up.
+void RowEnd(const char* help = nullptr) {
+    const float info = ImGui::GetFrameHeight();
+    ImGui::SameLine(g_row.x0 + g_row.width - info);
+    if (help != nullptr) {
+        const bool open = g_openHelp == g_row.id;
+        if (InfoButton(open)) g_openHelp = open ? 0 : g_row.id;
+    } else {
+        ImGui::Dummy(ImVec2(info, info));
+    }
+    if (help != nullptr && g_openHelp == g_row.id) {
+        ImGui::PushStyleColor(ImGuiCol_Text, Color(kSecondary));
+        ImGui::PushTextWrapPos(g_row.x0 + g_row.width);
+        ImGui::TextUnformatted(help);
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    }
+    ImGui::PopID();
+}
+
+void Group(const char* title) {
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, Color(kAccentHi));
+    ImGui::SeparatorText(title);
+    ImGui::PopStyleColor();
+}
+
+void ButtonColors(bool on) {
+    ImGui::PushStyleColor(ImGuiCol_Button, on ? kAccent : kFrame);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? kAccentHi : kTitle);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentHi);
+}
+
+// One choice of several, as buttons side by side.
+bool Stepper(const char* const* labels, int count, int& value, float width);
+
+// Each button as wide as its label plus an equal share of the rest; labels that do not fit side by side
+// become a stepper instead of being cut off.
+bool Segments(const char* const* labels, int count, int& value, float width) {
+    bool changed = false;
+    const float gap = 2.0f * Scale();
+    const float pad = ImGui::GetStyle().FramePadding.x * 2.0f;
+    float natural = gap * static_cast<float>(count - 1);
+    for (int i = 0; i < count; ++i) natural += ImGui::CalcTextSize(labels[i]).x + pad;
+    if (natural > width) return Stepper(labels, count, value, width);
+    const float extra = (width - natural) / static_cast<float>(count);
+    for (int i = 0; i < count; ++i) {
+        if (i != 0) ImGui::SameLine(0.0f, gap);
+        const bool on = value == i;
+        ButtonColors(on);
+        ImGui::PushID(i);
+        if (ImGui::Button(labels[i], ImVec2(ImGui::CalcTextSize(labels[i]).x + pad + extra, 0.0f)) && !on) {
+            value = i;
+            changed = true;
+        }
+        ImGui::PopID();
+        ImGui::PopStyleColor(3);
+    }
+    return changed;
+}
+
+// Several on/off choices as buttons that flow onto more lines inside the control column (a bit mask).
+bool Flags(const char* const* labels, int count, int& bits, float width) {
+    bool changed = false;
+    const float gap = 2.0f * Scale();
+    const float pad = ImGui::GetStyle().FramePadding.x * 2.0f;
+    const float startX = ImGui::GetCursorPosX();
+    float lineUsed = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        const float w = ImGui::CalcTextSize(labels[i]).x + pad;
+        if (i != 0) {
+            if (lineUsed + gap + w <= width) {
+                ImGui::SameLine(0.0f, gap);
+                lineUsed += gap;
+            } else {
+                ImGui::SetCursorPosX(startX);
+                lineUsed = 0.0f;
+            }
+        }
+        lineUsed += w;
+        const bool on = (bits & (1 << i)) != 0;
+        ButtonColors(on);
+        ImGui::PushID(i);
+        if (ImGui::Button(labels[i], ImVec2(w, 0.0f))) {
+            bits ^= 1 << i;
+            changed = true;
+        }
+        ImGui::PopID();
+        ImGui::PopStyleColor(3);
+    }
+    return changed;
+}
+
+bool Switch(bool& on, float width) {
+    const float h = ImGui::GetFrameHeight();
+    const float w = h * 1.9f;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + width - w);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton("##switch", ImVec2(w, h));
+    if (clicked) on = !on;
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    const float r = h * 0.5f;
+    list->AddRectFilled(p, ImVec2(p.x + w, p.y + h), on ? kAccent : kFrame, r);
+    list->AddRect(p, ImVec2(p.x + w, p.y + h), on || hovered ? kAccentHi : kBorder, r);
+    list->AddCircleFilled(ImVec2(on ? p.x + w - r : p.x + r, p.y + r), r - 4.0f, on ? IM_COL32_WHITE : kMuted);
+    return clicked;
+}
+
+// A long list: < value >.
+bool Stepper(const char* const* labels, int count, int& value, float width) {
+    const float h = ImGui::GetFrameHeight();
+    const float gap = 2.0f * Scale();
+    bool changed = false;
+    value = std::clamp(value, 0, count - 1);
+    ButtonColors(false);
+    ImGui::BeginDisabled(value <= 0);
+    if (ImGui::Button("<", ImVec2(h, 0.0f))) {
+        --value;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, gap);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kFrame);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, kFrame);
+    ImGui::Button(labels[value], ImVec2(width - h * 2.0f - gap * 2.0f, 0.0f));
+    ImGui::PopStyleColor(2);
+    ImGui::SameLine(0.0f, gap);
+    ImGui::BeginDisabled(value >= count - 1);
+    if (ImGui::Button(">", ImVec2(h, 0.0f))) {
+        ++value;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::PopStyleColor(3);
+    return changed;
+}
+
+void Value(const char* text, float width) {
+    const float textWidth = ImGui::CalcTextSize(text).x;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, width - textWidth));
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, Color(kSecondary));
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+}
+
+// Rows bound to a Config.toml [game] option.
+void OptSwitch(const char* name, const char* key, const char* help = nullptr, unsigned tags = 0) {
+    const float width = RowBegin(name, tags);
+    bool on = OptB(key);
+    if (Switch(on, width)) SetOpt(key, on ? 1 : 0);
+    RowEnd(help);
+}
+
+void OptSegments(const char* name, const char* key, const char* const* labels, int count, const char* help = nullptr,
+                 unsigned tags = 0) {
+    const float width = RowBegin(name, tags);
+    int value = std::clamp(OptI(key), 0, count - 1);
+    if (Segments(labels, count, value, width)) SetOpt(key, value);
+    RowEnd(help);
+}
+
+// A stepper over fixed values (the Android sliders' steps).
+template <typename T, size_t N>
+void OptSteps(const char* name, const char* key, const std::array<T, N>& values, const char* const* labels,
+              const char* help = nullptr, unsigned tags = 0) {
+    const float width = RowBegin(name, tags);
+    const double current = Opt(key);
+    int index = 0;
+    for (size_t i = 0; i < N; ++i) {
+        if (std::fabs(static_cast<double>(values[i]) - current) < std::fabs(static_cast<double>(values[index]) - current)) {
+            index = static_cast<int>(i);
+        }
+    }
+    if (Stepper(labels, static_cast<int>(N), index, width)) SetOpt(key, static_cast<double>(values[index]));
+    RowEnd(help);
+}
+
+// Same steps as Android Settings > Controls (AppSettings SENS_MIN..SENS_MAX, SENS_STEP).
+constexpr std::array<float, 12> kSensitivities{0.25f, 0.5f, 0.75f, 1.0f,  1.25f, 1.5f,
+                                               1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f};
+constexpr const char* kSensitivityLabels[] = {"25%",  "50%",  "75%",  "100%", "125%", "150%",
+                                              "175%", "200%", "225%", "250%", "275%", "300%"};
+
+// --- tabs ---------------------------------------------------------------------------------------------
+
+void ScreenRows() {
+#if defined(__ANDROID__)
+    {
+        static constexpr const char* kLabels[] = {"Original 4:3", "16:9", "Fill Screen", "Fill + Bars", "4:3 Full"};
+        OptSegments("Aspect Ratio", "aspect_mode", kLabels, 5,
+                    "The shape of the picture. Switching between 4:3 and widescreen takes effect after a restart.",
+                    kTagRestart);
+    }
+    {
+        static constexpr std::array<float, 9> kAndroidResScales{0.0f, 0.5f, 0.75f, 1.0f, 1.125f, 1.5f, 2.0f, 3.0f, 4.0f};
+        static constexpr const char* kAndroidResLabels[] = {
+            "Match screen", "0.5x (240p)", "0.75x (360p)", "1x (480p)", "540p",
+            "1.5x (720p)",  "2x (960p)",   "3x (1440p)",   "4x (1920p)",
+        };
+        OptSteps("Render Resolution", "resolution_scale", kAndroidResScales, kAndroidResLabels,
+                 "The size the game draws at, in steps of the Wii's 480 lines.");
+    }
+#else
+    {
+        const DisplaySettings::Settings display = DisplaySettings::Current();
+        static constexpr const char* kLabels[] = {"Original 4:3", "16:9", "Fill Window"};
+        int index = 0;
+        for (size_t i = 0; i < kAspects.size(); ++i) {
+            if (kAspects[i].mode == display.aspect) index = static_cast<int>(i);
+        }
+        const float width = RowBegin("Aspect Ratio", kTagRestart);
+        if (Segments(kLabels, 3, index, width)) SetAspectMode(kAspects[static_cast<size_t>(index)].mode);
+        RowEnd("The shape of the picture. Switching between 4:3 and widescreen takes effect after a restart.");
+    }
+    {
+        std::array<const char*, kResolutions.size()> labels{};
+        int index = 3;
+        for (size_t i = 0; i < kResolutions.size(); ++i) {
+            labels[i] = kResolutions[i].label;
+            if (std::fabs(kResolutions[i].scale - g_resolutionScale) < 0.001f) index = static_cast<int>(i);
+        }
+        const float width = RowBegin("Render Resolution");
+        if (Stepper(labels.data(), static_cast<int>(labels.size()), index, width)) {
+            SetResolutionScale(kResolutions[static_cast<size_t>(index)].scale);
+            LimitResolutionForFrameRate();
+        }
+        RowEnd("The size the game draws at. 6x and 8x are not offered at 120 and 180 FPS.");
+    }
+    {
+        static constexpr const char* kLabels[] = {"Windowed", "Borderless", "Fullscreen"};
+        int mode = g_displayMode;
+        const float width = RowBegin("Window Mode", kTagPc);
+        if (Segments(kLabels, 3, mode, width)) {
+            aurora_set_display_mode(static_cast<AuroraDisplayMode>(mode));
+            PersistDisplayModeIfChanged();
+        }
+        RowEnd("F11 switches between windowed and borderless too.");
+    }
+#endif
+    {
+        static constexpr std::array<int, 11> kLevels{-50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50};
+        static constexpr const char* kLabels[] = {"-50", "-40", "-30", "-20", "-10", "0", "+10", "+20", "+30", "+40", "+50"};
+        OptSteps("Brightness", "brightness", kLevels, kLabels, "The game's own brightness filter; 0 is the game's default.");
+    }
+    {
+        uint32_t w = 0;
+        uint32_t h = 0;
+        AuroraGetPictureSize(&w, &h);
+        char text[48];
+        std::snprintf(text, sizeof(text), "%ux%u", w, h);
+        Value(text, RowBegin("Rendering", kTagF10));
+        RowEnd();
+    }
+}
+
+void GameplayRows() {
+    static constexpr const char* kLasers[] = {"Red", "Blue", "Yellow", "Green"};
+    OptSegments("Laser Color", "laser_color", kLasers, 4, "The color of the laser sight and its dot.");
+    static constexpr const char* kCrosshairs[] = {"Off", "+", "Dot"};
+    OptSegments("Crosshair", "crosshair", kCrosshairs, 3,
+                "A sight where the laser hits while aiming, shown even when the laser is hidden.");
+    ImGui::BeginDisabled(OptI("crosshair") == 0);
+    static constexpr std::array<int, 6> kSizes{50, 75, 100, 125, 150, 200};
+    static constexpr const char* kSizeLabels[] = {"50%", "75%", "100%", "125%", "150%", "200%"};
+    OptSteps("Crosshair Size", "crosshair_size", kSizes, kSizeLabels, "How big the aiming crosshair is on screen.");
+    ImGui::EndDisabled();
+    static constexpr const char* kDistances[] = {"Default", "1.5x", "2x"};
+    OptSegments("Camera Distance", "camera_distance", kDistances, 3,
+                "A wider view behind the player, as if the camera stood farther back.");
+}
+
+void SpeedrunRows() {
+    OptSwitch("Speedrun Mode", "speedrun_mode",
+              "A timer with the game's own play time (IGT), real time since New Game (RTA) and the time of each "
+              "chapter, also saved to speedrun.csv. Cheats and Stage Select are off while it is on.");
+    ImGui::BeginDisabled(!OptB("speedrun_mode"));
+    {
+        static constexpr const char* kShows[] = {"IGT", "RTA", "Chapter", "Last split"};
+        const int all = OptI("speedrun_shows");
+        int bits = all & 15;
+        const float width = RowBegin("Timer Shows");
+        if (Flags(kShows, 4, bits, width)) SetOpt("speedrun_shows", bits | (all & 16));
+        RowEnd("Tap to show or hide each part. IGT is the game's play clock, RTA the real time since New Game; "
+               "the last split is the time of the chapter just finished.");
+    }
+    static constexpr const char* kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+    OptSegments("Timer Corner", "speedrun_corner", kCorners, 4);
+    static constexpr std::array<int, 7> kSizes{50, 75, 100, 125, 150, 200, 250};
+    static constexpr const char* kSizeLabels[] = {"50%", "75%", "100%", "125%", "150%", "200%", "250%"};
+    OptSteps("Timer Size", "speedrun_size", kSizes, kSizeLabels, "How big the timer's text is.");
+    static constexpr std::array<int, 6> kOpacities{0, 20, 40, 60, 80, 100};
+    static constexpr const char* kOpacityLabels[] = {"0%", "20%", "40%", "60%", "80%", "100%"};
+    OptSteps("Timer Background", "speedrun_opacity", kOpacities, kOpacityLabels,
+             "How dark the box behind the timer is; 0% leaves the text alone.");
+    {
+        const int all = OptI("speedrun_shows");
+        bool save = (all & 16) != 0;
+        const float width = RowBegin("Save Splits");
+        if (Switch(save, width)) SetOpt("speedrun_shows", save ? (all | 16) : (all & ~16));
+        RowEnd("Each run's start, chapter splits and finish also go to speedrun.csv beside Config.toml.");
+    }
+    ImGui::EndDisabled();
+    {
+        static double s_clearedAt = -10.0;
+        RowBegin("Clear Splits");
+        const bool recent = ImGui::GetTime() - s_clearedAt < 3.0;
+        if (ImGui::Button(recent ? "Cleared" : "Clear speedrun.csv")) {
+            if (GameTweaks::ClearSpeedrunSplits()) s_clearedAt = ImGui::GetTime();
+        }
+        RowEnd("Deletes the saved splits. The timer on screen keeps running.");
+    }
+}
+
+void MinimapRows() {
+    OptSwitch("Minimap", "minimap", "A small map of the room in a corner: its walls, Leon's arrow and the enemies.");
+    ImGui::BeginDisabled(!OptB("minimap"));
+    {
+        static constexpr const char* kMarkers[] = {"Enemies", "Ashley / Luis", "Animals", "Items"};
+        int bits = OptI("minimap_markers") & 15;
+        const float width = RowBegin("Minimap Shows");
+        if (Flags(kMarkers, 4, bits, width)) SetOpt("minimap_markers", bits);
+        RowEnd("Enemies are dark red, bright red once they have spotted Leon; bosses purple; Ashley yellow, Luis "
+               "blue; animals grey. Items are diamonds: green healing, amber ammo, blue the rest.");
+    }
+    static constexpr const char* kTurns[] = {"With the camera", "North up"};
+    OptSegments("Minimap Turns", "minimap_orientation", kTurns, 2,
+                "With the camera: up is where the camera looks. North up: fixed.");
+    static constexpr const char* kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+    OptSegments("Minimap Corner", "minimap_corner", kCorners, 4);
+    static constexpr const char* kZooms[] = {"Near", "Medium", "Far"};
+    OptSegments("Minimap Zoom", "minimap_zoom", kZooms, 3);
+    static constexpr std::array<int, 10> kSizes{15, 20, 25, 30, 35, 40, 45, 50, 55, 60};
+    static constexpr const char* kSizeLabels[] = {"15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%"};
+    OptSteps("Minimap Size", "minimap_size", kSizes, kSizeLabels, "Its size as a share of the screen's height.");
+    static constexpr std::array<int, 9> kOpacities{20, 30, 40, 50, 60, 70, 80, 90, 100};
+    static constexpr const char* kOpacityLabels[] = {"20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"};
+    OptSteps("Minimap Opacity", "minimap_opacity", kOpacities, kOpacityLabels, "How see-through the minimap is.");
+    ImGui::EndDisabled();
+}
+
+#if !defined(__ANDROID__)
+void SaveOverlayItems(uint32_t items) {
+    g_overlayItems.store(items, std::memory_order_relaxed);
+    RuntimeConfigFile::WriteSetting("video", "overlay_items", std::to_string(items));
+}
+#endif
+
+void OverlayRows() {
+#if defined(__ANDROID__)
+    OptSwitch("Performance Overlay", "show_fps");
+    ImGui::BeginDisabled(!OptB("show_fps"));
+    {
+        static constexpr const char* kStyles[] = {"Bar", "Minimal"};
+        OptSegments("Overlay Style", "overlay_style", kStyles, 2);
+    }
+    {
+        static constexpr const char* kItems[] = {"FPS", "CPU %", "GPU %", "Battery", "Temp", "Details"};
+        int bits = OptI("overlay_items") & 63;
+        const float width = RowBegin("Overlay Items");
+        if (Flags(kItems, 6, bits, width)) SetOpt("overlay_items", bits);
+        RowEnd("FPS counts the frames the game really draws a second. CPU is how busy the game's thread is: near "
+               "100% means the CPU is the limit.");
+    }
+    OptSwitch("Frame Graph", "frame_graph", "Frame times under the counter.");
+    ImGui::EndDisabled();
+#else
+    {
+        const float width = RowBegin("Performance Overlay");
+        bool on = g_showFps;
+        if (Switch(on, width)) SetShowFps(on);
+        RowEnd();
+    }
+    ImGui::BeginDisabled(!g_showFps);
+    const uint32_t items = g_overlayItems.load(std::memory_order_relaxed);
+    {
+        static constexpr const char* kStyles[] = {"Bar", "Minimal"};
+        int style = (items & kOverlayMinimal) != 0 ? 1 : 0;
+        const float width = RowBegin("Overlay Style");
+        if (Segments(kStyles, 2, style, width)) {
+            SaveOverlayItems(style != 0 ? (items | kOverlayMinimal) : (items & ~kOverlayMinimal));
+        }
+        RowEnd();
+    }
+    {
+        static constexpr const char* kItems[] = {"FPS", "CPU %", "GPU %", "Battery", "Temp", "Details"};
+        int bits = static_cast<int>(items & 63u);
+        const float width = RowBegin("Overlay Items");
+        if (Flags(kItems, 6, bits, width)) SaveOverlayItems((items & ~63u) | static_cast<uint32_t>(bits));
+        RowEnd("FPS counts the frames the game really draws a second. CPU is how busy the game's thread is: near "
+               "100% means the CPU is the limit.");
+    }
+    {
+        const float width = RowBegin("Frame Graph", kTagF10);
+        bool on = g_frameGraph;
+        if (Switch(on, width)) SetFrameGraph(on);
+        RowEnd("Frame times under the counter.");
+    }
+    ImGui::EndDisabled();
+#endif
+}
+
+void GraphicsRows() {
+    Group("Picture");
+    {
+        static constexpr const char* kUpscalers[] = {"Off", "FSR Light", "FSR Full", "SGSR"};
+#if defined(__ANDROID__)
+        OptSegments("Upscaler", "fsr", kUpscalers, 4,
+                    "Keeps a picture rendered below the screen's resolution sharp when it is stretched.");
+#else
+        int mode = std::clamp(aurora_get_fsr(), 0, 3);
+        const float width = RowBegin("Upscaler");
+        if (Segments(kUpscalers, 4, mode, width)) {
+            aurora_set_fsr(mode);
+            RuntimeConfigFile::SetFsr(aurora_get_fsr());
+        }
+        RowEnd("Keeps a picture rendered below the window's resolution sharp when it is stretched.");
+#endif
+    }
+    static constexpr const char* kDetails[] = {"Original", "Sharp", "Sharpest"};
+    OptSegments("Texture Detail", "texture_filter", kDetails, 3,
+                "Keeps the ground, walls and characters sharp at low Render Resolution.", kTagRestart);
+#if !defined(__ANDROID__)
+    {
+        bool bloomOff = (g_disabledPostProcessingPaths & 0x10u) != 0;
+        const float width = RowBegin("Disable Bloom", kTagF10);
+        if (Switch(bloomOff, width)) {
+            g_disabledPostProcessingPaths = bloomOff ? (g_disabledPostProcessingPaths | 0x10u)
+                                                     : (g_disabledPostProcessingPaths & ~0x10u);
+            RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+            RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+        }
+        RowEnd("Applied when the next scene renderer is created.");
+    }
+    {
+        const float width = RowBegin("Disable Copy Filter", kTagF10);
+        if (Switch(g_disableCopyFilter, width)) {
+            aurora_set_disable_copy_filter(g_disableCopyFilter);
+            RuntimeConfigFile::SetDisableCopyFilter(g_disableCopyFilter);
+        }
+        RowEnd("Turns off the Wii copy filter (a slight blur on the game picture).");
+    }
+#endif
+    Group("Renderer");
+    Value(GraphicsApiDisplayName(), RowBegin("Graphics API"));
+    RowEnd();
+#if !defined(__ANDROID__)
+    {
+        const float width = RowBegin("Skip Draws While Shaders Compile", kTagF10);
+        if (Switch(g_skipUnreadyPipelines, width)) {
+            aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
+            RuntimeConfigFile::SetSkipUnreadyPipelines(g_skipUnreadyPipelines);
+        }
+        RowEnd("Avoids stutter: an object can be missing for a moment the first time it is seen.");
+    }
+#endif
+}
+
+void PerformanceRows() {
+    Group("Frame Rate");
+#if defined(__ANDROID__)
+    {
+        static constexpr const char* kAndroidSixty[] = {"Off", "Lite", "Adaptive", "Full"};
+        OptSegments("60 FPS", "sixty_fps_mode", kAndroidSixty, 4,
+                    "The game keeps its own 30 fps and the phone draws a picture in between. Lite redraws only what "
+                    "moves; Adaptive holds a steady 30 where the phone cannot keep 60; Full redraws everything.",
+                    kTagRestart);
+    }
+#else
+    {
+        static constexpr const char* kModes[] = {"Off", "60", "120", "180"};
+        int mode = g_frameInterpolationMode;
+        const float width = RowBegin("60 FPS");
+        if (Segments(kModes, 4, mode, width)) {
+            g_frameInterpolationMode = mode;
+            const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(mode)];
+            aurora_set_frame_interpolation_fps(targetFps);
+            RuntimeConfigFile::SetFrameInterpolationFps(targetFps);
+            LimitResolutionForFrameRate();
+            if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_EXCLUSIVE) {
+                aurora_set_display_mode(AURORA_DISPLAY_MODE_EXCLUSIVE);
+            }
+        }
+        RowEnd("The game keeps its own 30 fps and pictures in between are drawn. 120 and 180 are for high "
+               "refresh monitors. You might see visual artifacts.");
+    }
+#endif
+    static constexpr const char* kSkips[] = {"Off", "Auto", "Always"};
+    OptSegments("Frameskip", "frameskip", kSkips, 3,
+                "Leaves out drawing some frames so a slow GPU keeps the game at full speed.");
+    OptSwitch("Even Frame Pacing", "picture_hold",
+              "With V-Sync, a picture that is ready early waits one refresh so every picture stays on screen as "
+              "long. Turn it on for live streams and screen recordings: viewers see smooth motion instead of "
+              "stutter. Up to one refresh more input delay, felt most on weak hardware.");
+#if !defined(__ANDROID__)
+    {
+        const float width = RowBegin("V-Sync", kTagPc);
+        bool on = g_vsync.load();
+        if (Switch(on, width)) SetVSync(on);
+        RowEnd();
+    }
+#endif
+    Group("Effects");
+    OptSwitch("Disable Fog", "disable_fog", "Removes the distance haze and the drifting fog, dust and rain.");
+    static constexpr const char* kDistances[] = {"Full", "Medium", "Short"};
+    OptSegments("Draw Distance", "draw_distance", kDistances, 3,
+                "How far away the game still draws trees, houses and enemies.");
+}
+
+void KeyboardAimRows();
+void MouseAimRows();
+
+void AimRows() {
+    Group("Gamepad");
+    OptSteps("Camera Sensitivity", "gamepad_camera_sensitivity", kSensitivities, kSensitivityLabels,
+             "How fast the right stick turns the camera.");
+    OptSteps("Aim Sensitivity", "gamepad_aim_sensitivity", kSensitivities, kSensitivityLabels,
+             "How fast the stick moves the sight while aiming.");
+    static constexpr const char* kPadCameras[] = {"Free", "Locked"};
+    OptSegments("Gamepad Camera", "gamepad_camera_locked", kPadCameras, 2,
+                "Free: the right stick looks around and Leon keeps facing ahead. Locked: the right stick turns "
+                "Leon with the camera and tilts it up and down.");
+    OptSwitch("Invert Camera Y", "invert_right_y", "Pushing the right stick up looks down.");
+    OptSwitch("Invert Aim Y", "gamepad_invert_aim_y", "Pushing the stick up moves the sight down while aiming.");
+    OptSwitch("Swap Sticks", "swap_sticks", "The right stick moves Leon and the left stick turns the camera.");
+    KeyboardAimRows();
+    MouseAimRows();
+}
+
+void KeyboardAimRows() {
+    Group("Keyboard");
+    OptSteps("Camera Sensitivity", "keyboard_camera_sensitivity", kSensitivities, kSensitivityLabels,
+             "How fast the camera keys turn the camera.");
+    OptSteps("Aim Sensitivity", "keyboard_aim_sensitivity", kSensitivities, kSensitivityLabels,
+             "How fast the movement keys move the sight while aiming.");
+    OptSwitch("Invert Camera Y", "keyboard_invert_camera_y", "The camera up key looks down.");
+}
+
+void MouseAimRows() {
+    Group("Mouse");
+    ImGui::BeginDisabled(!OptB("mouse_aim"));
+    static constexpr const char* kMouseCameras[] = {"Free", "Locked"};
+    OptSegments("Mouse Camera", "mouse_camera_locked", kMouseCameras, 2,
+                "Free: the mouse looks around like the right stick and Leon keeps facing ahead. Locked: the mouse "
+                "turns Leon with the camera.");
+    OptSteps("Camera Sensitivity", "mouse_camera_sensitivity", kSensitivities, kSensitivityLabels,
+             "How fast the mouse moves the camera.");
+    OptSteps("Aim Sensitivity", "mouse_aim_sensitivity", kSensitivities, kSensitivityLabels,
+             "How fast the mouse moves the sight while aiming.");
+    OptSwitch("Invert Camera Y", "mouse_invert_camera_y", "Moving the mouse up looks down.");
+    OptSwitch("Invert Aim Y", "mouse_invert_aim_y", "Moving the mouse up moves the sight down while aiming.");
+    ImGui::EndDisabled();
+}
+
+void ComfortRows() {
+    OptSwitch("Alternate Controls", "alt_controls",
+              "LT / L2 aims, RT / R2 fires, LB / L1 readies the knife, RB / R1 runs.");
+    OptSwitch("Auto Run", "auto_run", "Pushing the stick forward runs without holding B. Hold B to walk.");
+    OptSwitch("Toggle Aim", "toggle_aim", "Press R once to aim and again to lower the weapon.");
+    OptSwitch("Toggle Run", "toggle_run", "Press B once and Leon keeps running, press it again to walk.");
+}
+
+void GamepadRows() {
+    static constexpr std::array<int, 7> kDeadZones{0, 5, 10, 15, 20, 25, 30};
+    static constexpr const char* kDeadZoneLabels[] = {"0%", "5%", "10%", "15%", "20%", "25%", "30%"};
+    OptSteps("Stick Dead Zone", "stick_dead_zone", kDeadZones, kDeadZoneLabels,
+             "How far a stick must move before it counts.");
+    static constexpr std::array<int, 11> kRanges{50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100};
+    static constexpr const char* kRangeLabels[] = {"50%", "55%", "60%", "65%", "70%", "75%",
+                                                   "80%", "85%", "90%", "95%", "100%"};
+    OptSteps("Stick Range", "stick_range", kRanges, kRangeLabels, "How far a stick must move to count as a full push.");
+    Group("Controllers");
+    DrawControllerSettings(false);
+}
+
+void KeyboardMouseRows() {
+    OptSwitch("Mouse Aim", "mouse_aim",
+              "Click the game to capture the mouse. Right button aims (R), left button fires, the mouse moves the "
+              "sight and turns Leon. Esc or F10 lets the mouse go.");
+#if defined(__ANDROID__)
+    // Android: F10 is the only home of the keyboard and mouse settings (the app's Settings point here).
+    MouseAimRows();
+    KeyboardAimRows();
+#endif
+    DrawClassicKeyboardSettings();
+}
+
+void CheatRow(const char* name, const char* key, const char* help) {
+    OptSwitch(name, key, help);
+}
+
+void UnlockRows() {
+    CheatRow("Unlock All", "cheat_unlock_all",
+             "Opens the extras: costumes, Professional, Separate Ways, Assignment Ada and The Mercenaries.");
+    CheatRow("Special Weapons", "cheat_special_weapons",
+             "The merchant sells the P.R.L. 412, Chicago Typewriter, Handcannon and Infinite Launcher.");
+    CheatRow("Max Money", "cheat_max_money", "Your pesetas stay at 99,999,999.");
+}
+
+void PlayerRows() {
+    {
+        static constexpr const char* kNames[] = {"Leon", "Ada", "HUNK", "Krauser", "Wesker"};
+        static constexpr int kIds[] = {0, 2, 3, 4, 5};
+        int index = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (kIds[i] == OptI("cheat_play_as")) index = i;
+        }
+        const float width = RowBegin("Play As (main story)");
+        if (Segments(kNames, 5, index, width)) SetOpt("cheat_play_as", kIds[index]);
+        RowEnd("Picking one restarts the room where you stand. Everyone shares Leon's case; a switch puts the "
+               "character's own weapon and ammo in it once there is room.");
+    }
+    {
+        const std::string last = Cheats::CutsceneReplayName();
+        const float width = RowBegin("Replay Cutscene", kTagF10);
+        ImGui::BeginDisabled(last.empty());
+        if (ImGui::Button(last.empty() ? "No cutscene yet" : last.c_str(), ImVec2(width, 0.0f))) {
+            Cheats::RequestCutsceneReplay();
+        }
+        ImGui::EndDisabled();
+        RowEnd("Puts the story flags back to just before the last cutscene and restarts the room there; walk on "
+               "to see it again.");
+    }
+    CheatRow("Infinite Health", "cheat_infinite_health", "Leon's health (and Ashley's) is refilled as soon as it drops.");
+    CheatRow("One-Shot Kills", "cheat_one_shot", "Any hit that hurts an enemy kills it, bosses too.");
+    CheatRow("Steady Aim", "cheat_steady_aim", "The aiming pointer no longer shakes.");
+}
+
+void WeaponRows() {
+    CheatRow("Infinite Ammo", "cheat_infinite_ammo", "The readied weapon's magazine stays full.");
+    CheatRow("Item Stack 31,999", "cheat_item_stack", "Every item in the case stacks up to 31,999.");
+    CheatRow("Largest Attache Case", "cheat_biggest_case", "Your case becomes the XL one at the next room.");
+}
+
+void AssistRows() {
+    CheatRow("Auto Aim (not with scopes)", "cheat_auto_aim", "When you aim, the sight locks on the nearest enemy.");
+    CheatRow("Auto QTE", "cheat_auto_qte", "Button prompts in cutscenes and fights press themselves.");
+}
+
+bool g_customAddOpen = false;
+bool g_customAddFocus = false;
+char g_customNameBuf[160] = {};
+char g_customCodeBuf[8192] = {};
+std::string g_customAddError;
+bool g_customDeleteOpen = false;
+std::string g_customDeleteName;
+bool g_customModalActive = false;
+bool g_customCrashNoticeShown = false;
+
+bool ModalOpen() {
+    return g_customModalActive || g_customAddOpen || g_customDeleteOpen;
+}
+
+void CustomCodesRows() {
+    Group("Custom Gecko Codes");
+    ImGui::PushStyleColor(ImGuiCol_Text, Color(kSecondary));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(
+        "Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Data codes only; ASM and code-patching codes do not work in this port.");
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+    {
+        const float width = RowBegin("Add Custom Code");
+        ButtonColors(true);
+        if (ImGui::Button("Add Code", ImVec2(width, 0.0f))) {
+            g_customNameBuf[0] = '\0';
+            g_customCodeBuf[0] = '\0';
+            g_customAddError.clear();
+            g_customAddFocus = true;
+            g_customAddOpen = true;
+        }
+        ImGui::PopStyleColor(3);
+        RowEnd("Paste Dolphin Gecko code lines (8-hex 8-hex). Codes that patch game code (C0/C2/C6/F2/F4/F6 or writes into main.dol / REL code) cannot run here.");
+    }
+
+    const std::vector<CustomCheats::CodeInfo> codes = CustomCheats::ListCodes();
+    if (codes.empty()) {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, Color(kMuted));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted("No custom codes yet. Click Add Code or place a Dolphin RB4E08.ini in GeckoCodes/.");
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    Group("Codes");
+    const float gap = 6.0f * Scale();
+    const float delW = ImGui::CalcTextSize("Delete").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    for (size_t i = 0; i < codes.size(); ++i) {
+        const auto& code = codes[i];
+        ImGui::PushID(static_cast<int>(i));
+        const float width = RowBegin(code.name.c_str());
+        const float mainW = std::max(60.0f * Scale(), width - delW - gap);
+        if (code.supported) {
+            bool on = code.enabled;
+            if (Switch(on, mainW)) {
+                CustomCheats::ClearDisabledAfterCrash();
+                CustomCheats::SetEnabled(code.name, on);
+            }
+        } else {
+            const char* label = "Unsupported";
+            const float tw = ImGui::CalcTextSize(label).x;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, mainW - tw));
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, Color(kMuted));
+            ImGui::TextUnformatted(label);
+            ImGui::PopStyleColor();
+        }
+        ImGui::SameLine(0.0f, gap);
+        ButtonColors(false);
+        if (ImGui::Button("Delete", ImVec2(delW, 0.0f))) {
+            g_customDeleteName = code.name;
+            g_customDeleteOpen = true;
+        }
+        ImGui::PopStyleColor(3);
+
+        std::string help;
+        if (!code.supported && !code.reason.empty()) {
+            help += "Unsupported: " + code.reason;
+        }
+        if (!code.notes.empty()) {
+            if (!help.empty()) help += "\n";
+            help += code.notes;
+        }
+        if (!code.codeText.empty()) {
+            if (!help.empty()) help += "\n";
+            help += code.codeText;
+        }
+        RowEnd(help.empty() ? nullptr : help.c_str());
+
+        if (!code.supported && !code.reason.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, Color(kMuted));
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::Text("  %s", code.reason.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        }
+        ImGui::PopID();
+    }
+}
+
+void DrawCustomCodeModals() {
+    const float s = Scale();
+    if (g_customAddOpen) {
+        ImGui::OpenPopup("Add Custom Code");
+        g_customAddOpen = false;
+    }
+    if (g_customDeleteOpen) {
+        ImGui::OpenPopup("Delete custom code?");
+        g_customDeleteOpen = false;
+    }
+    g_customModalActive = false;
+
+    ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f * s, 0.0f), ImVec2(760.0f * s, 640.0f * s));
+    if (ImGui::BeginPopupModal("Add Custom Code", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        g_customModalActive = true;
+        ImGui::PushStyleColor(ImGuiCol_Text, Color(kSecondary));
+        ImGui::PushTextWrapPos(520.0f * s);
+        ImGui::TextUnformatted(
+            "Data codes only. ASM / code-patching codes (C0, C2, C6, F2, F4, F6 or writes to game code) do not work in this port.");
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+
+        ImGui::TextUnformatted("Name");
+        if (g_customAddFocus) {
+            ImGui::SetKeyboardFocusHere();
+            g_customAddFocus = false;
+        }
+        ImGui::SetNextItemWidth(520.0f * s);
+        ImGui::InputText("##custom_name", g_customNameBuf, sizeof(g_customNameBuf));
+        ImGui::Spacing();
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Gecko Code (8-hex 8-hex per line)");
+        ImGui::SameLine();
+        ButtonColors(false);
+        if (ImGui::Button("Paste")) {
+            if (const char* clip = ImGui::GetClipboardText(); clip != nullptr && clip[0] != '\0') {
+                std::snprintf(g_customCodeBuf, sizeof(g_customCodeBuf), "%s", clip);
+                g_customAddError.clear();
+            }
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::InputTextMultiline("##custom_code", g_customCodeBuf, sizeof(g_customCodeBuf),
+                                  ImVec2(520.0f * s, 180.0f * s));
+
+        if (!g_customAddError.empty()) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, Color(kPending));
+            ImGui::PushTextWrapPos(520.0f * s);
+            ImGui::TextUnformatted(g_customAddError.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        }
+        ImGui::Spacing();
+
+        ButtonColors(true);
+        if (ImGui::Button("Add")) {
+            std::string err;
+            if (CustomCheats::AddCode(g_customNameBuf, g_customCodeBuf, err)) {
+                CustomCheats::ClearDisabledAfterCrash();
+                g_customAddError.clear();
+                ImGui::CloseCurrentPopup();
+            } else {
+                g_customAddError = err;
+            }
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::SameLine();
+        ButtonColors(false);
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            g_customAddError.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopupModal("Delete custom code?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        g_customModalActive = true;
+        ImGui::Text("Delete \"%s\"?", g_customDeleteName.c_str());
+        ImGui::Spacing();
+        ButtonColors(true);
+        if (ImGui::Button("Delete")) {
+            CustomCheats::DeleteCode(g_customDeleteName);
+            g_customDeleteName.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::SameLine();
+        ButtonColors(false);
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            g_customDeleteName.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::EndPopup();
+    }
+}
+
+void CheatsNote() {
+#if defined(__ANDROID__)
+    if (!OptB("cheats_enabled")) {
+        ImGui::PushStyleColor(ImGuiCol_Text, Color(kPending));
+        ImGui::TextUnformatted("Cheats are disabled in this build.");
+        ImGui::PopStyleColor();
+        return;
+    }
+#endif
+    if (GameTweaks::SpeedrunMode()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, Color(kPending));
+        ImGui::TextUnformatted("Speedrun Mode is on: every cheat is off.");
+        ImGui::PopStyleColor();
+    }
+    if (NetplaySession::Active()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, Color(kPending));
+        ImGui::TextUnformatted("Netplay is active: every cheat is off.");
+        ImGui::PopStyleColor();
+    }
+}
+
+void VolumeRow(const char* name, int& percent, void (*apply)(float), bool (*save)(float)) {
+    const float width = RowBegin(name);
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::SliderInt("##volume", &percent, 0, 100, "%d%%")) {
+        apply(static_cast<float>(percent) / 100.0f);
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) save(static_cast<float>(percent) / 100.0f);
+    RowEnd();
+}
+
+void AudioRows() {
+    Group("Volume");
+    VolumeRow("Master", g_audioVolumePercent, [](float v) { AudioBackend::Instance().SetMasterVolume(v); },
+              RuntimeConfigFile::SetAudioVolume);
+    VolumeRow("Music", g_musicVolumePercent, MusicAttenuation::SetMusicVolume, RuntimeConfigFile::SetMusicVolume);
+    VolumeRow("Sound Effects", g_soundEffectsVolumePercent, MusicAttenuation::SetSoundEffectsVolume,
+              RuntimeConfigFile::SetSoundEffectsVolume);
+    VolumeRow("Voices", g_voicesVolumePercent, MusicAttenuation::SetVoicesVolume, RuntimeConfigFile::SetVoicesVolume);
+    VolumeRow("UI", g_uiVolumePercent, MusicAttenuation::SetUiVolume, RuntimeConfigFile::SetUiVolume);
+    {
+        const float width = RowBegin("Mute");
+        if (Switch(g_audioMuted, width)) {
+            AudioBackend::Instance().SetMuted(g_audioMuted);
+            RuntimeConfigFile::SetAudioMuted(g_audioMuted);
+        }
+        RowEnd();
+    }
+#if !defined(__ANDROID__)
+    {
+        const float width = RowBegin("Mute Shortcut", kTagPc);
+        const std::string caption = std::string(KeyBindingName(g_muteHotkey)) + "##mute";
+        ButtonColors(false);
+        if (ImGui::Button(caption.c_str(), ImVec2(width, 0.0f))) {
+            BeginRebind(RebindKind::MuteHotkey, 0, "Mute Shortcut");
+        }
+        ImGui::PopStyleColor(3);
+        RowEnd("Click, then press a key. Backspace clears it.");
+    }
+#endif
+    Group("Advanced");
+    {
+        const float width = RowBegin("Mix Audio on a Worker Thread", kTagF10);
+        if (Switch(g_audioMixWorker, width)) {
+            AxDspHle::SetMixWorkerEnabled(g_audioMixWorker);
+            RuntimeConfigFile::SetAudioMixWorker(g_audioMixWorker);
+        }
+        RowEnd("Runs the voice mix off the game thread. Turn this off if you suspect an audio problem.");
+    }
+#if !defined(__ANDROID__)
+    {
+        const float width = RowBegin("Mute Music While Other Media Plays", kTagPc);
+        if (Switch(g_attenuateMusicWhenMediaPlays, width)) {
+            MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
+            RuntimeConfigFile::SetAttenuateMusicWhenMediaPlays(g_attenuateMusicWhenMediaPlays);
+        }
+        const char* state = "No external media is playing now.";
+        if (!g_attenuateMusicWhenMediaPlays) {
+            state = "Game music keeps playing while other apps play audio.";
+        } else if (MusicAttenuation::IsExternalMediaPlaying()) {
+            state = "External media is playing: game music is muted.";
+        } else if (!MusicAttenuation::IsMediaControlInitializationComplete()) {
+            state = "Checking external audio...";
+        } else if (!MusicAttenuation::IsMediaControlAvailable()) {
+            state = "Media controls are unavailable on this system.";
+        }
+        RowEnd(state);
+    }
+#endif
+}
+
+void SystemRows() {
+#if defined(__ANDROID__)
+    Group("Phone");
+    {
+        const float width = RowBegin("Phone Settings");
+        ButtonColors(false);
+        if (ImGui::Button("Open", ImVec2(width, 0.0f))) {
+            SetTopBarVisible(false);
+            g_openPhoneSettings.store(true, std::memory_order_release);
+        }
+        ImGui::PopStyleColor(3);
+        RowEnd("Touch controls, gyro, save data, texture mods, GPU driver, and other phone settings.");
+    }
+#else
+    Group("LAN Play");
+    DrawLanPlaySettings();
+#endif
+}
+
+struct SubTab {
+    const char* name;
+    void (*draw)();
+    unsigned tags;
+};
+struct Tab {
+    const char* name;
+    std::vector<SubTab> subs;
+    unsigned tags;
+};
+
+const std::vector<Tab>& Tabs() {
+    static const std::vector<Tab> tabs = {
+        {"Display", {{"Screen", ScreenRows, 0}, {"Gameplay", GameplayRows, 0}, {"Minimap", MinimapRows, 0},
+                     {"Performance Overlay", OverlayRows, 0}}, 0},
+        {"Graphics", {{"", GraphicsRows, 0}}, 0},
+        {"Performance", {{"", PerformanceRows, 0}}, 0},
+        {"Controls", {{"Aim & Camera", AimRows, 0}, {"Comfort", ComfortRows, 0}, {"Gamepad", GamepadRows, 0},
+                      {"Keyboard & Mouse", KeyboardMouseRows, 0}}, 0},
+        {"Audio", {{"", AudioRows, 0}}, kTagF10},
+        {"Cheats", {{"Unlocks", UnlockRows, 0}, {"Player", PlayerRows, 0}, {"Weapons and Items", WeaponRows, 0},
+                    {"Assist", AssistRows, 0}, {"Custom Codes", CustomCodesRows, 0}}, 0},
+        {"Speedrun", {{"", SpeedrunRows, 0}}, 0},
+        {"System", {{"", SystemRows, 0}}, 0},
+    };
+    return tabs;
+}
+
+// Settings read when the game starts whose value differs from that start: {name, now}.
+std::vector<std::pair<const char*, std::string>> PendingRestarts() {
+    std::vector<std::pair<const char*, std::string>> pending;
+#if defined(__ANDROID__)
+    const int aspectMode = OptI("aspect_mode");
+    const bool wantWide = aspectMode != 0 && aspectMode != 4;
+    if (wantWide != DisplaySettings::GameWidescreen()) {
+        pending.emplace_back("Aspect Ratio", wantWide ? "Widescreen" : "4:3");
+    }
+    if (g_startSixtyFpsModeSet && OptI("sixty_fps_mode") != g_startSixtyFpsMode) {
+        static constexpr const char* kAndroidSixty[] = {"Off", "Lite", "Adaptive", "Full"};
+        pending.emplace_back("60 FPS", kAndroidSixty[std::clamp(OptI("sixty_fps_mode"), 0, 3)]);
+    }
+#else
+    const DisplaySettings::Settings display = DisplaySettings::Current();
+    if ((display.aspect != DisplaySettings::kAspect4x3) != DisplaySettings::GameWidescreen()) {
+        pending.emplace_back("Aspect Ratio", display.aspect == DisplaySettings::kAspect4x3 ? "4:3" : "Widescreen");
+    }
+#endif
+    if (OptI("texture_filter") != g_startTextureFilter) {
+        static constexpr const char* kDetails[] = {"Original", "Sharp", "Sharpest"};
+        pending.emplace_back("Texture Detail", kDetails[std::clamp(OptI("texture_filter"), 0, 2)]);
+    }
+    return pending;
+}
+
+void TakeRequestedPage() {
+    const int packed = g_requestedPage.exchange(-1, std::memory_order_acq_rel);
+    if (packed >= 0) {
+        const auto& tabs = Tabs();
+        const int tab = std::clamp(packed >> 8, 0, static_cast<int>(tabs.size()) - 1);
+        const int sub =
+            std::clamp(packed & 0xFF, 0, static_cast<int>(tabs[static_cast<size_t>(tab)].subs.size()) - 1);
+        g_tab = tab;
+        g_subTab[static_cast<size_t>(tab)] = sub;
+    }
+}
+
+void StepTab(int delta) {
+    const int count = static_cast<int>(Tabs().size());
+    g_tab = (g_tab + delta + count) % count;
+}
+
+void StepSubTab(int delta) {
+    const int count = static_cast<int>(Tabs()[static_cast<size_t>(g_tab)].subs.size());
+    int& sub = g_subTab[static_cast<size_t>(g_tab)];
+    sub = (sub + delta + count) % count;
+}
+
+bool TitleButton(const char* label, bool accent) {
+    ButtonColors(accent);
+    const bool clicked = ImGui::Button(label);
+    ImGui::PopStyleColor(3);
+    return clicked;
+}
+
+void DrawRestartModal(const std::vector<std::pair<const char*, std::string>>& pending) {
+    constexpr const char* kTitle = "Restart the game?";
+    if (!ImGui::BeginPopupModal(kTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted("These settings are read when the game starts:");
+    ImGui::Spacing();
+    for (const auto& [name, now] : pending) {
+        ImGui::BulletText("%s", name);
+        ImGui::SameLine();
+        ImGui::TextColored(Color(kPending), "%s", now.c_str());
+    }
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, Color(kSecondary));
+    ImGui::TextUnformatted("The game closes and starts again at the title screen.\n"
+                           "Progress since your last save is lost.");
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+    const float width = 120.0f * Scale();
+    if (ImGui::Button("Later", ImVec2(width, 0.0f))) ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    ButtonColors(true);
+    if (ImGui::Button("Restart", ImVec2(width, 0.0f))) {
+        RT_LOGF(RT_TAG_RUNTIME, "F10: restarting the game for settings read at start\n");
+        NetplayStart::RestartProcess();
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::EndPopup();
+}
+
+void DrawWindow() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::GetBackgroundDrawList()->AddRectFilled(
+        viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
+        IM_COL32(0, 0, 0, 150));
+    // Roboto Medium (baked at 40 px for the FPS overlay), drawn at a size that follows the window. The
+    // global scale applies to every window begun while the font is pushed: this one, its children, popups.
+    ImFont* font = OverlayTextFont();
+    const float fontPixels = std::clamp(viewport->Size.y / 36.0f, 16.0f, 24.0f);
+    ImGuiIO& io = ImGui::GetIO();
+    const float globalScale = io.FontGlobalScale;
+    io.FontGlobalScale = fontPixels / font->FontSize;
+    ImGui::PushFont(font);
+    const float s = Scale();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s, 6.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 4.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 6.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12.0f * s);
+    const ImVec2 size(std::min(960.0f * s, viewport->Size.x - 32.0f), std::min(640.0f * s, viewport->Size.y - 32.0f));
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + viewport->Size.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(15, 15, 15, 245));
+    ImGui::PushStyleColor(ImGuiCol_Border, kBorder);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, kFrame);
+    ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(66, 150, 250, 80));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(66, 150, 250, 110));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(66, 150, 250, 140));
+    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse;
+    const bool visible = ImGui::Begin("Settings###F10Settings", nullptr, kFlags);
+    ImGui::PopStyleVar(3);
+    if (visible) {
+        const float titleH = 52.0f * s;
+        const float footH = 40.0f * s;
+        const float railW = 190.0f * s;
+        const float bodyH = size.y - titleH - footH;
+        const ImVec2 origin = ImGui::GetWindowPos();
+        ImDrawList* list = ImGui::GetWindowDrawList();
+        const ImGuiStyle& style = ImGui::GetStyle();
+
+        // Title bar: the name, the port credit, what runs, Quit and Back.
+        list->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + titleH), kTitle, 6.0f * s,
+                            ImDrawFlags_RoundCornersTop);
+        const float textY = (titleH - ImGui::GetFontSize()) * 0.5f;
+        ImGui::SetCursorPos(ImVec2(16.0f * s, textY));
+        ImGui::TextUnformatted("SETTINGS");
+        ImGui::SameLine(0.0f, 14.0f * s);
+        ImGui::TextColored(Color(kSecondary), "Resident Evil 4 Wii  -  port by");
+        ImGui::SameLine(0.0f, 5.0f * s);
+        ImGui::TextColored(Color(IM_COL32(150, 200, 255, 255)), "xu@shiinobu");
+        const float creditEnd = ImGui::GetItemRectMax().x - origin.x;
+        const char* backLabel = "Back to Game (F10)";
+        const char* quitLabel = "Quit Game";
+        const float backW = ImGui::CalcTextSize(backLabel).x + style.FramePadding.x * 2.0f;
+        const float quitW = ImGui::CalcTextSize(quitLabel).x + style.FramePadding.x * 2.0f;
+        const float buttonY = (titleH - ImGui::GetFrameHeight()) * 0.5f;
+        float x = size.x - 12.0f * s - backW;
+        ImGui::SetCursorPos(ImVec2(x, buttonY));
+        if (TitleButton(backLabel, true)) {
+            SetTopBarVisible(false);
+            if (g_customCrashNoticeShown) {
+                g_customCrashNoticeShown = false;
+                CustomCheats::ClearDisabledAfterCrash();
+            }
+        }
+        x -= style.ItemSpacing.x + quitW;
+        ImGui::SetCursorPos(ImVec2(x, buttonY));
+        if (TitleButton(quitLabel, false)) {
+            g_exitPromptOpen = true;
+        }
+        {
+            static constexpr const char* kFps[] = {"30 FPS", "60 FPS", "120 FPS", "180 FPS"};
+            char info[96];
+            std::snprintf(info, sizeof(info), "%s  -  %s", GraphicsApiDisplayName(),
+                          kFps[std::clamp(g_frameInterpolationMode, 0, 3)]);
+            const float infoW = ImGui::CalcTextSize(info).x;
+            const float infoX = x - 16.0f * s - infoW;
+            if (infoX > creditEnd + 24.0f * s) {  // only where it fits beside the credit
+                ImGui::SetCursorPos(ImVec2(infoX, textY));
+                ImGui::TextColored(Color(kSecondary), "%s", info);
+            }
+        }
+
+        // Rail: the tabs.
+        const auto& tabs = Tabs();
+        g_tab = std::clamp(g_tab, 0, static_cast<int>(tabs.size()) - 1);
+        ImGui::SetCursorPos(ImVec2(0.0f, titleH));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, kRail);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 8.0f * s));
+        ImGui::BeginChild("##rail", ImVec2(railW, bodyH), false);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.0f, 0.5f));
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            const bool on = static_cast<int>(i) == g_tab;
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float rowH = 42.0f * s;
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::SetCursorPosX(0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, on ? IM_COL32_WHITE : kSecondary);
+            if (ImGui::Selectable("##tab", on, 0, ImVec2(railW, rowH))) g_tab = static_cast<int>(i);
+            ImGui::PopStyleColor();
+            ImDrawList* railList = ImGui::GetWindowDrawList();
+            if (on) railList->AddRectFilled(p, ImVec2(p.x + 3.0f * s, p.y + rowH), kAccentHi);
+            const float ty = p.y + (rowH - ImGui::GetFontSize()) * 0.5f;
+            railList->AddText(ImVec2(p.x + 16.0f * s, ty), on ? IM_COL32_WHITE : kSecondary, tabs[i].name);
+            if (tabs[i].tags & kTagF10) {
+                const ImVec2 tagSize = ImGui::CalcTextSize("F10");
+                const ImVec2 a(p.x + railW - tagSize.x - 18.0f * s, ty - 1.0f);
+                railList->AddRectFilled(a, ImVec2(a.x + tagSize.x + 8.0f * s, a.y + tagSize.y + 2.0f), kAccent, 3.0f);
+                railList->AddText(ImVec2(a.x + 4.0f * s, a.y + 1.0f), IM_COL32_WHITE, "F10");
+            }
+            ImGui::PopID();
+        }
+        ImGui::PopStyleVar();
+        ImGui::EndChild();
+
+        // Body: sub-tabs, then the rows.
+        // A child without a border ignores WindowPadding, so the margin is its position and size.
+        const float padX = 22.0f * s;
+        const float padY = 14.0f * s;
+        ImGui::SetCursorPos(ImVec2(railW + padX, titleH + padY));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * s, 9.0f * s));
+        ImGui::BeginChild("##body", ImVec2(size.x - railW - padX * 1.5f, bodyH - padY * 2.0f), false);
+        const Tab& tab = tabs[static_cast<size_t>(g_tab)];
+        int& sub = g_subTab[static_cast<size_t>(g_tab)];
+        sub = std::clamp(sub, 0, static_cast<int>(tab.subs.size()) - 1);
+        if (tab.subs.size() > 1) {
+            for (size_t i = 0; i < tab.subs.size(); ++i) {
+                if (i != 0) ImGui::SameLine(0.0f, 4.0f * s);
+                const bool on = static_cast<int>(i) == sub;
+                ButtonColors(on);
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Button(tab.subs[i].name)) sub = static_cast<int>(i);
+                ImGui::PopID();
+                ImGui::PopStyleColor(3);
+                if (tab.subs[i].tags & kTagF10) Chip("F10", kAccent, true);
+            }
+            ImGui::Separator();
+        }
+        ImGui::BeginChild("##rows", ImVec2(0.0f, 0.0f), false);
+        // A finger dragged over the rows scrolls them, as on the phone menu (ImGui only scrolls by wheel or
+        // the scrollbar). The button under the finger then lets go off the button, so it is not pressed.
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            if (io.MouseSource == ImGuiMouseSource_TouchScreen && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 12.0f * s) &&
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+                ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+            }
+        }
+        if (CustomCheats::DisabledAfterCrash()) {
+            g_customCrashNoticeShown = true;
+            ImGui::PushStyleColor(ImGuiCol_Text, Color(kPending));
+            ImGui::TextUnformatted("Custom codes were turned off after the last crash.");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+        }
+        if (g_tab == 5) CheatsNote();
+#if defined(__ANDROID__)
+        const bool cheatsDisabled =
+            g_tab == 5 && (GameTweaks::SpeedrunMode() || NetplaySession::Active() || !OptB("cheats_enabled"));
+#else
+        const bool cheatsDisabled = g_tab == 5 && (GameTweaks::SpeedrunMode() || NetplaySession::Active());
+#endif
+        ImGui::BeginDisabled(cheatsDisabled);
+        ImGui::PushID(g_tab * 16 + sub);
+        tab.subs[static_cast<size_t>(sub)].draw();
+        ImGui::PopID();
+        ImGui::EndDisabled();
+        ImGui::EndChild();
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+
+        // Footer: settings waiting for Restart, and the keys.
+        const float footY = size.y - footH;
+        list->AddRectFilled(ImVec2(origin.x, origin.y + footY), ImVec2(origin.x + size.x, origin.y + size.y), kRail,
+                            6.0f * s, ImDrawFlags_RoundCornersBottom);
+        list->AddLine(ImVec2(origin.x, origin.y + footY), ImVec2(origin.x + size.x, origin.y + footY), kBorder);
+        const auto pending = PendingRestarts();
+        ImGui::SetCursorPos(ImVec2(14.0f * s, footY + (footH - ImGui::GetFrameHeight()) * 0.5f));
+        if (!pending.empty()) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(Color(kPending), "%d %s after Restart", static_cast<int>(pending.size()),
+                               pending.size() == 1 ? "change applies" : "changes apply");
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(245, 185, 66, 40));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(245, 185, 66, 80));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(245, 185, 66, 120));
+            ImGui::PushStyleColor(ImGuiCol_Text, Color(kPending));
+            if (ImGui::Button("Restart Now")) ImGui::OpenPopup("Restart the game?");
+            ImGui::PopStyleColor(4);
+        }
+        const char* hints = "Q / E  tabs     Z / C  sub-tabs     Esc / F10  back to game";
+        const float hintsW = ImGui::CalcTextSize(hints).x;
+        ImGui::SetCursorPos(ImVec2(size.x - 14.0f * s - hintsW, footY + (footH - ImGui::GetFontSize()) * 0.5f));
+        ImGui::TextColored(Color(kMuted), "%s", hints);
+        DrawRestartModal(pending);
+        DrawCustomCodeModals();
+        // Nested here so a key capture keeps this window and its scroll position.
+        DrawRebindPrompt();
+    }
+    ImGui::End();
+    ImGui::PopStyleColor(6);
+    ImGui::PopStyleVar(5);
+    io.FontGlobalScale = globalScale;  // before PopFont, which recomputes the base size from it
+    ImGui::PopFont();
+}
+} // namespace f10
+
+// While F10 pauses the game, the game thread runs this instead of the game (HostSuspend's tick).
+void PausedTick() {
+    UpdateAuroraAndProcessEvents();
+    if (g_auroraFrameActive.load(std::memory_order_acquire)) {
+        Draw();
+        VI_HLE_PresentFrame(/*presentedXfb=*/false, /*paceToRetrace=*/false);
+    }
+}
+
 void DrawTopBar() {
     if (!g_topBarVisible) {
         return;
     }
-
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::GetBackgroundDrawList()->AddRectFilled(viewport->Pos,
-        ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
-        IM_COL32(0, 0, 0, 70));
-    constexpr float kHintMargin = 10.0f;
-    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
-                                 viewport->Pos.y + ImGui::GetFrameHeight() + kHintMargin),
-                            ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    if (ImGui::Begin("Settings input hint", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing)) {
-        for (const char* line : {"Settings open - game controls disabled.",
-                                 "Press F10 to return to the game."}) {
-            ImGui::SetCursorPosX((ImGui::GetWindowWidth() - ImGui::CalcTextSize(line).x) * 0.5f);
-            ImGui::TextUnformatted(line);
-        }
-    }
-    ImGui::End();
-    if (!ImGui::BeginMainMenuBar()) return;
-
-    ImGui::TextUnformatted("Resident Evil 4 Wii");
-    ImGui::Separator();
-    const auto resolutionIt = std::find_if(kResolutions.begin(), kResolutions.end(), [](const ResolutionItem& item) {
-        return std::fabs(item.scale - g_resolutionScale) < 0.001f;
-    });
-    const char* resolutionLabel = resolutionIt != kResolutions.end() ? resolutionIt->label : "Custom";
-    const std::string resolutionMenuLabel = std::string("Resolution: ") + resolutionLabel;
-    if (ImGui::BeginMenu(resolutionMenuLabel.c_str())) {
-        for (const auto& resolution : kResolutions) {
-            const bool selected = std::fabs(resolution.scale - g_resolutionScale) < 0.001f;
-            const bool disabled = IsHighFrameRateMode() && IsHighResolutionScale(resolution.scale);
-            ImGui::BeginDisabled(disabled);
-            const bool clicked = ImGui::MenuItem(resolution.label, nullptr, selected);
-            ImGui::EndDisabled();
-            if (clicked) {
-                SetResolutionScale(resolution.scale);
-            }
-        }
-        uint32_t pictureWidth = 0;
-        uint32_t pictureHeight = 0;
-        AuroraGetPictureSize(&pictureWidth, &pictureHeight);
-        ImGui::Separator();
-        ImGui::TextDisabled("Rendering %ux%u", pictureWidth, pictureHeight);
-        ImGui::EndMenu();
-    }
-
-    const DisplaySettings::Settings display = DisplaySettings::Current();
-    const auto aspectIt = std::find_if(kAspects.begin(), kAspects.end(), [&](const AspectItem& item) {
-        return item.mode == display.aspect;
-    });
-    const std::string aspectMenuLabel =
-        std::string("Aspect: ") + (aspectIt != kAspects.end() ? aspectIt->label : "Custom");
-    if (ImGui::BeginMenu(aspectMenuLabel.c_str())) {
-        for (const auto& aspect : kAspects) {
-            if (ImGui::MenuItem(aspect.label, nullptr, aspect.mode == display.aspect)) {
-                SetAspectMode(aspect.mode);
-            }
-        }
-        // The game reads 4:3 versus widescreen once, at boot.
-        if ((display.aspect != DisplaySettings::kAspect4x3) != DisplaySettings::GameWidescreen()) {
-            ImGui::Separator();
-            ImGui::TextDisabled("Switching between 4:3 and widescreen takes effect after a restart.");
-        }
-        ImGui::EndMenu();
-    }
-
-    if (ImGui::BeginMenu("Graphics")) {
-        DrawGraphicsSettings();
-        ImGui::EndMenu();
-    }
-
-    if (ImGui::BeginMenu("Game")) {
-        DrawGameMenu();
-        ImGui::EndMenu();
-    }
-
-    if (ImGui::MenuItem("Cheats", nullptr, g_cheatsWindowOpen)) g_cheatsWindowOpen = !g_cheatsWindowOpen;
-
-    if (ImGui::BeginMenu("Controller settings")) {
-        DrawControllerSettings();
-        // Nest capture under this menu so opening/closing the modal preserves
-        // the settings popup and its current port and scroll position.
-        DrawRebindPrompt();
-        ImGui::EndMenu();
-    }
-
-    if (ImGui::BeginMenu("LAN Play")) {
-        DrawLanPlaySettings();
-        ImGui::EndMenu();
-    }
-
-    const std::string audioLabel = g_audioMuted
-        ? "Audio: Muted"
-        : "Audio: " + std::to_string(g_audioVolumePercent) + "%";
-    // Keep the popup ID stable while the Master slider changes the visible
-    // label. Without the ### suffix, ImGui treats every new percentage as a
-    // different menu and closes the popup on the first drag update.
-    const std::string audioMenuLabel = audioLabel + "###AudioSettingsMenu";
-    if (ImGui::BeginMenu(audioMenuLabel.c_str())) {
-        DrawAudioSettings();
-        DrawRebindPrompt();
-        ImGui::EndMenu();
-    }
-
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const float hideWidth = ImGui::CalcTextSize("Hide (F10)").x + style.FramePadding.x * 2.0f;
-    const float exitWidth = ImGui::CalcTextSize("X").x + style.FramePadding.x * 2.0f;
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
-                                  ImGui::GetWindowWidth() - hideWidth - exitWidth - style.ItemSpacing.x - 8.0f));
-    if (ImGui::MenuItem("Hide (F10)")) {
-        SetTopBarVisible(false);
-    }
-    if (ImGui::MenuItem("X")) {
-        g_exitPromptOpen = true;
-    }
-    ImGui::EndMainMenuBar();
+    f10::DrawWindow();
 }
 
 bool IsToggleKey(const SDL_Event& event, SDL_Scancode code) {
@@ -2496,16 +3604,47 @@ void PersistDisplayModeIfChanged() {
     RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(active)]));
 }
 
+// Game thread: settings Config.toml does not have yet take the app's old values, then apply.
+void ApplyPendingImport() {
+    std::optional<KeyboardMouseImport> values;
+    {
+        std::lock_guard<std::mutex> lock(g_importMutex);
+        values.swap(g_pendingImport);
+    }
+    if (!values) {
+        return;
+    }
+    Keybinds::ImportFromApp(values->keys);
+    const auto keep = [](const char* key, double value) {
+        if (!RuntimeConfigFile::HasGameValue(key)) RuntimeConfigFile::SetGameValue(key, value);
+    };
+    keep("keyboard_camera_sensitivity", values->keyboardCamera);
+    keep("keyboard_aim_sensitivity", values->keyboardAim);
+    keep("keyboard_invert_camera_y", values->keyboardInvertCameraY ? 1 : 0);
+    keep("mouse_aim", values->mouseAim ? 1 : 0);
+    keep("mouse_camera_sensitivity", values->mouseCamera);
+    keep("mouse_aim_sensitivity", values->mouseAimSensitivity);
+    keep("mouse_invert_camera_y", values->mouseInvertCameraY ? 1 : 0);
+    keep("mouse_invert_aim_y", values->mouseInvertAimY ? 1 : 0);
+    keep("mouse_camera_locked", values->mouseCameraLocked ? 1 : 0);
+    ApplyGameOptions("keyboard");
+    ApplyGameOptions("mouse");
+}
+
 void ApplyInputBlockState() {
     const bool blocked = controller_mapping_wizard::IsActive() || g_rebind.active ||
                          g_exitPromptOpen || g_topBarVisible || StartupScreenVisible();
     PADBlockInput(blocked);
     InputBindings::SetInputBlocked(blocked);
+    if (blocked) {
+        WPAD_HLE_StopAllMotors();
+    }
 }
 } // namespace
 
 void InitializeRuntimeSettings() noexcept {
     PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
+    WPAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
     InputBindings::Reload();
     controller_mapping_wizard::LoadPersistedMappings();
     ApplyConfiguredMappings();
@@ -2535,6 +3674,20 @@ void InitializeRuntimeSettings() noexcept {
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);
     aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
+#if !defined(__ANDROID__)
+    // The Android app's Settings rows, kept in Config.toml [game] here. Texture Detail is read at start.
+    g_startTextureFilter = OptI("texture_filter");
+    aurora_set_texture_filter(g_startTextureFilter);
+    for (const char* key : {"cheat_unlock_all", "cheat_infinite_health", "cheat_infinite_ammo", "cheat_play_as",
+                            "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_qte",
+                            "cheat_item_stack", "cheat_biggest_case", "cheat_one_shot", "cheat_steady_aim"}) {
+        if (RuntimeConfigFile::GameValues().count(key) != 0) g_cheatsFromConfig = true;
+    }
+    ApplyGameOptions();
+#else
+    ApplyGameOptions("keyboard");
+    ApplyGameOptions("mouse");
+#endif
     g_strapInputAccepted.store(false, std::memory_order_relaxed);
     g_startupDismissFrame.store(UINT64_MAX, std::memory_order_relaxed);
     g_bootShadersReady.store(false, std::memory_order_relaxed);
@@ -2545,6 +3698,7 @@ void InitializeRuntimeSettings() noexcept {
 }
 
 void HandleEvents(const AuroraEvent* events) noexcept {
+    ApplyPendingImport();
     if (!events) {
         return;
     }
@@ -2571,11 +3725,29 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             g_displayMode = static_cast<int>(aurora_get_display_mode());
             RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(g_displayMode)]));
         }
-        if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_F10)) {
+        // F10 Settings: Q / E (or LB / RB) change the tab, Z / C the sub-tab.
+        if (g_topBarVisible && !g_rebind.active && !f10::ModalOpen() && Keybinds::Capturing() < 0 &&
+            !ImGui::GetIO().WantTextInput) {
+            if (IsToggleKey(ev->sdl, SDL_SCANCODE_Q)) f10::StepTab(-1);
+            if (IsToggleKey(ev->sdl, SDL_SCANCODE_E)) f10::StepTab(1);
+            if (IsToggleKey(ev->sdl, SDL_SCANCODE_Z)) f10::StepSubTab(-1);
+            if (IsToggleKey(ev->sdl, SDL_SCANCODE_C)) f10::StepSubTab(1);
+            if (ev->sdl.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                if (ev->sdl.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) f10::StepTab(-1);
+                if (ev->sdl.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) f10::StepTab(1);
+            }
+        }
+        if (!g_rebind.active && !f10::ModalOpen() && IsToggleKey(ev->sdl, SDL_SCANCODE_F10)) {
             SetTopBarVisible(!g_topBarVisible);
+            if (g_topBarVisible) {
+                f10::TakeRequestedPage();
+            } else if (f10::g_customCrashNoticeShown) {
+                f10::g_customCrashNoticeShown = false;
+                CustomCheats::ClearDisabledAfterCrash();
+            }
             ApplyInputBlockState();
         }
-        if (!g_rebind.active && g_muteHotkey != PAD_KEY_INVALID &&
+        if (!g_rebind.active && !ImGui::GetIO().WantTextInput && g_muteHotkey != PAD_KEY_INVALID &&
             IsToggleKey(ev->sdl, static_cast<SDL_Scancode>(g_muteHotkey))) {
             g_audioMuted = !g_audioMuted;
             AudioBackend::Instance().SetMuted(g_audioMuted);
@@ -2583,11 +3755,15 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         }
         // Escape is the game's + (its pause menus, Keybinds); here it only closes the F10 bar
         // or the quit prompt.
-        if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
+        if (!g_rebind.active && !f10::ModalOpen() && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
             if (g_exitPromptOpen) {
                 g_exitPromptOpen = false;
             } else if (g_topBarVisible) {
                 SetTopBarVisible(false);
+                if (f10::g_customCrashNoticeShown) {
+                    f10::g_customCrashNoticeShown = false;
+                    CustomCheats::ClearDisabledAfterCrash();
+                }
             }
             Keybinds::SuppressUntilReleased();
             ApplyInputBlockState();
@@ -2761,7 +3937,6 @@ void Draw() noexcept {
     DrawSpeedrunTimer();
     DrawAutoSaveNotice();
     DrawTopBar();
-    DrawCheatsWindow();
     DrawExitPrompt();
     controller_mapping_wizard::Draw();
     ApplyInputBlockState();
@@ -2787,4 +3962,99 @@ void NotifyStrapInputAccepted() noexcept {
 }
 
 void AdvancePresentedFrame() noexcept { ++g_presentedFrame; }
+bool OverlayOpen() noexcept {
+    return g_topBarVisible;
+}
+
+void RequestPage(int tab, int subTab) noexcept {
+    if (tab < 0) return;
+    g_requestedPage.store((tab << 8) | std::clamp(subTab, 0, 255), std::memory_order_release);
+}
+
+void ImportKeyboardMouse(const KeyboardMouseImport& values) noexcept {
+    std::lock_guard<std::mutex> lock(g_importMutex);
+    g_pendingImport = values;
+}
+
+void SetAppOptions(const std::string& entries) noexcept {
+#if defined(__ANDROID__)
+    std::lock_guard<std::mutex> lock(g_appOptionsMutex);
+    size_t pos = 0;
+    while (pos < entries.size()) {
+        size_t end = entries.find('|', pos);
+        if (end == std::string::npos) end = entries.size();
+        const size_t eq = entries.find('=', pos);
+        if (eq != std::string::npos && eq > pos && eq < end) {
+            const std::string key = entries.substr(pos, eq - pos);
+            const std::string raw = entries.substr(eq + 1, end - eq - 1);
+            char* parsedEnd = nullptr;
+            const double value = std::strtod(raw.c_str(), &parsedEnd);
+            if (parsedEnd != raw.c_str() && std::isfinite(value)) {
+                if (!g_startTextureFilterSet && key == "texture_filter") {
+                    g_startTextureFilter = static_cast<int>(std::lround(value));
+                    g_startTextureFilterSet = true;
+                }
+                if (!g_startSixtyFpsModeSet && key == "sixty_fps_mode") {
+                    g_startSixtyFpsMode = static_cast<int>(std::lround(value));
+                    g_startSixtyFpsModeSet = true;
+                }
+                if (key == "cheats_enabled") {
+                    CustomCheats::SetBuildCheatsEnabled(std::lround(value) != 0);
+                }
+                if (g_pendingAppOptions.count(key) == 0) {
+                    g_appOptions[key] = value;
+                }
+            }
+        }
+        pos = end + 1;
+    }
+#else
+    (void)entries;
+#endif
+}
+
+std::string TakeAppOptions() noexcept {
+#if defined(__ANDROID__)
+    std::unordered_map<std::string, double> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_appOptionsMutex);
+        if (g_pendingAppOptions.empty()) return {};
+        pending.swap(g_pendingAppOptions);
+    }
+    std::string out;
+    for (const auto& [key, value] : pending) {
+        if (!out.empty()) out.push_back('|');
+        char buf[64];
+        const double rounded = std::round(value);
+        if (std::fabs(value - rounded) < 1e-6 && std::fabs(rounded) < 1e15) {
+            std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(rounded));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.6g", value);
+        }
+        out += key;
+        out.push_back('=');
+        out += buf;
+    }
+    return out;
+#else
+    return {};
+#endif
+}
+
+bool TakeOpenPhoneSettings() noexcept {
+#if defined(__ANDROID__)
+    return g_openPhoneSettings.exchange(false, std::memory_order_acq_rel);
+#else
+    return false;
+#endif
+}
+
+bool OverlayHoldsPause() noexcept {
+    if (!g_pausedByF10.load()) {
+        return false;
+    }
+    HostSuspend::RequestPauseWithTick(&PausedTick);
+    return true;
+}
+
 } // namespace settings_overlay

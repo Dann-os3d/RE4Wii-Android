@@ -42,6 +42,11 @@ if ($Mode -in 'build', 'cycle') {
         ForEach-Object { "$_" } | Out-File (Join-Path $logs 'win-build.log') -Encoding utf8
     $code = $LASTEXITCODE
     "build exit $code"
+    # The overlay and F10 Settings font (aurora imgui.cpp loads fonts/Roboto-Medium.ttf from the working folder,
+    # which is the APK's assets on Android).
+    $fonts = Join-Path $bd 'fonts'
+    New-Item -ItemType Directory -Force $fonts | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot '..\app\src\main\assets\fonts\Roboto-Medium.ttf') $fonts -Force
     if ($code -ne 0) {
         Select-String -Path (Join-Path $logs 'win-build.log') -Pattern 'error:|undefined symbol' |
             Select-Object -First 5 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(240, $_.Line.Length)) }

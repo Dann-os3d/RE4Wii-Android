@@ -5,6 +5,7 @@
 #include <aurora/gfx.h>
 
 #include "cheats.h"
+#include "custom_cheats.h"
 #include "game_tweaks.h"
 #include "minimap.h"
 #include "crosshair.h"
@@ -29,6 +30,7 @@
 #include <jni.h>
 
 #include <atomic>
+#include <cstdio>
 
 namespace ShaderWait {  // main.cpp
 extern std::atomic<uint32_t> g_state;
@@ -68,6 +70,8 @@ bool RestartGame() {
 
 extern "C" {
 
+uint32_t WPAD_HLE_GetRumbleState();
+
 // GameActivity.nativeSetTouchState: the on-screen Classic Controller buttons
 // (VirtualRemote::TouchButton bits) for player 1. Called from the UI thread on every change.
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetTouchState(JNIEnv*, jclass, jint buttons)
@@ -90,6 +94,12 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetTouchSticks(
     JNIEnv*, jclass, jfloat leftX, jfloat leftY, jfloat rightX, jfloat rightY)
 {
     VirtualRemote::SetTouchSticks(leftX, leftY, rightX, rightY);
+}
+
+// GameActivity.nativeSetGyroAim: gyro aiming tilt (-1..1, +y up), gated natively on aiming from any source.
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetGyroAim(JNIEnv*, jclass, jfloat x, jfloat y)
+{
+    VirtualRemote::SetGyroAim(x, y);
 }
 
 // GameActivity.nativeTouchLook: Touch camera, Swipe (GameTweaks::TouchLook).
@@ -263,10 +273,23 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetCameraDistanc
     GameTweaks::SetCameraDistance(static_cast<float>(distance));
 }
 
-// GameActivity.nativeSetSpeedrunMode: Settings > Display > Speedrun Mode (game_tweaks.cpp).
+// GameActivity.nativeSetSpeedrunMode: Settings > Speedrun > Speedrun Mode (game_tweaks.cpp).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetSpeedrunMode(JNIEnv*, jclass, jboolean on)
 {
     GameTweaks::SetSpeedrunMode(on == JNI_TRUE);
+}
+
+// GameActivity.nativeSetSpeedrunOverlay: Settings > Speedrun (corner, size %, background %, kSpeedrunShow* bits).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetSpeedrunOverlay(JNIEnv*, jclass, jint corner,
+                                                                                   jint sizePercent,
+                                                                                   jint opacityPercent, jint shows)
+{
+    GameTweaks::SpeedrunOverlay overlay;
+    overlay.corner = corner;
+    overlay.sizePercent = sizePercent;
+    overlay.opacityPercent = opacityPercent;
+    overlay.shows = static_cast<uint32_t>(shows);
+    GameTweaks::SetSpeedrunOverlay(overlay);
 }
 
 // GameActivity.nativeSetAutoRun: Settings > Controls > Auto Run (game_tweaks.cpp).
@@ -281,16 +304,14 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetToggleAim(JNI
     GameTweaks::SetToggleAim(on == JNI_TRUE);
 }
 
-// GameActivity.nativeSetControlOptions: Settings > Controls, the gamepad, Toggle Run and the mouse
-// (virtual_remote.h).
+// GameActivity.nativeSetControlOptions: Settings > Controls, the gamepad and Toggle Run (virtual_remote.h).
+// The mouse is F10's (settings_overlay.cpp, Config.toml [game]).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetControlOptions(JNIEnv*, jclass, jboolean alternate,
                                                                                 jboolean swapFace, jint deadZone,
-                                                                                jint range, jboolean toggleRun,
-                                                                                jboolean mouseAim, jfloat mouseSensitivity)
+                                                                                jint range, jboolean toggleRun)
 {
     VirtualRemote::SetPadOptions(alternate == JNI_TRUE, swapFace == JNI_TRUE, deadZone, range);
     VirtualRemote::SetToggleRun(toggleRun == JNI_TRUE);
-    VirtualRemote::SetMouseAim(mouseAim == JNI_TRUE, mouseSensitivity);
 }
 
 // GameActivity.nativeSetStickOptions: Settings > Controls > Swap Sticks, Invert Camera Y, Right Stick Axes
@@ -302,14 +323,78 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetStickOptions(
     VirtualRemote::SetStickOptions(swapSticks == JNI_TRUE, invertRightY == JNI_TRUE, rightAxisX, rightAxisY);
 }
 
-// GameActivity.nativeSetKeyboardKeys: Settings > Controls > Keyboard Keys (keybinds.h SetFromApp).
-JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetKeyboardKeys(JNIEnv* env, jclass, jstring keys)
+// GameActivity.nativeImportKeyboardMouse: once, the app's old Settings > Controls keyboard / mouse rows into
+// Config.toml, where F10 keeps them now (settings_overlay.h ImportKeyboardMouse).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeImportKeyboardMouse(
+    JNIEnv* env, jclass, jstring keys, jfloat keyboardCamera, jfloat keyboardAim, jboolean keyboardInvertCameraY,
+    jboolean mouseAim, jfloat mouseCamera, jfloat mouseAimSensitivity, jboolean mouseInvertCameraY,
+    jboolean mouseInvertAimY, jboolean mouseCameraLocked)
 {
+    settings_overlay::KeyboardMouseImport values;
     const char* text = keys != nullptr ? env->GetStringUTFChars(keys, nullptr) : nullptr;
-    Keybinds::SetFromApp(text != nullptr ? text : "");
+    values.keys = text != nullptr ? text : "";
     if (text != nullptr) {
         env->ReleaseStringUTFChars(keys, text);
     }
+    values.keyboardCamera = static_cast<float>(keyboardCamera);
+    values.keyboardAim = static_cast<float>(keyboardAim);
+    values.keyboardInvertCameraY = keyboardInvertCameraY == JNI_TRUE;
+    values.mouseAim = mouseAim == JNI_TRUE;
+    values.mouseCamera = static_cast<float>(mouseCamera);
+    values.mouseAimSensitivity = static_cast<float>(mouseAimSensitivity);
+    values.mouseInvertCameraY = mouseInvertCameraY == JNI_TRUE;
+    values.mouseInvertAimY = mouseInvertAimY == JNI_TRUE;
+    values.mouseCameraLocked = mouseCameraLocked == JNI_TRUE;
+    settings_overlay::ImportKeyboardMouse(values);
+}
+
+// GameActivity.nativeF10Open: the F10 window is up; the app then passes touches and the mouse to it.
+JNIEXPORT jboolean JNICALL Java_com_shiinobu_re4_GameActivity_nativeF10Open(JNIEnv*, jclass)
+{
+    return settings_overlay::OverlayOpen() ? JNI_TRUE : JNI_FALSE;
+}
+
+// GameActivity.nativeF10Page: the tab and sub-tab F10 opens on next (e.g. Controls=3, Gamepad=2 / KB&M=3).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeF10Page(JNIEnv*, jclass, jint tab, jint subTab)
+{
+    settings_overlay::RequestPage(tab, subTab);
+}
+
+// GameActivity.nativeSetAppOptions: Android AppSettings mirror ("k=v|k=v") for F10's app-owned rows.
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetAppOptions(JNIEnv* env, jclass, jstring entries)
+{
+    if (env == nullptr || entries == nullptr) return;
+    const char* text = env->GetStringUTFChars(entries, nullptr);
+    if (text != nullptr) {
+        settings_overlay::SetAppOptions(text);
+        env->ReleaseStringUTFChars(entries, text);
+    }
+}
+
+// GameActivity.nativeTakeAppOptions: pending F10 edits ("k=v|k=v") for Java to persist and apply, else null.
+JNIEXPORT jstring JNICALL Java_com_shiinobu_re4_GameActivity_nativeTakeAppOptions(JNIEnv* env, jclass)
+{
+    const std::string out = settings_overlay::TakeAppOptions();
+    if (out.empty()) return nullptr;
+    return env->NewStringUTF(out.c_str());
+}
+
+// GameActivity.nativeTakeOpenPhoneSettings: true once after F10's System > Phone Settings button is pressed.
+JNIEXPORT jboolean JNICALL Java_com_shiinobu_re4_GameActivity_nativeTakeOpenPhoneSettings(JNIEnv*, jclass)
+{
+    return settings_overlay::TakeOpenPhoneSettings() ? JNI_TRUE : JNI_FALSE;
+}
+
+// GameActivity.nativeReloadCustomCheats: re-reads GeckoCodes/RB4E08.ini after the Android UI edits it.
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeReloadCustomCheats(JNIEnv*, jclass)
+{
+    CustomCheats::RequestReload();
+}
+
+// GameActivity.nativeMouseAim: F10's Mouse Aim (the app lets the mouse through to the game while it is on).
+JNIEXPORT jboolean JNICALL Java_com_shiinobu_re4_GameActivity_nativeMouseAim(JNIEnv*, jclass)
+{
+    return VirtualRemote::MouseAimEnabled() ? JNI_TRUE : JNI_FALSE;
 }
 
 // GameActivity.nativeQteTap: a tap on the picture answers the quick-time prompt on screen.
@@ -330,10 +415,31 @@ JNIEXPORT jint JNICALL Java_com_shiinobu_re4_GameActivity_nativeAimLatched(JNIEn
     return static_cast<jint>(VirtualRemote::AimLatched());
 }
 
-// GameActivity.nativeSetAimSensitivity: Settings > Controls > Aim Sensitivity (game_tweaks.cpp).
+// GameActivity.nativeSetAimSensitivity: Settings > Controls > Aim Sensitivity (legacy wrapper).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetAimSensitivity(JNIEnv*, jclass, jfloat scale)
 {
     GameTweaks::SetAimSensitivity(static_cast<float>(scale));
+}
+
+// GameActivity.nativeSetGamepadSensitivity: Settings > Controls > Gamepad camera / aim sensitivity and
+// Invert Aim Y (virtual_remote.h). Keyboard and mouse ones are F10's.
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetGamepadSensitivity(JNIEnv*, jclass, jfloat camera,
+                                                                                     jfloat aim, jboolean invertAimY)
+{
+    VirtualRemote::SetGamepadSensitivity(static_cast<float>(camera), static_cast<float>(aim),
+                                         invertAimY == JNI_TRUE);
+}
+
+// GameActivity.nativeSetGamepadCamera: Settings > Controls > Gamepad Camera (Free / Locked).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetGamepadCamera(JNIEnv*, jclass, jboolean locked)
+{
+    VirtualRemote::SetGamepadCameraLocked(locked == JNI_TRUE);
+}
+
+// GameActivity.nativeSetLeftStickAxes: Gamepad Buttons > Move (Left Stick), SDL joystick axis numbers or -1.
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetLeftStickAxes(JNIEnv*, jclass, jint axisX, jint axisY)
+{
+    VirtualRemote::SetLeftStickAxes(axisX, axisY);
 }
 
 // GameActivity.nativeSetGamepadMap: Settings > Controls > Gamepad Buttons (virtual_remote.h).
@@ -434,7 +540,7 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetBackground(JN
 {
     if (background) {
         HostSuspend::RequestPause(true);
-    } else {
+    } else if (!settings_overlay::OverlayHoldsPause()) {
         HostSuspend::RequestResume();
     }
 }
@@ -453,6 +559,26 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetMenuPause(JNI
 JNIEXPORT jboolean JNICALL Java_com_shiinobu_re4_GameActivity_nativeGamePaused(JNIEnv*, jclass)
 {
     return HostSuspend::Paused() ? JNI_TRUE : JNI_FALSE;
+}
+
+// GameActivity.nativeLog: appends one diagnostic line from Java to console.log (stderr is unbuffered
+// and redirected to the run's console.log by InitializeProcessTranscript).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeLog(JNIEnv* env, jclass, jstring message)
+{
+    if (env == nullptr || message == nullptr) {
+        return;
+    }
+    const char* text = env->GetStringUTFChars(message, nullptr);
+    if (text != nullptr) {
+        std::fprintf(stderr, "%s\n", text);
+        env->ReleaseStringUTFChars(message, text);
+    }
+}
+
+// GameActivity.nativeRumbleState: channel-0 WPAD motor state (bits 0..3 = last 4 samples, bits 8..31 = counter).
+JNIEXPORT jint JNICALL Java_com_shiinobu_re4_GameActivity_nativeRumbleState(JNIEnv*, jclass)
+{
+    return static_cast<jint>(WPAD_HLE_GetRumbleState());
 }
 
 } // extern "C"

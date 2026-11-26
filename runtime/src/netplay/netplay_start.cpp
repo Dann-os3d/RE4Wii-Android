@@ -45,6 +45,8 @@ bool g_isHost = false;
 
 constexpr const char* kSaveFile = "title/00010000/534d4e45/data/wiimj2d.sav";
 
+} // namespace
+
 [[noreturn]] void RestartProcess() {
 #if defined(_WIN32)
     wchar_t exe[MAX_PATH] = {};
@@ -74,8 +76,6 @@ constexpr const char* kSaveFile = "title/00010000/534d4e45/data/wiimj2d.sav";
 #endif
     std::_Exit(0);
 }
-
-} // namespace
 
 bool Restart(const NetplayLobby::Plan& plan) {
     std::error_code ec;

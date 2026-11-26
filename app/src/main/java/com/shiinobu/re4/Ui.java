@@ -9,8 +9,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -72,10 +74,16 @@ final class Ui {
         return shape;
     }
 
-    /** `box`, lighter while pressed. */
+    /** `box`, lighter while pressed, with a bright border while focused by gamepad/keyboard. */
     static Drawable touchBox(Context context, int fill, int border, float radiusDp) {
+        final StateListDrawable states = new StateListDrawable();
+        final GradientDrawable focused = new GradientDrawable();
+        focused.setColor(fill);
+        focused.setStroke(dp(context, 2), GRAB_ON);
+        states.addState(new int[] {android.R.attr.state_focused}, focused);
+        states.addState(new int[0], box(context, fill, border, 0));
         return new RippleDrawable(ColorStateList.valueOf(Color.argb(60, 66, 150, 250)),
-                box(context, fill, border, 0), box(context, Color.WHITE, 0, 0));
+                states, box(context, Color.WHITE, 0, 0));
     }
 
     static TextView text(Context context, String value, float sp, int color) {
@@ -110,7 +118,10 @@ final class Ui {
         chip.setMinHeight(dp(context, 28));
         chip.setBackground(touchBox(context, active ? BUTTON_ON : BUTTON, 0, 0));
         if (!enabled) chip.setAlpha(0.4f);
-        if (enabled && onClick != null) chip.setOnClickListener(onClick);
+        if (enabled && onClick != null) {
+            chip.setFocusable(true);
+            chip.setOnClickListener(onClick);
+        }
         return chip;
     }
 
@@ -206,6 +217,7 @@ final class Ui {
             paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13,
                     context.getResources().getDisplayMetrics()));
             paint.setTextAlign(Paint.Align.CENTER);
+            setFocusable(true);
         }
 
         void setListener(Listener listener) { this.listener = listener; }
@@ -216,13 +228,41 @@ final class Ui {
         }
 
         @Override
+        public boolean onKeyDown(int keyCode, KeyEvent event) {
+            if (!isEnabled()) return super.onKeyDown(keyCode, event);
+            final int delta;
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) delta = -1;
+            else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) delta = 1;
+            else return super.onKeyDown(keyCode, event);
+            final int at = Math.max(0, Math.min(steps, step + delta));
+            if (at != step) {
+                step = at;
+                if (listener != null) {
+                    listener.changed(at);
+                    final Listener l = listener;
+                    final int picked = step;
+                    post(() -> l.released(picked));
+                }
+                invalidate();
+            }
+            return true;
+        }
+
+        @Override
         protected void onDraw(Canvas canvas) {
             final float w = getWidth(), h = getHeight(), pad = 2;
             paint.setColor(FRAME);
             canvas.drawRect(0, 0, w, h, paint);
             final float x = pad + (w - 2 * pad - grab) * step / steps;
-            paint.setColor(held ? GRAB_ON : GRAB);
+            paint.setColor(held || isFocused() ? GRAB_ON : GRAB);
             canvas.drawRect(x, pad, x + grab, h - pad, paint);
+            if (isFocused()) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(getContext(), 2));
+                paint.setColor(GRAB_ON);
+                canvas.drawRect(1, 1, w - 1, h - 1, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
             paint.setColor(TEXT);
             canvas.drawText(label, w / 2, h / 2 - (paint.descent() + paint.ascent()) / 2, paint);
         }

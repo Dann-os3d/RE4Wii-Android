@@ -21,6 +21,17 @@ final class AppSettings {
     /** Render scales offered in the menu; 1x renders 480 lines, whatever the aspect; 0 the screen's own. */
     static final float[] RESOLUTION_SCALES = {0f, 0.5f, 0.75f, 1f, 1.125f, 1.5f, 2f, 3f, 4f};
 
+    /** Per-device camera / aim sensitivity bounds (0.25x..3.0x, step 0.25x, default 1.0x). */
+    static final float SENS_MIN = 0.25f;
+    static final float SENS_MAX = 3.0f;
+    static final float SENS_STEP = 0.25f;
+
+    static float clampSensitivity(float s) {
+        if (!Float.isFinite(s)) return 1f;
+        final float clamped = Math.max(SENS_MIN, Math.min(SENS_MAX, s));
+        return Math.round(clamped / SENS_STEP) * SENS_STEP;
+    }
+
     private static final String FILE = "settings";
     private final SharedPreferences prefs;
     private final Context app;
@@ -37,6 +48,29 @@ final class AppSettings {
         // it on start with it off again (it can still be turned back on in Display settings).
         if (!prefs.getBoolean("show_fps_reset_1", false)) {
             edit().putBoolean("show_fps", false).putBoolean("show_fps_reset_1", true).commit();
+        }
+        // Once: migrate shared camera / aim / mouse / gyro sensitivity keys into per-device keys.
+        // Old keys are kept for one release so downgrades still read them.
+        if (prefs.getInt("controls_sens_migrated", 0) < 1) {
+            final SharedPreferences.Editor e = edit();
+            if (!prefs.contains("touch_camera_sensitivity") && prefs.contains("camera_sensitivity")) {
+                e.putFloat("touch_camera_sensitivity", clampSensitivity(prefs.getFloat("camera_sensitivity", 1f)));
+            }
+            if (prefs.contains("aim_sensitivity")) {
+                final float oldAim = clampSensitivity(prefs.getFloat("aim_sensitivity", 1f));
+                if (!prefs.contains("touch_aim_sensitivity")) e.putFloat("touch_aim_sensitivity", oldAim);
+                if (!prefs.contains("gamepad_aim_sensitivity")) e.putFloat("gamepad_aim_sensitivity", oldAim);
+                if (!prefs.contains("keyboard_aim_sensitivity")) e.putFloat("keyboard_aim_sensitivity", oldAim);
+            }
+            if (prefs.contains("mouse_sensitivity")) {
+                final float oldMouse = clampSensitivity(prefs.getFloat("mouse_sensitivity", 1f));
+                if (!prefs.contains("mouse_camera_sensitivity")) e.putFloat("mouse_camera_sensitivity", oldMouse);
+                if (!prefs.contains("mouse_aim_sensitivity")) e.putFloat("mouse_aim_sensitivity", oldMouse);
+            }
+            if (!prefs.contains("gyro_aim_sensitivity") && prefs.contains("gyro_sensitivity")) {
+                e.putFloat("gyro_aim_sensitivity", clampSensitivity(prefs.getFloat("gyro_sensitivity", 1f)));
+            }
+            e.putInt("controls_sens_migrated", 1).commit();
         }
     }
 
@@ -293,9 +327,24 @@ final class AppSettings {
     int cameraDistance() { return Math.max(0, Math.min(CAMERA_DISTANCES.length - 1, prefs.getInt("camera_distance", 0))); }
     void setCameraDistance(int which) { edit().putInt("camera_distance", which).commit(); }
     float cameraDistanceFactor() { return CAMERA_DISTANCES[cameraDistance()]; }
-    /** Settings > Display > Speedrun Mode: IGT / RTA timer and chapter splits; cheats off (game_tweaks.cpp). */
+    /** Settings > Speedrun > Speedrun Mode: IGT / RTA timer and chapter splits; cheats off (game_tweaks.cpp). */
     boolean speedrunMode() { return prefs.getBoolean("speedrun_mode", false); }
     void setSpeedrunMode(boolean on) { edit().putBoolean("speedrun_mode", on).commit(); }
+    /** Settings > Speedrun > Timer Corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right. */
+    int speedrunCorner() { return Math.max(0, Math.min(3, prefs.getInt("speedrun_corner", 1))); }
+    void setSpeedrunCorner(int which) { edit().putInt("speedrun_corner", which).commit(); }
+    /** Settings > Speedrun > Timer Size, percent (50..250). */
+    int speedrunSize() { return Math.max(50, Math.min(250, prefs.getInt("speedrun_size", 100))); }
+    void setSpeedrunSize(int percent) { edit().putInt("speedrun_size", percent).commit(); }
+    /** Settings > Speedrun > Timer Background, percent (0..100). */
+    int speedrunOpacity() { return Math.max(0, Math.min(100, prefs.getInt("speedrun_opacity", 40))); }
+    void setSpeedrunOpacity(int percent) { edit().putInt("speedrun_opacity", percent).commit(); }
+    /**
+     * Settings > Speedrun > Timer Shows: bit 0 IGT, 1 RTA, 2 chapter, 3 last split; bit 4 Save Splits
+     * (speedrun.csv). game_tweaks.h kSpeedrunShow*.
+     */
+    int speedrunShows() { return prefs.getInt("speedrun_shows", 31) & 31; }
+    void setSpeedrunShows(int bits) { edit().putInt("speedrun_shows", bits & 31).commit(); }
     int aspectMode() { return prefs.getInt("aspect_mode", ASPECT_FILL); }
     void setAspectMode(int mode) { edit().putInt("aspect_mode", mode).commit(); }
 
@@ -386,19 +435,97 @@ final class AppSettings {
     float touchOpacity() { return prefs.getFloat("touch_opacity", 0.6f); }
     void setTouchOpacity(float opacity) { edit().putFloat("touch_opacity", opacity).commit(); }
 
-    /** Touch camera drag and drag-to-aim speed, 1 = default. */
-    float cameraSensitivity() { return prefs.getFloat("camera_sensitivity", 1f); }
-    void setCameraSensitivity(float s) { edit().putFloat("camera_sensitivity", s).commit(); }
-    /** Settings > Controls > Aim Sensitivity: the sight's speed (touch drag, touch sticks, gamepad). */
-    float aimSensitivity() { return prefs.getFloat("aim_sensitivity", 1f); }
-    void setAimSensitivity(float s) { edit().putFloat("aim_sensitivity", s).commit(); }
+    /** Legacy touch camera sensitivity wrapper (migrated to touch_camera_sensitivity). */
+    float cameraSensitivity() { return touchCameraSensitivity(); }
+    void setCameraSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("camera_sensitivity", c).putFloat("touch_camera_sensitivity", c).commit();
+    }
+    /** Legacy shared aim sensitivity wrapper (migrated to touch/gamepad/keyboard_aim_sensitivity). */
+    float aimSensitivity() { return touchAimSensitivity(); }
+    void setAimSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("aim_sensitivity", c).putFloat("touch_aim_sensitivity", c)
+                .putFloat("gamepad_aim_sensitivity", c).putFloat("keyboard_aim_sensitivity", c).commit();
+    }
+
+    // Per-device camera & aim sensitivities (0.25..3.0, step 0.25, default 1.0) and invert Y flags.
+    float touchCameraSensitivity() { return clampSensitivity(prefs.getFloat("touch_camera_sensitivity", 1f)); }
+    void setTouchCameraSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("touch_camera_sensitivity", c).putFloat("camera_sensitivity", c).commit();
+    }
+    float touchAimSensitivity() { return clampSensitivity(prefs.getFloat("touch_aim_sensitivity", 1f)); }
+    void setTouchAimSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("touch_aim_sensitivity", c).putFloat("aim_sensitivity", c).commit();
+    }
+    boolean touchInvertCameraY() { return prefs.getBoolean("touch_invert_camera_y", false); }
+    void setTouchInvertCameraY(boolean on) { edit().putBoolean("touch_invert_camera_y", on).commit(); }
+
+    float gamepadCameraSensitivity() { return clampSensitivity(prefs.getFloat("gamepad_camera_sensitivity", 1f)); }
+    void setGamepadCameraSensitivity(float s) {
+        edit().putFloat("gamepad_camera_sensitivity", clampSensitivity(s)).commit();
+    }
+    float gamepadAimSensitivity() { return clampSensitivity(prefs.getFloat("gamepad_aim_sensitivity", 1f)); }
+    void setGamepadAimSensitivity(float s) {
+        edit().putFloat("gamepad_aim_sensitivity", clampSensitivity(s)).commit();
+    }
+    boolean gamepadInvertAimY() { return prefs.getBoolean("gamepad_invert_aim_y", false); }
+    void setGamepadInvertAimY(boolean on) { edit().putBoolean("gamepad_invert_aim_y", on).commit(); }
+
+    float keyboardCameraSensitivity() { return clampSensitivity(prefs.getFloat("keyboard_camera_sensitivity", 1f)); }
+    void setKeyboardCameraSensitivity(float s) {
+        edit().putFloat("keyboard_camera_sensitivity", clampSensitivity(s)).commit();
+    }
+    float keyboardAimSensitivity() { return clampSensitivity(prefs.getFloat("keyboard_aim_sensitivity", 1f)); }
+    void setKeyboardAimSensitivity(float s) {
+        edit().putFloat("keyboard_aim_sensitivity", clampSensitivity(s)).commit();
+    }
+    boolean keyboardInvertCameraY() { return prefs.getBoolean("keyboard_invert_camera_y", false); }
+    void setKeyboardInvertCameraY(boolean on) { edit().putBoolean("keyboard_invert_camera_y", on).commit(); }
+
+    float mouseCameraSensitivity() { return clampSensitivity(prefs.getFloat("mouse_camera_sensitivity", 1f)); }
+    void setMouseCameraSensitivity(float s) {
+        edit().putFloat("mouse_camera_sensitivity", clampSensitivity(s)).commit();
+    }
+    float mouseAimSensitivity() { return clampSensitivity(prefs.getFloat("mouse_aim_sensitivity", 1f)); }
+    void setMouseAimSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("mouse_aim_sensitivity", c).putFloat("mouse_sensitivity", c).commit();
+    }
+    boolean mouseInvertCameraY() { return prefs.getBoolean("mouse_invert_camera_y", false); }
+    void setMouseInvertCameraY(boolean on) { edit().putBoolean("mouse_invert_camera_y", on).commit(); }
+    boolean mouseInvertAimY() { return prefs.getBoolean("mouse_invert_aim_y", false); }
+    void setMouseInvertAimY(boolean on) { edit().putBoolean("mouse_invert_aim_y", on).commit(); }
+
     /** Gyro Aim: the phone's turn moves the sight while R or L is held (GyroAim). */
     boolean gyroAim() { return prefs.getBoolean("gyro_aim", false); }
     void setGyroAim(boolean on) { edit().putBoolean("gyro_aim", on).commit(); }
-    float gyroSensitivity() { return prefs.getFloat("gyro_sensitivity", 1f); }
-    void setGyroSensitivity(float s) { edit().putFloat("gyro_sensitivity", s).commit(); }
+    /** Gyro sensor source: 0 Auto (controller if available, else phone), 1 Phone, 2 Controller. */
+    int gyroSource() { return Math.max(0, Math.min(2, prefs.getInt("gyro_source", 0))); }
+    void setGyroSource(int source) { edit().putInt("gyro_source", Math.max(0, Math.min(2, source))).commit(); }
+    float gyroAimSensitivity() { return clampSensitivity(prefs.getFloat("gyro_aim_sensitivity", 1f)); }
+    void setGyroAimSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("gyro_aim_sensitivity", c).putFloat("gyro_sensitivity", c).commit();
+    }
+    /** Reserved for future Gyro Camera option (storage ready, feature out of scope). */
+    float gyroCameraSensitivity() { return clampSensitivity(prefs.getFloat("gyro_camera_sensitivity", 1f)); }
+    void setGyroCameraSensitivity(float s) {
+        edit().putFloat("gyro_camera_sensitivity", clampSensitivity(s)).commit();
+    }
+    /** Legacy gyro sensitivity wrapper (migrated to gyro_aim_sensitivity). */
+    float gyroSensitivity() { return gyroAimSensitivity(); }
+    void setGyroSensitivity(float s) { setGyroAimSensitivity(s); }
     boolean gyroInvertY() { return prefs.getBoolean("gyro_invert_y", false); }
     void setGyroInvertY(boolean on) { edit().putBoolean("gyro_invert_y", on).commit(); }
+    boolean gyroInvertX() { return prefs.getBoolean("gyro_invert_x", false); }
+    void setGyroInvertX(boolean on) { edit().putBoolean("gyro_invert_x", on).commit(); }
+
+    /** Game vibration (in-game rumble): 0 Auto, 1 Phone, 2 Controller, 3 Off. */
+    int gameVibration() { return Math.max(0, Math.min(3, prefs.getInt("game_vibration", 0))); }
+    void setGameVibration(int target) { edit().putInt("game_vibration", Math.max(0, Math.min(3, target))).commit(); }
 
     boolean haptics() { return prefs.getBoolean("haptics", true); }
     void setHaptics(boolean on) { edit().putBoolean("haptics", on).commit(); }
@@ -455,6 +582,12 @@ final class AppSettings {
     void setInvertRightY(boolean on) { edit().putBoolean("invert_right_y", on).commit(); }
     int rightStickAxes() { return prefs.getInt("right_stick_axes", StickAxes.AUTO); }
     void setRightStickAxes(int mode) { edit().putInt("right_stick_axes", mode).commit(); }
+    /** Gamepad Buttons > Move (Left Stick): StickAxes.AUTO (the gamepad mapping's), X_Y, Z_RZ or RX_RY. */
+    int leftStickAxes() { return prefs.getInt("left_stick_axes", StickAxes.AUTO); }
+    void setLeftStickAxes(int mode) { edit().putInt("left_stick_axes", mode).commit(); }
+    /** Gamepad Camera: false Free (the game's own right-stick camera), true Locked (turns Leon). */
+    boolean gamepadCameraLocked() { return prefs.getBoolean("gamepad_camera_locked", false); }
+    void setGamepadCameraLocked(boolean on) { edit().putBoolean("gamepad_camera_locked", on).commit(); }
     /** Off by default since 1.1: saving each room wrote Play As states into the save. */
     boolean autoSave() { return prefs.getBoolean("auto_save_rooms", false); }
     void setAutoSave(boolean on) { edit().putBoolean("auto_save_rooms", on).commit(); }
@@ -465,12 +598,23 @@ final class AppSettings {
     void setStickRange(int percent) { edit().putInt("stick_range", percent).commit(); }
     /** Mouse: a click captures it; it aims while L / R is held and turns Leon otherwise (default on). */
     boolean mouseAim() { return prefs.getBoolean("mouse_aim", true); }
+    /** Settings > Controls > Mouse Camera: false Free (right stick, the default), true Locked (turns Leon). */
+    boolean mouseCameraLocked() { return prefs.getBoolean("mouse_camera_locked", false); }
+    void setMouseCameraLocked(boolean on) { edit().putBoolean("mouse_camera_locked", on).commit(); }
     void setMouseAim(boolean on) { edit().putBoolean("mouse_aim", on).commit(); }
-    float mouseSensitivity() { return prefs.getFloat("mouse_sensitivity", 1f); }
+    /** Legacy mouse sensitivity wrapper (migrated to mouse_camera_sensitivity & mouse_aim_sensitivity). */
+    float mouseSensitivity() { return mouseAimSensitivity(); }
     /** Settings > Controls > Keyboard Keys ("" = the default layout; KeyboardKeys). */
     String keyboardKeys() { return prefs.getString("keyboard_keys", ""); }
     void setKeyboardKeys(String keys) { edit().putString("keyboard_keys", keys).commit(); }
-    void setMouseSensitivity(float s) { edit().putFloat("mouse_sensitivity", s).commit(); }
+    /** 1.3: the keyboard / mouse rows above went to F10 (Config.toml) once; these prefs are read only for that. */
+    boolean keyboardMouseMoved() { return prefs.getBoolean("keyboard_mouse_in_f10", false); }
+    void setKeyboardMouseMoved() { edit().putBoolean("keyboard_mouse_in_f10", true).commit(); }
+    void setMouseSensitivity(float s) {
+        final float c = clampSensitivity(s);
+        edit().putFloat("mouse_sensitivity", c).putFloat("mouse_camera_sensitivity", c)
+                .putFloat("mouse_aim_sensitivity", c).commit();
+    }
 
     String touchLayout() { return prefs.getString("touch_layout", ""); }
 

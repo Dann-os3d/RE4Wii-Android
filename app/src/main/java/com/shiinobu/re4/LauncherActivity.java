@@ -371,6 +371,8 @@ public final class LauncherActivity extends Activity {
             if (driver != null) Toast.makeText(this, driver, Toast.LENGTH_LONG).show();
             final String lost = GpuDrivers.checkGpuLost(this, new AppSettings(this));
             if (lost != null) Toast.makeText(this, lost, Toast.LENGTH_LONG).show();
+            final String cheatsOff = GeckoCodes.checkCrashRecovery(this);
+            if (cheatsOff != null) Toast.makeText(this, cheatsOff, Toast.LENGTH_LONG).show();
         }
         // Back from "Allow from this source": carry on with the update that was waiting for it.
         if (waitingUpdate != null && Updater.canInstall(this)) {

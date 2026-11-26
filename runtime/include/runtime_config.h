@@ -812,6 +812,64 @@ inline std::string FormatString(std::string_view value) {
     return toml::format(toml::value(std::string(value)));
 }
 
+// The [game] table: on the desktop, F10 Settings keeps here the options that the Android app keeps in its
+// own preferences (laser color, minimap, mouse aim, ...). Numbers and booleans only, read once and cached.
+inline std::map<std::string, double>& GameValues() {
+    static std::map<std::string, double> values = [] {
+        std::map<std::string, double> out;
+        std::ifstream file(ResolveConfigPath(), std::ios::binary);
+        if (!file) return out;
+        try {
+            const toml::value doc = toml::parse(file, PathToUtf8(ResolveConfigPath()));
+            if (doc.is_table() && doc.contains("game") && doc.at("game").is_table()) {
+                for (const auto& [key, value] : doc.at("game").as_table()) {
+                    if (value.is_integer()) out[key] = static_cast<double>(value.as_integer());
+                    else if (value.is_floating()) out[key] = value.as_floating();
+                    else if (value.is_boolean()) out[key] = value.as_boolean() ? 1.0 : 0.0;
+                }
+            }
+        } catch (const std::exception&) {
+        }
+        // One-time migration from shared aim_sensitivity / mouse_sensitivity to per-device keys.
+        // Old keys remain untouched in Config.toml for one release.
+        const auto migrateIfMissing = [&](const char* from, const char* to) {
+            if (out.find(to) == out.end()) {
+                if (const auto it = out.find(from); it != out.end()) {
+                    out[to] = it->second;
+                }
+            }
+        };
+        migrateIfMissing("aim_sensitivity", "gamepad_aim_sensitivity");
+        migrateIfMissing("aim_sensitivity", "keyboard_aim_sensitivity");
+        migrateIfMissing("mouse_sensitivity", "mouse_camera_sensitivity");
+        migrateIfMissing("mouse_sensitivity", "mouse_aim_sensitivity");
+        return out;
+    }();
+    return values;
+}
+
+inline bool HasGameValue(const std::string& key) {
+    const auto& values = GameValues();
+    return values.find(key) != values.end();
+}
+
+inline double GameValue(const std::string& key, double fallback) {
+    const auto& values = GameValues();
+    const auto found = values.find(key);
+    return found != values.end() ? found->second : fallback;
+}
+
+inline bool SetGameValue(const std::string& key, double value) {
+    GameValues()[key] = value;
+    std::ostringstream formatted;
+    if (value == std::floor(value) && std::fabs(value) < 1e9) {
+        formatted << static_cast<long long>(value);
+    } else {
+        formatted << value;
+    }
+    return WriteSetting("game", key, formatted.str());
+}
+
 inline bool SetResolutionMultiplier(float value) {
     Mutable().resolutionMultiplier = value;
     std::ostringstream formatted;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <aurora/aurora.h>
 #include <aurora/event.h>
 
@@ -57,4 +58,35 @@ int32_t Aspect() noexcept;
 enum class Volume { Master, Music, SoundEffects };
 void SetVolumePercent(Volume which, int percent, bool save) noexcept;
 int VolumePercent(Volume which) noexcept;
+// F10 open (Android: the app lets touches and the mouse through to it while it is).
+bool OverlayOpen() noexcept;
+// The tab and sub-tab F10 shows the next time it opens (e.g. Android Settings' "Open" rows).
+void RequestPage(int tab, int subTab) noexcept;
+// Android back from the background: F10 still open keeps its pause (with the window drawn) instead
+// of the game resuming under it. False when F10 holds no pause.
+bool OverlayHoldsPause() noexcept;
+
+// The Android app's old Settings > Controls keyboard / mouse rows, moved once into Config.toml, where
+// F10 keeps them now. Values Config.toml already has stay. Any thread; applied on the game thread.
+struct KeyboardMouseImport {
+    std::string keys;  // keybinds.h ImportFromApp format
+    float keyboardCamera = 1.0f;
+    float keyboardAim = 1.0f;
+    bool keyboardInvertCameraY = false;
+    bool mouseAim = true;
+    float mouseCamera = 1.0f;
+    float mouseAimSensitivity = 1.0f;
+    bool mouseInvertCameraY = false;
+    bool mouseInvertAimY = false;
+    bool mouseCameraLocked = false;
+};
+void ImportKeyboardMouse(const KeyboardMouseImport& values) noexcept;
+
+// Android option mirror: Java pushes AppSettings values ("k=v|k=v") on every applyNativeSettings,
+// and polls TakeAppOptions() in pollF10 to persist and apply F10 edits back into AppSettings.
+void SetAppOptions(const std::string& entries) noexcept;
+std::string TakeAppOptions() noexcept;
+// Android: F10's System > Phone Settings row closed F10 and asked the app to open Android Settings.
+bool TakeOpenPhoneSettings() noexcept;
+
 } // namespace settings_overlay

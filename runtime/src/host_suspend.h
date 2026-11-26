@@ -18,6 +18,9 @@ struct CpuContext;
 namespace HostSuspend {
 
 void RequestPause(bool backup);
+// A pause that keeps the window alive (desktop F10 Settings): while paused, the game thread calls
+// `tick` about every 16 ms (it pumps the window's events and presents the overlay) instead of sleeping.
+void RequestPauseWithTick(void (*tick)());
 void RequestResume();
 bool Paused();
 

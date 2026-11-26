@@ -12,6 +12,9 @@ namespace NetplayStart {
 // failure.
 bool Restart(const NetplayLobby::Plan& plan);
 
+// Starts the game again in a fresh process (settings read at start then apply). Does not return.
+[[noreturn]] void RestartProcess();
+
 // At startup: a pending session written by Restart in the last couple of minutes. Fills `config`,
 // points the NAND at the session's copy and consumes the file.
 bool TakePendingSession(NetplaySession::Config& config, int& saveFile);

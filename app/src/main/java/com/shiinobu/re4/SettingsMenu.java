@@ -24,12 +24,12 @@ final class SettingsMenu {
     private static final String TAG = "RE4";
 
     static final int DISPLAY = 0, GRAPHICS = 1, PERFORMANCE = 2, CONTROLS = 3, SAVE_DATA = 4, CHEATS = 5,
-            TEXTURES = 6, SYSTEM = 7, DEVELOPER = 8;
+            TEXTURES = 6, SYSTEM = 7, DEVELOPER = 8, SPEEDRUN = 9;
     private static final String[] NAMES = {"Display", "Graphics", "Performance", "Controls", "Save Data",
-        "Cheats", "Textures", "System", "Developer"};
+        "Cheats", "Textures", "System", "Developer", "Speedrun"};
     private static final int[] ICONS = {R.drawable.ic_display, R.drawable.ic_graphics, R.drawable.ic_performance,
         R.drawable.ic_controls, R.drawable.ic_save, R.drawable.ic_cheats, R.drawable.ic_textures,
-        R.drawable.ic_system, R.drawable.ic_developer};
+        R.drawable.ic_system, R.drawable.ic_developer, R.drawable.ic_speedrun};
 
     static String name(int section) { return Tr.t(NAMES[section]); }
     static int icon(int section) { return ICONS[section]; }
@@ -43,11 +43,13 @@ final class SettingsMenu {
      * Cheats is listed in every build, greyed out without BuildConfig.CHEATS.
      */
     static int[] gameSections() {
-        return new int[] {DISPLAY, GRAPHICS, PERFORMANCE, CONTROLS, SAVE_DATA, CHEATS, TEXTURES, SYSTEM};
+        return new int[] {DISPLAY, GRAPHICS, PERFORMANCE, CONTROLS, SAVE_DATA, CHEATS, SPEEDRUN, TEXTURES, SYSTEM};
     }
 
     /** The game's own rows for System (game file, updates). */
     interface SystemRows { void fill(SettingsMenu menu); }
+    /** Notified after each draw with the current section's sub-tabs (empty when a section has no groups). */
+    interface SubTabsListener { void update(java.util.List<String> names, int selected); }
 
     private final Activity activity;
     private final LinearLayout rows;
@@ -55,7 +57,16 @@ final class SettingsMenu {
     private final Runnable onChanged;
     private AppSettings settings;
     private int section = DISPLAY;
+    private final int[] selectedGroup = new int[NAMES.length];
+    private final java.util.List<String> groupNames = new java.util.ArrayList<>();
+    private final java.util.List<LinearLayout> groupContainers = new java.util.ArrayList<>();
+    private LinearLayout headerContainer;
+    private LinearLayout target;
+    private String openInfoKey;
+    private View openTip;
+    private TextView openInfoBtn;
     SystemRows systemRows;
+    SubTabsListener subTabsChanged;
     /** The owner draws its own frame (tabs, title, buttons) again in the new language. */
     Runnable languageChanged;
 
@@ -68,6 +79,45 @@ final class SettingsMenu {
     }
 
     int section() { return section; }
+
+    /** Switches to sub-tab `index` within the current section (remembered while the menu stays open). */
+    void selectGroup(int index) {
+        if (groupNames.isEmpty()) return;
+        final int clamped = Math.max(0, Math.min(index, groupNames.size() - 1));
+        if (selectedGroup[section] == clamped) return;
+        selectedGroup[section] = clamped;
+        openInfoKey = null;
+        show(section);
+    }
+
+    /** Steps the active sub-tab by `delta` (-1 or +1) when the current section has sub-tabs. */
+    boolean stepGroup(int delta) {
+        if (groupNames.size() <= 1) return false;
+        final int n = groupNames.size();
+        selectGroup(((selectedGroup[section] + delta) % n + n) % n);
+        return true;
+    }
+
+    /** Toggles the help text for the row containing `focused` (gamepad X/Y shortcut). */
+    boolean toggleFocusedInfo(View focused) {
+        View cur = focused;
+        while (cur != null) {
+            final Object tag = cur.getTag();
+            if (tag instanceof Runnable) {
+                ((Runnable) tag).run();
+                return true;
+            }
+            final android.view.ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return false;
+    }
+
+    private LinearLayout column() {
+        final LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        return box;
+    }
 
     private void save() {
         try {
@@ -87,9 +137,15 @@ final class SettingsMenu {
     /** Draws `index` again in place (the views swap before the next frame, so nothing jumps). */
     void show(int index) {
         if (index == TEXTURES && section != index && !hdBusy) hdCacheBytes = -1;  // count again on entry
+        if (index != section) openInfoKey = null;
         section = index;
         settings = new AppSettings(activity);  // the other process may have written it
-        rows.removeAllViews();
+        openTip = null;
+        openInfoBtn = null;
+        groupNames.clear();
+        groupContainers.clear();
+        headerContainer = column();
+        target = headerContainer;
         switch (index) {
             case DISPLAY: showDisplay(); break;
             case GRAPHICS: showGraphics(); break;
@@ -97,18 +153,31 @@ final class SettingsMenu {
             case CONTROLS: showControls(); break;
             case SAVE_DATA: showSaveData(); break;
             case CHEATS: showCheats(); break;
+            case SPEEDRUN: showSpeedrun(); break;
             case TEXTURES: showTextures(); break;
             default:
                 if (systemRows != null) systemRows.fill(this);
                 break;
+        }
+        rows.removeAllViews();
+        if (groupNames.isEmpty()) {
+            rows.addView(headerContainer, Ui.matchWidth(0));
+            if (subTabsChanged != null) subTabsChanged.update(java.util.Collections.emptyList(), 0);
+        } else {
+            final int active = Math.max(0, Math.min(selectedGroup[section], groupNames.size() - 1));
+            selectedGroup[section] = active;
+            if (headerContainer.getChildCount() > 0) rows.addView(headerContainer, Ui.matchWidth(0));
+            rows.addView(groupContainers.get(active), Ui.matchWidth(0));
+            if (subTabsChanged != null) subTabsChanged.update(new java.util.ArrayList<>(groupNames), active);
         }
         if (pendingChanged != null) pendingChanged.run();
     }
 
     /** Runs after each draw: the in-game footer shows the restart-only settings that wait (pendingRestarts). */
     Runnable pendingChanged;
-    /** In game: closes the pause menu and opens the F10 bar (GameActivity). */
-    Runnable openControllerBar;
+    /** GameActivity: closes this menu and opens F10 on the requested tab and sub-tab. */
+    interface OpenF10 { void open(int tab, int subTab); }
+    OpenF10 openF10;
 
     /**
      * A setting read once when the game starts: the card already says so in red. It is saved now and
@@ -159,16 +228,13 @@ final class SettingsMenu {
             crosshairLabels[i] = crosshairSizes[i] + "%";
             if (crosshairSizes[i] == settings.crosshairSize()) crosshairSelected = i;
         }
-        sliderRow(Tr.t("Crosshair Size"), crosshairLabels, crosshairSelected, settings.crosshair() != 0,
+        sliderRow(Tr.t("Crosshair Size"), Tr.t("How big the aiming crosshair is on screen."),
+                crosshairLabels, crosshairSelected, settings.crosshair() != 0,
                 which -> settings.setCrosshairSize(crosshairSizes[which]));
         choiceRow(Tr.t("Camera Distance"), Tr.t("A wider view behind the player, as if the camera stood farther back. "
                         + "Cutscenes, the scope, menus and Separate Ways keep the normal view."),
                 new String[] {Tr.t("Default"), "1.5x", "2x"}, settings.cameraDistance(), true,
                 which -> settings.setCameraDistance(which));
-        toggleRow(Tr.t("Speedrun Mode"), Tr.t("A timer in the top right: the game's own play time (IGT), real "
-                        + "time since New Game (RTA) and the time of each chapter, also saved to speedrun.csv. "
-                        + "Cheats and Stage Select are off while it is on."),
-                settings.speedrunMode(), on -> settings.setSpeedrunMode(on));
 
         group(Tr.t("Minimap"));
         minimapRows();
@@ -212,7 +278,9 @@ final class SettingsMenu {
             labels[i] = AppSettings.resolutionLabel(scales[i]);
             if (Math.abs(scales[i] - scale) < Math.abs(scales[selected] - scale)) selected = i;
         }
-        sliderRow(Tr.t("Render Resolution"), labels, selected, true,
+        sliderRow(Tr.t("Render Resolution"),
+                Tr.t("The size the game draws at, in steps of the Wii's 480 lines."),
+                labels, selected, true,
                 which -> settings.setResolutionScale(scales[which]));
     }
 
@@ -250,7 +318,8 @@ final class SettingsMenu {
             sizeLabels[i] = sizes[i] + "%";
             if (sizes[i] == settings.minimapSize()) sizeAt = i;
         }
-        sliderRow(Tr.t("Minimap Size"), sizeLabels, sizeAt, on, which -> settings.setMinimapSize(sizes[which]));
+        sliderRow(Tr.t("Minimap Size"), Tr.t("Its size as a share of the screen's height."),
+                sizeLabels, sizeAt, on, which -> settings.setMinimapSize(sizes[which]));
         final int[] opacities = {20, 30, 40, 50, 60, 70, 80, 90, 100};
         final String[] opacityLabels = new String[opacities.length];
         int opacityAt = 6;
@@ -258,7 +327,8 @@ final class SettingsMenu {
             opacityLabels[i] = opacities[i] + "%";
             if (opacities[i] == settings.minimapOpacity()) opacityAt = i;
         }
-        sliderRow(Tr.t("Minimap Opacity"), opacityLabels, opacityAt, on,
+        sliderRow(Tr.t("Minimap Opacity"), Tr.t("How see-through the minimap is."),
+                opacityLabels, opacityAt, on,
                 which -> settings.setMinimapOpacity(opacities[which]));
     }
 
@@ -271,7 +341,8 @@ final class SettingsMenu {
             labels[i] = levels[i] > 0 ? "+" + levels[i] : String.valueOf(levels[i]);
             if (levels[i] == settings.brightness()) selected = i;
         }
-        sliderRow(Tr.t("Brightness"), labels, selected, true, which -> settings.setBrightness(levels[which]));
+        sliderRow(Tr.t("Brightness"), Tr.t("The game's own brightness filter; 0 is the game's default."),
+                labels, selected, true, which -> settings.setBrightness(levels[which]));
     }
 
     /** Not held by the Low-End preset: the player may change it. */
@@ -406,6 +477,7 @@ final class SettingsMenu {
 
     /** Everything about the game's textures: packs, dump, the key report and HD Textures. */
     private void showTextures() {
+        group(Tr.t("Mods"));
         showCustomTextures();
         group(Tr.t("Mod Tools"));
         showTextureTools();
@@ -488,7 +560,7 @@ final class SettingsMenu {
         final java.util.Map<String, Integer> overridden = TexturePacks.overridden(packs);
         showTextureStatus(packs, overridden, enabled, folder);
 
-        group(Tr.t("Mods") + (inGame ? "  ⟳ Restart" : ""));
+        subCaption(Tr.t("Mods") + (inGame ? "  ⟳ Restart" : ""));
         if (packs.isEmpty()) {
             note(Tr.t("No mods yet. Put each mod in its own folder in ") + folder + Tr.t(" (how: README.txt there)."),
                     Ui.SECONDARY);
@@ -511,16 +583,16 @@ final class SettingsMenu {
                 if (!tick) params.leftMargin = dp(4);
                 bulk.addView(chip, params);
             }
-            rows.addView(bulk, Ui.matchWidth(dp(4)));
+            target.addView(bulk, Ui.matchWidth(dp(4)));
         }
         valueRow(Tr.t("Mods Folder"), folder, Tr.t("Rescan"), () -> TexturePacks.recount());
     }
 
-    /** A wrapped line of text between rows (cards do not show their descriptions in this menu). */
+    /** A wrapped line of text between rows. */
     private void note(String text, int color) {
         final TextView view = Ui.text(activity, text, 12, color);
         view.setPadding(0, dp(2), 0, dp(4));
-        rows.addView(view, Ui.matchWidth(0));
+        target.addView(view, Ui.matchWidth(0));
     }
 
     /** One line of what the ticked mods add up to, then each problem found, in the warning colour. */
@@ -668,7 +740,7 @@ final class SettingsMenu {
             name.setAlpha(0.4f);
             files.setAlpha(0.4f);
         }
-        rows.addView(row, Ui.matchWidth(0));
+        target.addView(row, Ui.matchWidth(0));
     }
 
     /** What the scan found in one mod, and what each problem means. */
@@ -834,9 +906,17 @@ final class SettingsMenu {
         heldToggle("vsync", Tr.t("V-Sync"), Tr.t("Frames go out in step with the display: smoother motion."), settings.vsync(),
                 on -> settings.setVSync(on));
         toggleRow(Tr.t("Even Frame Pacing"), Tr.t("With V-Sync, a picture that is ready early waits one refresh so every "
-                        + "picture stays on screen for the same time: smoother camera, but controls can feel a little "
-                        + "slower."),
-                settings.pictureHold(), on -> settings.setPictureHold(on));
+                        + "picture stays on screen for the same time. Turn it on for live streams and screen "
+                        + "recordings: viewers see smooth motion instead of stutter. Controls can feel a little "
+                        + "slower, more so on weak phones."),
+                settings.pictureHold(), true, on -> {
+                    if (!on) {
+                        settings.setPictureHold(false);
+                        changed();
+                        return;
+                    }
+                    confirmPictureHold();
+                }, false);
 
         group(Tr.t("Resolution and Heat"));
         heldToggle("dynamic_resolution", Tr.t("Dynamic Resolution"), Tr.t("Lowers the render resolution while the GPU holds the game back "
@@ -1014,17 +1094,68 @@ final class SettingsMenu {
                 .show();
     }
 
+    /** Speedrun: the mode itself and how its timer looks (game_tweaks.cpp, settings_overlay.cpp). */
+    private void showSpeedrun() {
+        final boolean on = settings.speedrunMode();
+        toggleRow(Tr.t("Speedrun Mode"), Tr.t("A timer with the game's own play time (IGT), real time since New Game "
+                        + "(RTA) and the time of each chapter, also saved to speedrun.csv. Cheats and Stage Select "
+                        + "are off while it is on."),
+                on, value -> {
+                    settings.setSpeedrunMode(value);
+                    changed();
+                });
+        final String[] parts = {"IGT", "RTA", Tr.t("Chapter"), Tr.t("Last split")};
+        final int bits = settings.speedrunShows();
+        final boolean[] lit = new boolean[parts.length];
+        for (int i = 0; i < parts.length; ++i) lit[i] = (bits & (1 << i)) != 0;
+        multiRow(Tr.t("Timer Shows"), Tr.t("Tap to show or hide each part. IGT is the game's play clock, RTA the real "
+                        + "time since New Game; the last split is the time of the chapter just finished."),
+                parts, lit, on, which -> settings.setSpeedrunShows(settings.speedrunShows() ^ (1 << which)));
+        choiceRow(Tr.t("Timer Corner"), Tr.t("Where on the screen it sits."),
+                new String[] {Tr.t("Top left"), Tr.t("Top right"), Tr.t("Bottom left"), Tr.t("Bottom right")},
+                settings.speedrunCorner(), on, which -> settings.setSpeedrunCorner(which));
+        final int[] sizes = {50, 75, 100, 125, 150, 200, 250};
+        final String[] sizeLabels = new String[sizes.length];
+        int sizeAt = 2;
+        for (int i = 0; i < sizes.length; ++i) {
+            sizeLabels[i] = sizes[i] + "%";
+            if (sizes[i] == settings.speedrunSize()) sizeAt = i;
+        }
+        sliderRow(Tr.t("Timer Size"), Tr.t("How big the timer's text is."), sizeLabels, sizeAt, on,
+                which -> settings.setSpeedrunSize(sizes[which]));
+        final int[] opacities = {0, 20, 40, 60, 80, 100};
+        final String[] opacityLabels = new String[opacities.length];
+        int opacityAt = 2;
+        for (int i = 0; i < opacities.length; ++i) {
+            opacityLabels[i] = opacities[i] + "%";
+            if (opacities[i] == settings.speedrunOpacity()) opacityAt = i;
+        }
+        sliderRow(Tr.t("Timer Background"), Tr.t("How dark the box behind the timer is; 0% leaves the text alone."),
+                opacityLabels, opacityAt, on, which -> settings.setSpeedrunOpacity(opacities[which]));
+        toggleRow(Tr.t("Save Splits"), Tr.t("Each run's start, chapter splits and finish also go to speedrun.csv in "
+                        + "the RE4Wii folder (and into shared logs)."),
+                (settings.speedrunShows() & 16) != 0, on, value -> settings.setSpeedrunShows(
+                        value ? settings.speedrunShows() | 16 : settings.speedrunShows() & ~16));
+        actionRow(Tr.t("Clear Splits"), Tr.t("Deletes the saved splits (speedrun.csv). The timer on screen keeps running."),
+                Tr.t("Clear"), () -> {
+                    final java.io.File csv = new java.io.File(AppFiles.dataDir(activity), "speedrun.csv");
+                    final boolean gone = !csv.exists() || csv.delete();
+                    android.widget.Toast.makeText(activity, gone ? Tr.t("Splits cleared.")
+                            : Tr.t("Could not delete speedrun.csv."), android.widget.Toast.LENGTH_SHORT).show();
+                });
+    }
+
     /** Only opened in a build with cheats (BuildConfig.CHEATS); applied at once in the game. */
     private void showCheats() {
         final TextView warning = Ui.text(activity, Tr.t("Cheats change your save: back it up first (Save Data). Off in LAN play."),
                 12, Sheet.WARNING_TEXT);
         warning.setPadding(0, dp(2), 0, dp(4));
-        rows.addView(warning, Ui.matchWidth(0));
+        target.addView(warning, Ui.matchWidth(0));
         if (settings.speedrunMode()) {
-            final TextView speedrun = Ui.text(activity, Tr.t("Speedrun Mode is on (Display): cheats stay off."),
+            final TextView speedrun = Ui.text(activity, Tr.t("Speedrun Mode is on (Speedrun): cheats stay off."),
                     12, Sheet.WARNING_TEXT);
             speedrun.setPadding(0, 0, 0, dp(4));
-            rows.addView(speedrun, Ui.matchWidth(0));
+            target.addView(speedrun, Ui.matchWidth(0));
         }
 
         group(Tr.t("Unlocks"));
@@ -1077,80 +1208,316 @@ final class SettingsMenu {
         toggleRow(Tr.t("Auto QTE"), Tr.t("Button prompts in cutscenes and fights press themselves: dodges "
                         + "(A+B, L+R) and button mashing."),
                 settings.cheatAutoQte(), on -> settings.setCheatAutoQte(on));
+
+        group(Tr.t("Custom Codes"));
+        showCustomCodes();
+    }
+
+    private void showCustomCodes() {
+        actionRow(Tr.t("Add Custom Code"),
+                Tr.t("Paste Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Data codes only — ASM and code-patching codes do not work in this port."),
+                Tr.t("Add"), this::showAddCustomCodeDialog);
+        final java.util.List<GeckoCodes.Code> codes = GeckoCodes.load(activity);
+        if (codes.isEmpty()) {
+            final TextView empty = Ui.text(activity,
+                    Tr.t("No custom codes yet. Tap Add or copy a Dolphin RB4E08.ini into GeckoCodes/."),
+                    12, Ui.MUTED);
+            empty.setPadding(0, dp(8), 0, dp(4));
+            target.addView(empty, Ui.matchWidth(0));
+            return;
+        }
+        subCaption(Tr.t("Codes"));
+        final boolean speedrun = settings.speedrunMode();
+        for (GeckoCodes.Code code : codes) {
+            customCodeRow(code, speedrun);
+        }
+    }
+
+    private static String translateGeckoReason(String reason) {
+        if (reason == null || reason.isEmpty()) return "";
+        if (reason.startsWith("unknown code type ")) {
+            return Tr.t("unknown code type ") + reason.substring("unknown code type ".length());
+        }
+        return Tr.t(reason);
+    }
+
+    private void customCodeRow(GeckoCodes.Code code, boolean speedrun) {
+        final StringBuilder about = new StringBuilder();
+        if (!code.supported && !code.reason.isEmpty()) {
+            about.append(Tr.t("Unsupported")).append(": ").append(translateGeckoReason(code.reason));
+        }
+        final String notes = code.notesText();
+        if (!notes.isEmpty()) {
+            if (about.length() > 0) about.append('\n');
+            about.append(notes);
+        }
+        final String raw = code.codeText();
+        if (!raw.isEmpty()) {
+            if (about.length() > 0) about.append('\n');
+            about.append(raw);
+        }
+
+        final LinearLayout control = new LinearLayout(activity);
+        control.setOrientation(LinearLayout.HORIZONTAL);
+        control.setGravity(Gravity.CENTER_VERTICAL);
+        if (code.supported) {
+            final TextView toggle = Ui.chip(activity,
+                    (code.enabled ? Tr.t("On") : Tr.t("Off")).toUpperCase(java.util.Locale.ROOT),
+                    code.enabled, !speedrun, v -> {
+                        GeckoCodes.setEnabled(activity, code.name, !code.enabled);
+                        if (inGame) GameActivity.reloadCustomCheats();
+                        show(section);
+                    });
+            toggle.setPadding(dp(6), 0, dp(6), 0);
+            control.addView(toggle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        } else {
+            final TextView badge = Ui.text(activity, Tr.t("Unsupported").toUpperCase(java.util.Locale.ROOT),
+                    11, Ui.MUTED);
+            badge.setGravity(Gravity.CENTER);
+            badge.setSingleLine(true);
+            badge.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            badge.setPadding(dp(4), 0, dp(4), 0);
+            badge.setBackgroundColor(Ui.FRAME);
+            control.addView(badge, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        }
+        final TextView del = Ui.chip(activity, Tr.t("Delete").toUpperCase(java.util.Locale.ROOT),
+                false, true, v -> confirmDeleteCustomCode(code.name));
+        del.setPadding(dp(6), 0, dp(6), 0);
+        final LinearLayout.LayoutParams delParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT);
+        delParams.leftMargin = dp(2);
+        control.addView(del, delParams);
+
+        card(code.name, about.length() > 0 ? about.toString() : null, control, false, true);
+        if (!code.supported && !code.reason.isEmpty()) {
+            final TextView reasonView = Ui.text(activity, translateGeckoReason(code.reason), 11, Ui.MUTED);
+            reasonView.setPadding(dp(4), 0, dp(4), dp(4));
+            target.addView(reasonView, Ui.matchWidth(0));
+        }
+    }
+
+    private void showAddCustomCodeDialog() {
+        final LinearLayout form = new LinearLayout(activity);
+        form.setOrientation(LinearLayout.VERTICAL);
+
+        final TextView nameLabel = Ui.caption(activity, Tr.t("Name"));
+        nameLabel.setPadding(0, dp(4), 0, dp(2));
+        form.addView(nameLabel, Ui.matchWidth(0));
+
+        final android.widget.EditText nameInput = new android.widget.EditText(activity);
+        nameInput.setTextColor(Ui.TEXT);
+        nameInput.setHintTextColor(Ui.MUTED);
+        nameInput.setHint(Tr.t("Optional if code starts with $Name"));
+        nameInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        nameInput.setSingleLine(true);
+        nameInput.setBackground(Ui.box(activity, Ui.FRAME, Ui.BORDER, 0));
+        nameInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        form.addView(nameInput, Ui.matchWidth(0));
+
+        final LinearLayout codeHead = new LinearLayout(activity);
+        codeHead.setOrientation(LinearLayout.HORIZONTAL);
+        codeHead.setGravity(Gravity.CENTER_VERTICAL);
+        codeHead.setPadding(0, dp(8), 0, dp(2));
+        codeHead.addView(Ui.caption(activity, Tr.t("Gecko Code")),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        final android.widget.EditText codeInput = new android.widget.EditText(activity);
+        codeInput.setTextColor(Ui.TEXT);
+        codeInput.setHintTextColor(Ui.MUTED);
+        codeInput.setHint("04123456 00000001");
+        codeInput.setTypeface(Ui.MONO);
+        codeInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        codeInput.setGravity(Gravity.TOP | Gravity.START);
+        codeInput.setMinLines(5);
+        codeInput.setMaxLines(8);
+        codeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        codeInput.setBackground(Ui.box(activity, Ui.FRAME, Ui.BORDER, 0));
+        codeInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        final TextView errorView = Ui.text(activity, "", 12, Ui.WARNING);
+        errorView.setPadding(0, dp(6), 0, 0);
+        errorView.setVisibility(View.GONE);
+
+        final TextView pasteBtn = Ui.chip(activity, Tr.t("Paste"), false, true, v -> {
+            final android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            final android.content.ClipData clip = cm != null ? cm.getPrimaryClip() : null;
+            if (clip != null && clip.getItemCount() > 0) {
+                final CharSequence text = clip.getItemAt(0).coerceToText(activity);
+                if (text != null && text.length() > 0) {
+                    codeInput.setText(text.toString());
+                    codeInput.setSelection(codeInput.getText().length());
+                    errorView.setVisibility(View.GONE);
+                    return;
+                }
+            }
+            android.widget.Toast.makeText(activity, Tr.t("Clipboard is empty."), android.widget.Toast.LENGTH_SHORT).show();
+        });
+        codeHead.addView(pasteBtn);
+        form.addView(codeHead, Ui.matchWidth(0));
+        form.addView(codeInput, Ui.matchWidth(0));
+        form.addView(errorView, Ui.matchWidth(0));
+
+        final Sheet sheet = new Sheet(activity, Tr.t("Add Custom Code"),
+                Tr.t("Data codes only. ASM and code-patching codes do not work in this port."))
+                .view(form);
+        sheet.actionStay(Tr.t("Add"), false, btn -> {
+            final String err = GeckoCodes.add(activity,
+                    nameInput.getText().toString(),
+                    codeInput.getText().toString());
+            if (err != null) {
+                errorView.setText(Tr.t(err));
+                errorView.setVisibility(View.VISIBLE);
+                return;
+            }
+            if (inGame) GameActivity.reloadCustomCheats();
+            sheet.dismiss();
+            show(section);
+        });
+        sheet.action(Tr.t("Cancel"), null, false, false, null);
+        sheet.show();
+    }
+
+    private void confirmDeleteCustomCode(String name) {
+        new Sheet(activity, Tr.t("Delete custom code?"), name)
+                .action(Tr.t("Delete"), null, true, true, () -> {
+                    GeckoCodes.delete(activity, name);
+                    if (inGame) GameActivity.reloadCustomCheats();
+                    show(section);
+                })
+                .action(Tr.t("Cancel"), null, false, false, null)
+                .show();
     }
 
     private void showControls() {
-        group(Tr.t("Gamepad"));
-        actionRow(Tr.t("Gamepad Buttons"), GamepadButtons.summary(settings), Tr.t("Change"),
-                () -> new GamepadButtons(activity, settings, this::changed).show());
-        actionRow(Tr.t("Check Gamepad"), Tr.t("See which gamepads are connected and test their buttons."),
-                Tr.t("Open"), () -> GamepadCheck.show(activity));
-        toggleRow(Tr.t("Alternate Controls"), Tr.t("LT / L2 aims, RT / R2 fires, LB / L1 readies the knife, RB / R1 "
-                        + "opens the map, and the right stick aims while a weapon is ready. Only with the default "
-                        + "Gamepad Buttons."),
-                settings.altControls(), on -> settings.setAltControls(on));
-        toggleRow(Tr.t("Swap A/B and X/Y"), Tr.t("On: the face buttons go by their labels (Xbox A is A). "
-                        + "Off: by position, like a Wii Classic Controller (A on the right)."),
-                settings.swapFace(), on -> settings.setSwapFace(on));
-        toggleRow(Tr.t("Swap Sticks"), Tr.t("The right stick moves Leon, the left stick turns the camera."),
-                settings.swapSticks(), on -> settings.setSwapSticks(on));
-        toggleRow(Tr.t("Invert Camera Y"), Tr.t("Pushing the camera stick up looks down."),
-                settings.invertRightY(), on -> settings.setInvertRightY(on));
-        sliderRow(Tr.t("Right Stick Axes"), new String[] {Tr.t("Auto"), "Z / RZ", "RX / RY"},
-                settings.rightStickAxes(), true, which -> settings.setRightStickAxes(which));
-        final int[] deadZones = {0, 5, 10, 15, 20, 25, 30};
-        final String[] deadLabels = {"0%", "5%", "10%", "15%", "20%", "25%", "30%"};
-        sliderRow(Tr.t("Stick Dead Zone"), deadLabels, indexOf(deadZones, settings.stickDeadZone()), true,
-                which -> settings.setStickDeadZone(deadZones[which]));
-        final int[] ranges = {50, 60, 70, 80, 90, 100};
-        final String[] rangeLabels = {"50%", "60%", "70%", "80%", "90%", "100%"};
-        sliderRow(Tr.t("Stick Range"), rangeLabels, indexOf(ranges, settings.stickRange()), true,
-                which -> settings.setStickRange(ranges[which]));
-
-        group(Tr.t("Mouse and Keyboard"));
-        toggleRow(Tr.t("Mouse Aim"), Tr.t("Click the game to capture the mouse. Right button aims (R), left button "
-                        + "fires (A), middle button readies the knife. While aiming the mouse moves the sight, "
-                        + "otherwise it turns Leon."),
-                settings.mouseAim(), on -> settings.setMouseAim(on));
-        sensitivityRow(Tr.t("Mouse Sensitivity"), settings.mouseSensitivity(), settings.mouseAim(),
-                s -> settings.setMouseSensitivity(s));
-        actionRow(Tr.t("Keyboard Keys"), KeyboardKeys.summary(settings), Tr.t("Change"),
-                () -> new KeyboardKeys(activity, settings, this::changed).show());
-        // The F10 bar (runtime/src/settings_overlay.cpp): Controller settings, Keyboard and mouse on a port.
-        // Players without an F10 key, or who never heard of it, open it from here (in game only).
-        actionRow(Tr.t("Controller Settings (F10)"), null,
-                inGame && openControllerBar != null ? Tr.t("Open") : null, () -> {
-                    if (openControllerBar != null) openControllerBar.run();
+        group(Tr.t("Touch"));
+        final int touchMode = !settings.touchControls() ? 2 : (settings.touchShow() == 1 ? 1 : 0);
+        choiceRow(Tr.t("Touch Controls"),
+                Tr.t("Auto: hidden while a controller is used, a touch on the screen shows them again. Always: always on screen. Off: hidden."),
+                new String[] {Tr.t("Auto"), Tr.t("Always"), Tr.t("Off")}, touchMode, true, which -> {
+                    if (which == 2) {
+                        settings.setTouchControls(false);
+                    } else {
+                        settings.setTouchControls(true);
+                        settings.setTouchShow(which == 1 ? 1 : 0);
+                    }
                 });
-        note(inGame ? Tr.t("Opens the F10 bar over the game: Controller settings, Keyboard and mouse per port. "
-                        + "F10 or Escape closes it.")
-                : Tr.t("In game, press F10 on the keyboard (or open it here from the pause menu's settings) for "
-                        + "Controller settings."), Ui.SECONDARY);
-
-        group(Tr.t("Touch Controls"));
-        toggleRow(Tr.t("Touch Controls"), Tr.t("The on-screen Classic Controller."), settings.touchControls(),
-                on -> settings.setTouchControls(on));
-        final String[] opacities = {"20%", "40%", "60%", "80%", "100%"};
-        final int opacity = Math.max(0, Math.min(4, Math.round(settings.touchOpacity() * 5f) - 1));
-        sliderRow(Tr.t("Touch Control Opacity"), opacities, opacity,
-                settings.touchControls(), which -> settings.setTouchOpacity((which + 1) / 5f));
-        choiceRow(Tr.t("Show Touch Controls"), Tr.t("Auto: hidden while a gamepad is used, a touch on the screen "
-                        + "shows them again. Always: they stay on screen."),
-                new String[] {Tr.t("Auto"), Tr.t("Always")}, settings.touchShow() == 0 ? 0 : 1, settings.touchControls(),
-                which -> settings.setTouchShow(which));
+        final int cameraByTouch = !settings.touchCamera() ? 0 : (settings.swipeCamera() ? 1 : 2);
+        choiceRow(Tr.t("Camera by Touch"),
+                Tr.t("Drag on the empty right side of the screen to move the camera (hides the right touch stick). "
+                        + "Turn Leon: the camera stays behind Leon and turns him where it looks. "
+                        + "Look Around: the game's own camera, looks aside and swings back."),
+                new String[] {Tr.t("Off"), Tr.t("Turn Leon"), Tr.t("Look Around")}, cameraByTouch, true, which -> {
+                    if (which == 0) {
+                        settings.setTouchCamera(false);
+                    } else {
+                        settings.setTouchCamera(true);
+                        settings.setSwipeCamera(which == 1);
+                    }
+                });
+        sensitivityRow(Tr.t("Camera Sensitivity"),
+                Tr.t("How fast the touch camera and right touch stick turn the view."),
+                settings.touchCameraSensitivity(), true,
+                s -> settings.setTouchCameraSensitivity(s));
+        sensitivityRow(Tr.t("Aim Sensitivity"),
+                Tr.t("How fast touch drags and touch sticks move the sight while aiming."),
+                settings.touchAimSensitivity(), true,
+                s -> settings.setTouchAimSensitivity(s));
+        toggleRow(Tr.t("Invert Camera Left/Right"),
+                Tr.t("On: the right touch stick turns the camera the other way left and right. "
+                        + "Off: the game's own directions."),
+                settings.invertCamera(), true, on -> settings.setInvertCamera(on));
+        toggleRow(Tr.t("Invert Camera Up/Down"),
+                Tr.t("On: dragging or pushing up looks down."),
+                settings.touchInvertCameraY(), true, on -> settings.setTouchInvertCameraY(on));
         toggleRow(Tr.t("Tap for QTE"), Tr.t("When a button prompt flashes up (dodge, mash, shake off), a tap on "
                         + "the picture presses its buttons. Tap again and again to mash."),
                 settings.tapQte(), on -> settings.setTapQte(on));
         toggleRow(Tr.t("Knife by Swipe"), Tr.t("A quick swipe on the picture readies the knife and slashes: "
                         + "swipe up to slash high, down to slash low."),
                 settings.knifeSwipe(), on -> settings.setKnifeSwipe(on));
-        actionRow(Tr.t("Touch Control Layout"), settings.touchLayout().isEmpty()
-                        ? Tr.t("Move and resize the controls while playing: Back > Edit Controls Layout.")
-                        : Tr.t("Arranged by you. Change it while playing: Back > Edit Controls Layout."),
-                settings.touchLayout().isEmpty() ? null : Tr.t("Reset"), () -> settings.setTouchLayout(""));
-        toggleRow(Tr.t("Fixed Left Stick"), Tr.t("On: the stick moves only when touched where it is drawn. "
-                        + "Off: a thumb anywhere on the empty left side grabs it."),
-                settings.fixedStick(), on -> settings.setFixedStick(on));
+        toggleRow(Tr.t("Touch Haptics"), Tr.t("A short buzz when a touch button is pressed."), settings.haptics(),
+                on -> settings.setHaptics(on));
+
+        group(Tr.t("Gyro"));
+        final boolean gyroOk = GyroAim.supported(activity);
+        toggleRow(Tr.t("Gyro Aim"), gyroOk
+                        ? Tr.t("While R (weapon) or L (knife) is held, turn the phone or controller to move the laser sight.")
+                        : Tr.t("Not available: no gyroscope found on this phone or connected controller."),
+                settings.gyroAim(), gyroOk, on -> settings.setGyroAim(on));
+        final boolean gyroActive = gyroOk && settings.gyroAim();
+        final boolean padGyroOk = GyroAim.controllerAvailable();
+        choiceRow(Tr.t("Gyro From"),
+                padGyroOk
+                        ? Tr.t("Which gyroscope moves the sight. Auto uses the connected controller's gyro when it has one, otherwise the phone's.")
+                        : Tr.t("No connected controller with a gyroscope found (requires Android 12+): using the phone's gyroscope."),
+                padGyroOk ? new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller")} : new String[] {Tr.t("Phone")},
+                padGyroOk ? settings.gyroSource() : 0, gyroActive && padGyroOk,
+                which -> settings.setGyroSource(which));
+        sensitivityRow(Tr.t("Gyro Sensitivity"), Tr.t("How far the sight moves when turning."),
+                settings.gyroAimSensitivity(), gyroActive,
+                s -> settings.setGyroAimSensitivity(s));
+        toggleRow(Tr.t("Invert Gyro Up/Down"), Tr.t("On: tilting the top toward you aims up."),
+                settings.gyroInvertY(), gyroActive, on -> settings.setGyroInvertY(on));
+        toggleRow(Tr.t("Invert Gyro Left/Right"), Tr.t("On: turning left moves the sight right."),
+                settings.gyroInvertX(), gyroActive, on -> settings.setGyroInvertX(on));
+
+        group(Tr.t("Gamepad"));
+        actionRow(Tr.t("Gamepad Buttons"), GamepadButtons.summary(settings), Tr.t("Change"),
+                () -> new GamepadButtons(activity, settings, this::changed).show());
+        actionRow(Tr.t("Check Gamepad"), Tr.t("See which gamepads are connected, test their buttons and override Right Stick Axes."),
+                Tr.t("Open"), () -> GamepadCheck.show(activity, settings, this::changed));
+        sensitivityRow(Tr.t("Camera Sensitivity"),
+                Tr.t("How fast the gamepad right stick turns the camera."),
+                settings.gamepadCameraSensitivity(), true,
+                s -> settings.setGamepadCameraSensitivity(s));
+        choiceRow(Tr.t("Gamepad Camera"),
+                Tr.t("Free: the right stick looks around and Leon keeps facing ahead. Locked: the right stick turns Leon with the camera and tilts it up and down."),
+                new String[] {Tr.t("Free"), Tr.t("Locked")}, settings.gamepadCameraLocked() ? 1 : 0, true,
+                which -> settings.setGamepadCameraLocked(which == 1));
+        sensitivityRow(Tr.t("Aim Sensitivity"),
+                Tr.t("How fast the gamepad stick moves the sight while aiming."),
+                settings.gamepadAimSensitivity(), true,
+                s -> settings.setGamepadAimSensitivity(s));
+        toggleRow(Tr.t("Invert Camera Up/Down"),
+                Tr.t("Pushing the camera stick up looks down."),
+                settings.invertRightY(), true, on -> settings.setInvertRightY(on));
+        toggleRow(Tr.t("Invert Aim Up/Down"),
+                Tr.t("Pushing the aim stick up aims down (independent of the game's Aim option)."),
+                settings.gamepadInvertAimY(), true, on -> settings.setGamepadInvertAimY(on));
+        final int[] deadZones = {0, 5, 10, 15, 20, 25, 30};
+        final String[] deadLabels = {"0%", "5%", "10%", "15%", "20%", "25%", "30%"};
+        sliderRow(Tr.t("Stick Dead Zone"),
+                Tr.t("How far a stick must move before it counts. Raise it if Leon walks or the camera drifts by itself."),
+                deadLabels, indexOf(deadZones, settings.stickDeadZone()), true,
+                which -> settings.setStickDeadZone(deadZones[which]));
+        final int[] ranges = {50, 60, 70, 80, 90, 100};
+        final String[] rangeLabels = {"50%", "60%", "70%", "80%", "90%", "100%"};
+        sliderRow(Tr.t("Stick Range"), Tr.t("How far a stick must move to count as a full push."),
+                rangeLabels, indexOf(ranges, settings.stickRange()), true,
+                which -> settings.setStickRange(ranges[which]));
+        choiceRow(Tr.t("Game Vibration"),
+                Tr.t("Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), otherwise the phone."),
+                new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller"), Tr.t("Off")},
+                settings.gameVibration(), true, which -> settings.setGameVibration(which));
+
+        group(Tr.t("Keyboard & Mouse"));
+        // 1.3: keyboard and mouse settings live in the game's F10 window only (runtime/src/settings_overlay.cpp,
+        // Config.toml), so the keys set there are never overridden from here. Open it in game, or press F10.
+        f10Row(Tr.t("Keyboard & Mouse Settings (F10)"),
+                Tr.t("Keyboard keys, Mouse Aim, Mouse Camera, sensitivity and invert for the keyboard and the mouse."),
+                3, 3);
+        f10Row(Tr.t("Controller Settings (F10)"),
+                Tr.t("Which controller plays on which port, and its buttons in the game's own controller settings."),
+                3, 2);
+
+        group(Tr.t("Comfort"));
+        toggleRow(Tr.t("Alternate Controls"), Tr.t("LT / L2 aims, RT / R2 fires, LB / L1 readies the knife, RB / R1 "
+                        + "opens the map, and the right stick aims while a weapon is ready. Only with the default "
+                        + "Gamepad Buttons."),
+                settings.altControls(), on -> settings.setAltControls(on));
         toggleRow(Tr.t("Auto Run"), Tr.t("On: pushing the stick forward runs without holding B. Hold B to walk. "
                         + "Works with touch, gamepad and keyboard."),
                 settings.autoRun(), on -> settings.setAutoRun(on));
@@ -1161,51 +1528,21 @@ final class SettingsMenu {
         toggleRow(Tr.t("Toggle Run"), Tr.t("On: press B once and Leon keeps running, press it again to walk. "
                         + "Menus, events and B prompts use B as usual. Works with touch, gamepad and keyboard."),
                 settings.toggleRun(), on -> settings.setToggleRun(on));
-        toggleRow(Tr.t("Vibration"), Tr.t("A short buzz when a touch button is pressed."), settings.haptics(),
-                on -> settings.setHaptics(on));
-
-        group(Tr.t("Camera"));
-        toggleRow(Tr.t("Touch camera"), Tr.t("Drag on the empty right side of the screen to turn the camera. The right stick is hidden while this is on."),
-                settings.touchCamera(), on -> settings.setTouchCamera(on));
-        choiceRow(Tr.t("Camera Mode"), Tr.t("Locked: the camera stays behind Leon and he faces where it looks. "
-                        + "Drag sideways to turn both, up or down to look up or down; the left stick walks. "
-                        + "Default: the game's own camera, the drag works like the right stick and only looks "
-                        + "aside, then swings back."),
-                new String[] {Tr.t("Locked"), Tr.t("Default")}, settings.swipeCamera() ? 0 : 1, settings.touchCamera(),
-                which -> settings.setSwipeCamera(which == 0));
-        toggleRow(Tr.t("Invert Camera"), Tr.t("On: the right touch stick turns the camera the other way left and right. "
-                        + "Off: the game's own directions. Up always looks up. Touch camera always turns the way the finger is held."),
-                settings.invertCamera(), on -> settings.setInvertCamera(on));
-        sensitivityRow(Tr.t("Camera Sensitivity"), settings.cameraSensitivity(), true,
-                s -> settings.setCameraSensitivity(s));
-        sensitivityRow(Tr.t("Aim Sensitivity"), settings.aimSensitivity(), true,
-                s -> settings.setAimSensitivity(s));
-
-        group(Tr.t("Gyro Aim"));
-        final boolean gyroOk = GyroAim.supported(activity);
-        toggleRow(Tr.t("Gyro Aim"), gyroOk
-                        ? Tr.t("While R (weapon) or L (knife) is held, turn the phone to move the laser sight.")
-                        : Tr.t("Not available: this phone has no gyroscope."),
-                settings.gyroAim(), gyroOk, on -> settings.setGyroAim(on));
-        sensitivityRow(Tr.t("Gyro Sensitivity"), settings.gyroSensitivity(), gyroOk && settings.gyroAim(),
-                s -> settings.setGyroSensitivity(s));
-        toggleRow(Tr.t("Invert Gyro Up/Down"), Tr.t("On: tilting the top of the phone toward you aims up."),
-                settings.gyroInvertY(), gyroOk && settings.gyroAim(), on -> settings.setGyroInvertY(on));
     }
 
-    static final float[] SENSITIVITIES = {0.25f, 0.5f, 0.75f, 1f, 1.5f, 2f, 3f};
+    static final float[] SENSITIVITIES = {0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.25f, 2.5f, 2.75f, 3f};
 
     interface Sensitivity { void set(float value); }
 
     /** A 25%..300% slider for a sensitivity (1 = 100%, the default). */
-    private void sensitivityRow(String title, float value, boolean enabled, Sensitivity apply) {
+    private void sensitivityRow(String title, String about, float value, boolean enabled, Sensitivity apply) {
         final String[] labels = new String[SENSITIVITIES.length];
         int selected = 3;
         for (int i = 0; i < labels.length; ++i) {
             labels[i] = Math.round(SENSITIVITIES[i] * 100) + "%";
             if (Math.abs(SENSITIVITIES[i] - value) < 0.01f) selected = i;
         }
-        sliderRow(title, labels, selected, enabled, which -> apply.set(SENSITIVITIES[which]));
+        sliderRow(title, about, labels, selected, enabled, which -> apply.set(SENSITIVITIES[which]));
     }
 
     /** RAM under 4.5 GB, or a render scale below 1x: HD Textures costs a lot and shows little. */
@@ -1219,6 +1556,29 @@ final class SettingsMenu {
 
     private static String folderName(String sub) {
         return AppFiles.HOME + "/" + sub;
+    }
+
+    /**
+     * Even Frame Pacing is only turned on from this warning: it smooths live streams and recordings
+     * (a phone recording at 30 FPS showed pictures alternating 17 / 50 ms without it, an even 33 ms with
+     * it), but holds early pictures up to one refresh, which weak phones feel as heavier controls.
+     */
+    private void confirmPictureHold() {
+        new Sheet(activity, Tr.t("Turn on Even Frame Pacing?"),
+                Tr.t("On: every picture stays on screen for the same time. The camera looks smoother, and live "
+                        + "streams and screen recordings (Discord, YouTube, recording apps) no longer stutter for "
+                        + "viewers.") + "\n\n"
+                + Tr.t("Off (default): controls answer as fast as possible, but pictures can alternate between "
+                        + "short and long, which viewers of a stream see as stutter.") + "\n\n"
+                + Tr.t("Risk on weak phones: controls can feel heavier, up to one screen refresh (about 17 ms) "
+                        + "slower. If the game already runs below 30 FPS it helps little. Turn it off again if the "
+                        + "game feels heavy."))
+                .action(Tr.t("Turn On"), null, true, false, () -> {
+                    settings.setPictureHold(true);
+                    changed();
+                })
+                .action(Tr.t("Cancel"), null, false, false, null)
+                .show();
     }
 
     private void confirmClearHdCache() {
@@ -1266,12 +1626,20 @@ final class SettingsMenu {
         pendingRestart = true;
     }
 
-    /** A dim heading and a line between groups in one section (ImGui's SeparatorText). */
+    /** Starts a new sub-tab within the current section (option E layout). */
     private void group(String title) {
+        final LinearLayout box = column();
+        groupNames.add(title);
+        groupContainers.add(box);
+        target = box;
+    }
+
+    /** A dim inline heading and separator inside a sub-tab (e.g. Mods list under Custom Textures). */
+    private void subCaption(String title) {
         final TextView caption = Ui.caption(activity, title);
         caption.setPadding(0, dp(10), 0, 0);
-        rows.addView(caption);
-        rows.addView(Ui.line(activity));
+        target.addView(caption);
+        target.addView(Ui.line(activity));
     }
 
     /**
@@ -1319,7 +1687,10 @@ final class SettingsMenu {
     /** The value the next card shows, for the restart tracking (null: not tracked). */
     private String rowValue;
 
-    /** A row: the name, and `control` on the right (or under it, full width, when `underneath`). */
+    /** The next card's control already covers the `i` column (no empty slot after it). */
+    private boolean fillInfoSlot;
+
+    /** A row: the name, `control` on the right (or under it when `underneath`), and an optional `i` help button. */
     LinearLayout card(String title, String about, View control, boolean underneath, boolean enabled) {
         final LinearLayout row = new LinearLayout(activity);
         row.setOrientation(underneath ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
@@ -1328,8 +1699,79 @@ final class SettingsMenu {
         final View name = restartName(title, pendingRestart && inGame, row);
         pendingRestart = false;
         rowValue = null;
+
+        final boolean hasAbout = about != null && !about.trim().isEmpty();
+        final String infoKey = section + ":" + groupNames.size() + ":" + title;
+        final boolean initiallyOpen = hasAbout && infoKey.equals(openInfoKey);
+        final TextView infoBtn;
+        final LinearLayout tip;
+        if (hasAbout) {
+            infoBtn = Ui.text(activity, "i", 13, Ui.TEXT);
+            infoBtn.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD_ITALIC));
+            infoBtn.setGravity(Gravity.CENTER);
+            infoBtn.setIncludeFontPadding(false);
+            infoBtn.setPadding(0, 0, 0, 0);
+            infoBtn.setBackground(Ui.touchBox(activity, initiallyOpen ? Ui.BUTTON_ON : Ui.BUTTON, 0, 0));
+            infoBtn.setClickable(true);
+            infoBtn.setFocusable(true);
+            infoBtn.setContentDescription(title + " info");
+
+            tip = new LinearLayout(activity);
+            tip.setOrientation(LinearLayout.HORIZONTAL);
+            tip.setBackgroundColor(Ui.FRAME);
+            final View accent = new View(activity);
+            accent.setBackgroundColor(Ui.GRAB);
+            tip.addView(accent, new LinearLayout.LayoutParams(dp(3), LinearLayout.LayoutParams.MATCH_PARENT));
+            final TextView body = Ui.text(activity, about.trim(), 12, Ui.SECONDARY);
+            body.setPadding(dp(10), dp(5), dp(10), dp(5));
+            body.setLineSpacing(0f, 1.15f);
+            tip.addView(body, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            tip.setVisibility(initiallyOpen ? View.VISIBLE : View.GONE);
+            if (initiallyOpen) {
+                openTip = tip;
+                openInfoBtn = infoBtn;
+            }
+            final Runnable toggleInfo = () -> {
+                if (openTip != null && openTip != tip) {
+                    openTip.setVisibility(View.GONE);
+                    if (openInfoBtn != null) {
+                        openInfoBtn.setBackground(Ui.touchBox(activity, Ui.BUTTON, 0, 0));
+                    }
+                }
+                final boolean show = tip.getVisibility() != View.VISIBLE;
+                tip.setVisibility(show ? View.VISIBLE : View.GONE);
+                infoBtn.setBackground(Ui.touchBox(activity, show ? Ui.BUTTON_ON : Ui.BUTTON, 0, 0));
+                if (show) {
+                    openInfoKey = infoKey;
+                    openTip = tip;
+                    openInfoBtn = infoBtn;
+                } else {
+                    openInfoKey = null;
+                    openTip = null;
+                    openInfoBtn = null;
+                }
+            };
+            infoBtn.setOnClickListener(v -> toggleInfo.run());
+            row.setTag(toggleInfo);
+        } else {
+            infoBtn = null;
+            tip = null;
+        }
+
+        LinearLayout tail = null;  // a horizontal control that also holds the `i` slot
         if (underneath) {
-            row.addView(name, Ui.matchWidth(0));
+            if (infoBtn != null) {
+                final LinearLayout head = new LinearLayout(activity);
+                head.setOrientation(LinearLayout.HORIZONTAL);
+                head.setGravity(Gravity.CENTER_VERTICAL);
+                head.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                final LinearLayout.LayoutParams ibParams = new LinearLayout.LayoutParams(dp(28), dp(28));
+                ibParams.leftMargin = dp(2);
+                head.addView(infoBtn, ibParams);
+                row.addView(head, Ui.matchWidth(0));
+            } else {
+                row.addView(name, Ui.matchWidth(0));
+            }
             if (control != null) row.addView(control, Ui.matchWidth(dp(4)));
         } else {
             row.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -1340,11 +1782,45 @@ final class SettingsMenu {
                         ? new LinearLayout.LayoutParams(own.width, own.height)
                         : new LinearLayout.LayoutParams(0, dp(28), 1.1f);
                 params.leftMargin = dp(10);
-                row.addView(control, params);
+                if (!fixed && control instanceof LinearLayout
+                        && ((LinearLayout) control).getOrientation() == LinearLayout.HORIZONTAL) {
+                    tail = (LinearLayout) control;
+                    row.addView(control, params);
+                } else if (!fixed) {
+                    // A slider or other single view: held in a strip with the `i` slot like the rest.
+                    tail = new LinearLayout(activity);
+                    tail.addView(control, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+                    row.addView(tail, params);
+                } else {
+                    row.addView(control, params);
+                }
+            }
+            // Rows without help keep an empty slot so every control ends at the same edge
+            // (unless the control already reaches over it: a value row's button). The slot sits
+            // inside the control, so the name column is the same width on every row.
+            if (infoBtn != null || !fillInfoSlot) {
+                final LinearLayout.LayoutParams ibParams = new LinearLayout.LayoutParams(dp(28), dp(28));
+                ibParams.leftMargin = dp(2);
+                (tail != null ? tail : row).addView(infoBtn != null ? infoBtn : new View(activity), ibParams);
             }
         }
-        if (!enabled) row.setAlpha(0.4f);
-        rows.addView(row, Ui.matchWidth(0));
+        fillInfoSlot = false;
+        if (!enabled) {
+            name.setAlpha(0.4f);
+            if (tail != null) {
+                for (int i = 0; i < tail.getChildCount(); i++) {
+                    if (tail.getChildAt(i) != infoBtn) tail.getChildAt(i).setAlpha(0.4f);  // help stays readable
+                }
+            } else if (control != null) {
+                control.setAlpha(0.4f);
+            }
+        }
+        target.addView(row, Ui.matchWidth(0));
+        if (tip != null) {
+            final LinearLayout.LayoutParams tipParams = Ui.matchWidth(0);
+            tipParams.bottomMargin = dp(4);
+            target.addView(tip, tipParams);
+        }
         return row;
     }
 
@@ -1408,10 +1884,11 @@ final class SettingsMenu {
         return best;
     }
 
-    private void sliderRow(String title, String[] options, int selected, boolean enabled, Choice choice) {
+    private void sliderRow(String title, String about, String[] options, int selected, boolean enabled, Choice choice) {
         final Ui.Slider slider = new Ui.Slider(activity, options.length - 1, selected);
         slider.setLabel(options[selected]);
         slider.setEnabled(enabled);
+        slider.setFocusable(enabled);
         slider.setListener(new Ui.Slider.Listener() {
             @Override
             public void changed(int step) {
@@ -1426,7 +1903,7 @@ final class SettingsMenu {
             }
         });
         rowValue = options[selected];
-        card(title, null, slider, false, enabled);
+        card(title, about, slider, false, enabled);
     }
 
     /** Buttons under the name that each turn on or off by themselves; the lit ones are on. */
@@ -1449,17 +1926,31 @@ final class SettingsMenu {
     }
 
     /** A button filling the control's place (dimmed when `label` is null: nothing to do now). */
+    /** A row that opens the game's F10 window on `(tab, subTab)`; outside the game it says how to get there. */
+    private void f10Row(String name, String help, int tab, int subTab) {
+        actionRow(name, inGame ? help + " " + Tr.t("F10, Escape or Back closes it.")
+                        : help + " " + Tr.t("In game, press F10 or open it here from the pause menu's settings."),
+                inGame && openF10 != null ? Tr.t("Open") : null, () -> {
+                    if (openF10 != null) openF10.open(tab, subTab);
+                });
+    }
+
     void actionRow(String title, String about, String label, Runnable action) {
-        valueRow(title, null, label, action);
+        valueRow(title, about, null, label, label != null, action);
     }
 
     /** `value` in a frame (the amount, the version, the cache size), then the button beside it. */
     void valueRow(String title, String value, String label, Runnable action) {
-        valueRow(title, value, label, label != null, action);
+        valueRow(title, null, value, label, label != null, action);
     }
 
     /** `enabled` false: the button is shown dimmed with its name, and does nothing. */
     void valueRow(String title, String value, String label, boolean enabled, Runnable action) {
+        valueRow(title, null, value, label, enabled, action);
+    }
+
+    /** `value` in a frame plus button, with optional `about` help text. */
+    void valueRow(String title, String about, String value, String label, boolean enabled, Runnable action) {
         final LinearLayout control = new LinearLayout(activity);
         if (value != null) {
             final TextView frame = Ui.text(activity, value, 13, Ui.TEXT);
@@ -1475,13 +1966,23 @@ final class SettingsMenu {
                     action.run();
                     changed();
                 });
+        // Beside a value the button takes the `< >` columns of the choice rows (and the `i` column when
+        // there is no help), so every value frame ends at the same edge.
+        final boolean noHelp = about == null || about.trim().isEmpty();
         final LinearLayout.LayoutParams params = value == null
                 ? new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
                 : new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.MATCH_PARENT);
-        if (value != null) params.leftMargin = dp(2);
+        if (value != null) {
+            params.leftMargin = dp(2);
+            button.setPadding(dp(6), 0, dp(6), 0);
+            button.setMinWidth(dp(noHelp ? 88 : 58));  // a longer translation may still widen it
+            button.setSingleLine(true);
+            button.setGravity(Gravity.CENTER);
+            fillInfoSlot = noHelp;
+        }
         control.addView(button, params);
-        card(title, null, control, false, true);
+        card(title, about, control, false, true);
     }
 
     private int dp(int value) {
