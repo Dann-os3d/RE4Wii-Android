@@ -76,6 +76,9 @@ final class ReleaseNotes {
                     "Dynamic Resolution no longer drops the resolution for the short hitch when the attache case or a menu opens, and in rooms where a lower resolution does not make the GPU faster it goes back up instead of staying blurry.",
                     "Closing the app (swipe away or Force stop) during \"Preparing shaders\" no longer makes every later start prepare shaders one at a time; only a real crash does, and an update tries the fast way again (also in 1.x).",
                     "PowerVR BXM phones: when the shader cache is off after a crash, entering a room waits a moment for that room's shaders instead of showing it with objects missing.",
+                    "PowerVR BXM phones (such as the Infinix X6726B): the game no longer closes after a few minutes of play with an out-of-GPU-memory error; the GPU gets a moment and the frame is sent again.",
+                    "Gamepad Buttons: pressing a button to bind it no longer closes the window instead on gamepads that Android does not report as a gamepad (the A button pressed Cancel).",
+                    "F10 with a mouse no longer freezes into \"not responding\" while the screen is being recorded or streamed.",
                     "Fixes taken from the Aurora and WiiCompiled projects: 1024-pixel textures, controller mappings no longer lost when one controller fails, safer save file (NAND) reads and writes, and shaders that are only saved once they compile.",
                     "Steady Aim also stops the aiming pose's breathing sway on the laser sight (the character still breathes normally, and shots stay lined up with the laser)."},
                 new String[] {

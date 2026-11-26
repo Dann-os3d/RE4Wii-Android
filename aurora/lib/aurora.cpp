@@ -1677,6 +1677,16 @@ void presenter_main() noexcept {
 
     present_presentation_job(job);
     g_presenterStep.store(kPresenterIdle, std::memory_order_relaxed);
+    // The job above holds SDL's activity mutex (window::SurfaceLock) from acquire to Present, and
+    // SDLActivity's input callbacks (onNativeMouse/Touch/Key) take the same mutex on the Java UI
+    // thread. With jobs back to back the presenter took it again within microseconds, so the UI
+    // thread lost every race: F10 open with a screen recorder slowing dequeueBuffer left a mouse
+    // move waiting over 10 s, an ANR (tester trace, Xiaomi 22101320G, 2026-11-26). A short gap lets
+    // a waiting thread in; the next job's own schedule wait absorbs it. Android only: elsewhere
+    // SurfaceLock takes nothing, and a 1 ms sleep can last a whole timer tick on Windows.
+#if defined(__ANDROID__)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
 
     {
       std::lock_guard lock(g_presenter.mutex);

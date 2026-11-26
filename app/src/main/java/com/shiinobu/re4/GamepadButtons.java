@@ -124,11 +124,24 @@ final class GamepadButtons {
             assign(classic[0], source);
             sheet.dismiss();
         };
+        // A key the sheet lets through falls back to Android's own meaning (Generic.kcm: BUTTON_A ->
+        // DPAD_CENTER, a click on the focused Cancel; BUTTON_B -> BACK), which closed the sheet instead of
+        // binding (tester video, Xiaomi 2107113SG, 2026-11-27). So any gamepad button is taken whatever
+        // source the pad reports it from (as GameActivity.dispatchKeyEvent does), and a key from a pad
+        // that the game has no name for is swallowed and logged instead of pressing a sheet button.
         sheet.onGamepad((dialog, keyCode, event) -> {
-            if (!fromGamepad(event.getSource()) && !fromGamepad(deviceSources(event.getDevice()))) return false;
+            final boolean pad = fromGamepad(event.getSource()) || fromGamepad(deviceSources(event.getDevice()))
+                    || KeyEvent.isGamepadButton(keyCode);
+            if (!pad) return false;
             final String source = keySource(keyCode);
-            if (source == null) return false;
-            if (event.getAction() == KeyEvent.ACTION_DOWN) pick.accept(source);
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                if (source != null) {
+                    pick.accept(source);
+                } else {
+                    android.util.Log.i("RE4", "gamepad buttons: " + KeyEvent.keyCodeToString(keyCode) + " from "
+                            + (event.getDevice() != null ? event.getDevice().getName() : "?") + " can't be bound");
+                }
+            }
             return true;
         }, event -> {
             if ((!fromGamepad(event.getSource()) && !fromGamepad(deviceSources(event.getDevice())))

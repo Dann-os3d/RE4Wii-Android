@@ -458,8 +458,9 @@ void Log(const char* fmt, ...) {
   Log("fatal: %s failed (VkResult %d)", what, static_cast<int>(result));
   // A lost device (a GPU hang: 458 passes a frame at 3x on Turnip Adreno 650) cannot be recovered
   // here. Leave a note for the launcher (AURORA_GPU_LOST_FILE), which lowers the Render Resolution a
-  // step and tells the player why the game closed.
-  if (result == VK_ERROR_DEVICE_LOST) {
+  // step and tells the player why the game closed. Out of GPU memory gets the same note: a smaller
+  // render target and Dynamic Resolution are what a phone short of memory can still change.
+  if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
     if (const char* path = std::getenv("AURORA_GPU_LOST_FILE"); path != nullptr && *path != '\0') {
       if (FILE* f = std::fopen(path, "w")) {
         std::fprintf(f, "%s\n", what);
@@ -1098,6 +1099,8 @@ struct WGPUDeviceImpl : Object {
   ~WGPUDeviceImpl() override;
 };
 
+static void LogHeapBudgets(WGPUDeviceImpl* dev, const char* why);
+
 // aurora_get_frame_worker_totals: the GPU time of the presented frames (dynamic resolution).
 namespace aurora {
 extern std::atomic<uint64_t> g_gpuNanos;
@@ -1500,7 +1503,46 @@ VkResult RunQueueJob(WGPUDeviceImpl* dev, const QueueJob& job) {
         .signalSemaphoreInfoCount = static_cast<uint32_t>(job.signals.size()),
         .pSignalSemaphoreInfos = job.signals.empty() ? nullptr : job.signals.data(),
     };
-    VK_CHECK(vkQueueSubmit2(dev->queue, 1, &submit, job.fence));
+    VkResult result = vkQueueSubmit2(dev->queue, 1, &submit, job.fence);
+    // Out of memory at submit (PowerVR BXM-8-256, 5.5 GB phone, 1.5x, 2.0 test log 11-26 19:22):
+    // the spec leaves every resource, fence and semaphore of a failed submit untouched, so the same
+    // submit may be retried. Waiting for the queue first lets the driver free the memory it holds for
+    // frames still in flight (on tilers, mostly the geometry of earlier frames).
+    for (int attempt = 1; attempt <= 3 &&
+                          (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY);
+         ++attempt) {
+      static std::atomic<uint32_t> s_logged{0};
+      if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LogHeapBudgets(dev, "queue submit failed");
+        Log("memory: queue submit out of memory (VkResult %d), waiting for the GPU, retry %d of 3",
+            static_cast<int>(result), attempt);
+      }
+      vkQueueWaitIdle(dev->queue);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20 * attempt));
+      result = vkQueueSubmit2(dev->queue, 1, &submit, job.fence);
+    }
+    VK_CHECK(result);
+    // Every 60 s: what aurora holds per heap, and the process RSS (Android), so a later out of
+    // memory shows what grew. BXM-8-256 has no VK_EXT_memory_budget: there the usage is VMA's own.
+    static std::atomic<int64_t> s_nextMemLog{0};
+    const int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    int64_t due = s_nextMemLog.load(std::memory_order_relaxed);
+    if (nowSec >= due && s_nextMemLog.compare_exchange_strong(due, nowSec + 60, std::memory_order_relaxed)) {
+      if (due != 0) {
+        LogHeapBudgets(dev, "60s");
+#if defined(__ANDROID__)
+        long pages = 0, resident = 0;
+        if (FILE* statm = std::fopen("/proc/self/statm", "r")) {
+          if (std::fscanf(statm, "%ld %ld", &pages, &resident) == 2) {
+            Log("memory: 60s: process rss %ld MiB", resident * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
+          }
+          std::fclose(statm);
+        }
+#endif
+      }
+    }
   }
   if (job.swapchain == VK_NULL_HANDLE) {
     return VK_SUCCESS;
