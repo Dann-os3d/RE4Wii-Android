@@ -358,10 +358,11 @@ void StockSpecialWeapons(bool stock) {
         !Memory::TryRead32(pG + kPlTypeOffset, plWord)) {
         return;  // no game running yet
     }
-    // Leon's weapons only: Ada's game (Separate Ways) has its own weapon set. A Play As stand-in in
-    // Leon's story keeps them: its weapons fall back to Leon's files (PlayAs_ReadWepData), as for the
-    // story merchant's other Leon weapons. 1.1 took them away from Play As Ada (r100-r106, 2026-11-21).
-    if ((plWord >> 24) != 0 && StandInPlaying() == 0) {
+    // Leon's weapons only: Ada's game (Separate Ways) has its own weapon set. In Leon's story (including
+    // Play As stand-ins, or a stand-in save before ReadPlayerData returns it to Leon) the stock stays.
+    uint32_t sysFlg = 0;
+    const bool extraGame = (Memory::TryRead32(pG + 0x54u, sysFlg) && (sysFlg & 0xC0000000u) != 0) || (room >> 24) == 5u;
+    if ((plWord >> 24) != 0 && extraGame) {
         RemoveSpecialStock(data, 64);
         return;
     }
@@ -1607,10 +1608,14 @@ uint16_t g_newGameArmItem = 0;
 
 extern "C" void PlayAs_ReadPlayerData_80141160(CpuContext* ctx) {
     uint32_t pG = 0, sys = 0, word = 0;
-    if (CheatsAllowed() && Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+    // Always run in Leon's story even when cheats are off (Speedrun Mode / Netplay): activeWant becomes 0
+    // so a save made as a stand-in (pl_type 2..5) returns cleanly to Leon instead of running un-hooked
+    // (broken case icons from omk_pzzl.dat, T-pose, and black screen on equip; Poco X3 NFC 1.2 report).
+    if (Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
         Memory::TryRead32(pG + kSystemFlgOffset, sys) && !ExtraGame(pG, sys) &&
         Memory::TryRead32(pG + Cheats::kPlTypeOffset, word)) {
         const int type = static_cast<int>(word >> 24);
+        const int activeWant = CheatsAllowed() ? PlayAsWanted() : 0;
         // A new game starts with the opening drive (room 120) unless it is skipped: Leon sits in the car
         // there as the player itself, so a stand-in left the scene without anyone. The switch waits for
         // r100 (a character this cheat gave stays as it is).
@@ -1619,7 +1624,7 @@ extern "C" void PlayAs_ReadPlayerData_80141160(CpuContext* ctx) {
         // for its first room, with no hook for Leon's weapons (Wesker's case froze on the Custom TMP,
         // 2026-11-18). Only the stand-in Play As still wants is kept.
         const bool drive = Memory::TryRead32(pG + 0x4FACu, roomWord) && (roomWord >> 16) == 0x120u;
-        const int want = drive ? (type >= 2 && type <= 5 && type == PlayAsWanted() ? type : 0) : PlayAsWanted();
+        const int want = drive ? (type >= 2 && type <= 5 && type == activeWant ? type : 0) : activeWant;
         int next = type;
         if (type == 0 && want != 0) {
             next = want;
@@ -1862,14 +1867,14 @@ void CutsceneReplayTick() {
 void PlayAsSwitchNow() {
     static int s_tried = -1;
     uint32_t pG = 0, sys = 0, word = 0;
-    if (!CheatsAllowed() || !Memory::TryRead32(kPGAddress, pG) || !GuestPointer(pG) ||
+    if (!Memory::TryRead32(kPGAddress, pG) || !GuestPointer(pG) ||
         !Memory::TryRead32(pG + kSystemFlgOffset, sys) || ExtraGame(pG, sys) ||
         !Memory::TryRead32(pG + kPlTypeOffset, word)) {
         return;
     }
     if (g_plTypeSwapDepth > 0) return;  // a hook shows the game Leon for one call (PlTypeSwapScope)
     const int type = static_cast<int>(word >> 24);
-    const int want = PlayAsWanted();
+    const int want = CheatsAllowed() ? PlayAsWanted() : 0;
     const bool change = (type == 0 && want != 0) || (type >= 2 && type <= 5 && type != want);
     if (!change) {
         s_tried = -1;
@@ -2408,7 +2413,9 @@ extern "C" void func_8007B8FC(CpuContext* ctx);
 extern "C" void PlayAs_SubScreenName_8007B8FC(CpuContext* ctx) {
     constexpr uint32_t kSsPzzl = 0x802B2284u;   // "ss_pzzl.dat"
     constexpr uint32_t kOmkPzzl = 0x802B2290u;  // "omk_pzzl.dat"
-    if (ctx->gpr[4] == kOmkPzzl && StandInPlaying() != 0) {
+    // Leon's story never uses omk_pzzl.dat: swap even if a stand-in save loads before ReadPlayerData
+    // switches pl_type (e.g. Play As changed/off or Speedrun Mode on). Extra games keep omk_pzzl.dat.
+    if (ctx->gpr[4] == kOmkPzzl && !InExtraGame()) {
         ctx->gpr[4] = kSsPzzl;
         static bool s_logged = false;
         if (!s_logged) {
