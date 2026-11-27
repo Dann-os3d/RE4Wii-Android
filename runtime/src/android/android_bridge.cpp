@@ -7,6 +7,7 @@
 #include "cheats.h"
 #include "custom_cheats.h"
 #include "game_tweaks.h"
+#include "mod_features.h"
 #include "minimap.h"
 #include "crosshair.h"
 #include "cpu_boost.h"
@@ -283,6 +284,12 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetLaserColor(JN
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetCameraDistance(JNIEnv*, jclass, jfloat distance)
 {
     GameTweaks::SetCameraDistance(static_cast<float>(distance));
+}
+
+// GameActivity.nativeSetQuickSlots: Settings > Display > Quick Slots (D-pad) (0 Auto, 1 On, 2 Off; quick_slots.cpp).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetQuickSlots(JNIEnv*, jclass, jint mode)
+{
+    QuickSlots::SetMode(static_cast<int>(mode));
 }
 
 // GameActivity.nativeSetSpeedrunMode: Settings > Speedrun > Speedrun Mode (game_tweaks.cpp).

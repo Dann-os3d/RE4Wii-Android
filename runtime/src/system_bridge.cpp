@@ -502,7 +502,9 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
         // The REL homes (hle/os/os_rel.cpp) and the 16 MiB big-player mod slot sit below the FST,
         // out of the guest MEM2 arena too (leaving 80 MiB 0x90000800..0x95000000 for the game).
         static_assert(kRelRegionLimit <= 0x97DC0000u, "REL homes overlap the FST reservation");
-        static_assert(kBigPlayerAddr + kBigPlayerSize <= kRelRegionBase, "Big player slot overlaps REL homes");
+        static_assert(kBigPlayerAddr + kBigPlayerSize <= kRemakeMoveAddr, "Big player slot overlaps remake move slot");
+        static_assert(kRemakeMoveAddr + kRemakeMoveSize <= kRemakeMoveSeqAddr, "Remake move slot overlaps sequences");
+        static_assert(kRemakeMoveSeqAddr + kRemakeMoveSeqSize <= kRelRegionBase, "Remake move slot overlaps REL homes");
         const uint32_t mem2ArenaHi = std::min<uint32_t>({g_dvdFstReservedBase, kRelRegionBase, kBigPlayerAddr});
 
         entries.push_back({0x80003118u, mem2Size, "Physical MEM2 size", true});

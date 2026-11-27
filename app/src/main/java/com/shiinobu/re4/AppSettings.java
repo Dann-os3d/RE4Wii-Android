@@ -343,6 +343,9 @@ final class AppSettings {
     int cameraDistance() { return Math.max(0, Math.min(CAMERA_DISTANCES.length - 1, prefs.getInt("camera_distance", 0))); }
     void setCameraDistance(int which) { edit().putInt("camera_distance", which).commit(); }
     float cameraDistanceFactor() { return CAMERA_DISTANCES[cameraDistance()]; }
+    /** Settings > Display > Quick Slots (D-pad): 0 Auto (on with quickslot.wav mod), 1 On, 2 Off (quick_slots.cpp). */
+    int quickSlots() { return Math.max(0, Math.min(2, prefs.getInt("quick_slots", 0))); }
+    void setQuickSlots(int mode) { edit().putInt("quick_slots", Math.max(0, Math.min(2, mode))).commit(); }
     /** Settings > Speedrun > Speedrun Mode: IGT / RTA timer and chapter splits; cheats off (game_tweaks.cpp). */
     boolean speedrunMode() { return prefs.getBoolean("speedrun_mode", false); }
     void setSpeedrunMode(boolean on) { edit().putBoolean("speedrun_mode", on).commit(); }

@@ -19,6 +19,7 @@ void VI_HLE_ShiftClockAfterWait(uint64_t waitedNs);
 // layer's caches must be notified explicitly that these bytes changed.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "hle/storage/riivolution.h"
+#include "mod_features.h"
 #include "../../../disc/disc_extract.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -982,6 +983,7 @@ struct VanillaDiscInfo {
 
 struct ModScanReport {
     std::unordered_set<std::string> replacedPaths;
+    std::unordered_set<std::string> usedExtraPaths;
     std::vector<std::string> loadedLines;  // written to Mods/Loaded.txt for Android UI
 };
 
@@ -1028,6 +1030,119 @@ static bool ModsConvertDisabledByEnv() {
 static bool ModsBigPlayerDisabledByEnv() {
     const char* v = std::getenv("RE4_MODS_BIG_PLAYER");
     return v != nullptr && v[0] == '0';
+}
+
+static bool ModsRemakeMoveDisabledByEnv() {
+    const char* v = std::getenv("RE4_REMAKE_MOVE");
+    return v != nullptr && v[0] == '0';
+}
+
+static std::mutex g_modExtrasMutex;
+static fs::path g_modMoveDatPath;
+static fs::path g_modQuickSlotWavPath;
+
+namespace DvdModExtras {
+fs::path MoveDatPath() {
+    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
+    return g_modMoveDatPath;
+}
+fs::path QuickSlotWavPath() {
+    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
+    return g_modQuickSlotWavPath;
+}
+bool HasMoveDat() {
+    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
+    return !g_modMoveDatPath.empty();
+}
+bool HasQuickSlotWav() {
+    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
+    return !g_modQuickSlotWavPath.empty();
+}
+} // namespace DvdModExtras
+
+static bool ValidateMoveDatFile(const fs::path& hostPath, uint32_t size, std::string& reasonOut) {
+    if (size < 0x40u || size > kRemakeMoveSize) {
+        reasonOut = "not a valid movement archive";
+        return false;
+    }
+    std::vector<uint8_t> head;
+    const uint32_t headLen = std::min<uint32_t>(size, 0x200u);
+    if (!ReadFilePrefix(hostPath, 0, headLen, head)) {
+        reasonOut = "not a valid movement archive";
+        return false;
+    }
+    const uint32_t count = BigEndian::Read32(&head[0]);
+    if (count < 2u || count > 64u || 0x10u + count * 8u > size || 0x10u + count * 4u > head.size()) {
+        reasonOut = "not a valid movement archive";
+        return false;
+    }
+    uint32_t prev = 0;
+    uint32_t at0 = 0, at1 = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = BigEndian::Read32(&head[0x10u + i * 4u]);
+        if (at < 0x10u + count * 8u || at >= size || (at & 3u) != 0u || (i > 0 && at < prev)) {
+            reasonOut = "not a valid movement archive";
+            return false;
+        }
+        if (i == 0) at0 = at;
+        if (i == 1) at1 = at;
+        prev = at;
+    }
+    if (at1 - at0 < 8u) {
+        reasonOut = "not a valid movement archive";
+        return false;
+    }
+    std::vector<uint8_t> tab;
+    if (!ReadFilePrefix(hostPath, at0, 8u, tab) || std::memcmp(tab.data(), "MOV1", 4) != 0) {
+        reasonOut = "not a valid movement archive";
+        return false;
+    }
+    const uint32_t n = BigEndian::Read32(&tab[4]);
+    if (n < 1u || n > 32u || 8u + n * 12u > at1 - at0) {
+        reasonOut = "not a valid movement archive";
+        return false;
+    }
+    return true;
+}
+
+static bool ValidateQuickSlotWavFile(const fs::path& hostPath, uint32_t size, std::string& reasonOut) {
+    if (size < 44u || size > 4u * 1024u * 1024u) {
+        reasonOut = "not a 16-bit PCM WAV";
+        return false;
+    }
+    std::vector<uint8_t> d;
+    DvdReadContract::HostReadFailure failure{};
+    if (!ReadHostFile(hostPath, 0, size, d, failure) || d.size() < 44u ||
+        std::memcmp(d.data(), "RIFF", 4) != 0 || std::memcmp(d.data() + 8, "WAVE", 4) != 0) {
+        reasonOut = "not a 16-bit PCM WAV";
+        return false;
+    }
+    auto le16 = [](const uint8_t* p) -> uint16_t { return static_cast<uint16_t>(p[0] | (p[1] << 8)); };
+    auto le32 = [](const uint8_t* p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+    uint32_t format = 0, channels = 0, rate = 0, bits = 0;
+    for (size_t at = 12; at + 8 <= d.size();) {
+        const uint32_t chunkSize = le32(d.data() + at + 4);
+        const uint8_t* body = d.data() + at + 8;
+        const size_t avail = std::min<size_t>(chunkSize, d.size() - at - 8);
+        if (std::memcmp(d.data() + at, "fmt ", 4) == 0 && avail >= 16) {
+            format = le16(body);
+            channels = le16(body + 2);
+            rate = le32(body + 4);
+            bits = le16(body + 14);
+        } else if (std::memcmp(d.data() + at, "data", 4) == 0) {
+            if (format == 1u && bits == 16u && (channels == 1u || channels == 2u) && rate >= 8000u &&
+                rate <= 96000u && avail >= 2u * channels) {
+                return true;
+            }
+            reasonOut = "not a 16-bit PCM WAV";
+            return false;
+        }
+        at += 8u + chunkSize + (chunkSize & 1u);
+    }
+    reasonOut = "not a 16-bit PCM WAV";
+    return false;
 }
 
 static bool g_hasOversizedPlayerMod = false;
@@ -1459,6 +1574,49 @@ static void ScanModOverlayPack(const fs::path& overlayRoot,
         const std::string normPath = NormalizePath("/" + relText);
         const auto vit = vanillaDisc.find(normPath);
         if (vit == vanillaDisc.end()) {
+            const uint32_t extraSize = static_cast<uint32_t>(size64);
+            if (normPath == "/melee/move.dat") {
+                if (ModsRemakeMoveDisabledByEnv()) {
+                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: disabled (RE4_REMAKE_MOVE=0)\n",
+                            packName.c_str(), relText.c_str());
+                    report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tdisabled (RE4_REMAKE_MOVE=0)");
+                } else {
+                    std::string rejectReason;
+                    if (!ValidateMoveDatFile(hostPath, extraSize, rejectReason)) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                                packName.c_str(), relText.c_str(), rejectReason.c_str());
+                        report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> lock(g_modExtrasMutex);
+                            g_modMoveDatPath = hostPath;
+                        }
+                        report.usedExtraPaths.insert(normPath);
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (remake movement, %u bytes)\n",
+                                packName.c_str(), relText.c_str(), extraSize);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
+                    }
+                }
+                continue;
+            }
+            if (normPath == "/sound/quickslot.wav") {
+                std::string rejectReason;
+                if (!ValidateQuickSlotWavFile(hostPath, extraSize, rejectReason)) {
+                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                            packName.c_str(), relText.c_str(), rejectReason.c_str());
+                    report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lock(g_modExtrasMutex);
+                        g_modQuickSlotWavPath = hostPath;
+                    }
+                    report.usedExtraPaths.insert(normPath);
+                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (quick slot sound, %u bytes)\n",
+                            packName.c_str(), relText.c_str(), extraSize);
+                    report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
+                }
+                continue;
+            }
             RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s is not a file of the disc, left out\n",
                     packName.c_str(), relText.c_str());
             report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tnot a file of the disc");
@@ -1892,6 +2050,9 @@ extern "C" void DVDInit_8015EA1C()
     }
     if (!overlays.empty() || !modReport.loadedLines.empty()) {
         RT_LOGF(RT_TAG_DVD, "DVD: disc: %zu file(s) from mods\n", modReport.replacedPaths.size());
+        if (!modReport.usedExtraPaths.empty()) {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod features: %zu file(s) used\n", modReport.usedExtraPaths.size());
+        }
     }
     WriteModLoadedReport(modReport);
     RT_LOG(RT_TAG_DVD) << "disc index: " << vanillaEntryCount << " disc file(s), "

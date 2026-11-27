@@ -105,6 +105,7 @@ final class ModPacks {
     static final class Used {
         int matched;
         int converted;
+        int extra;
         int leftOut;
         String skipSample;
         String skipReason;
@@ -153,8 +154,12 @@ final class ModPacks {
                 final Used u = out.computeIfAbsent(parts[1], k -> new Used());
                 if ("ok".equals(parts[0])) {
                     ++u.matched;
-                    if (parts.length >= 4 && "converted".equals(parts[3])) {
-                        ++u.converted;
+                    if (parts.length >= 4) {
+                        if ("converted".equals(parts[3])) {
+                            ++u.converted;
+                        } else if ("feature".equals(parts[3])) {
+                            ++u.extra;
+                        }
                     }
                 } else if ("skip".equals(parts[0])) {
                     ++u.leftOut;

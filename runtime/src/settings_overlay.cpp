@@ -24,6 +24,7 @@
 #include "det_clock.h"
 #include "guest_interrupt_context.h"
 #include "memory.h"
+#include "mod_features.h"
 #include "minimap.h"
 #include "crosshair.h"
 #include "system_stats.h"
@@ -2025,6 +2026,7 @@ struct GameOptionDefault {
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
+    {"quick_slots", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
@@ -2121,6 +2123,9 @@ void ApplyGameOptions(std::string_view changed = {}) {
     if (want("camera")) {
         static constexpr float kDistances[] = {1.0f, 1.5f, 2.0f, 3.0f};
         GameTweaks::SetCameraDistance(kDistances[std::clamp(OptI("camera_distance"), 0, 3)]);
+    }
+    if (want("quick_slots")) {
+        QuickSlots::SetMode(std::clamp(OptI("quick_slots"), QuickSlots::kModeAuto, QuickSlots::kModeOff));
     }
     if (want("speedrun")) {
         GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
@@ -2568,6 +2573,11 @@ void GameplayRows() {
                 "Moves the shoulder camera farther back behind the player at the normal field of view, including "
                 "while aiming. Cutscenes, the scope, tight spaces, menus and Separate Ways keep the normal view. The farther the camera, "
                 "the more of the world is drawn, so 2x and 3x cost more GPU (and some CPU); lower it if the game slows down.");
+    static constexpr const char* kQuickSlots[] = {"Auto", "On", "Off"};
+    OptSegments("Quick Slots (D-pad)", "quick_slots", kQuickSlots, 3,
+                "Tap the D-pad to switch weapons without opening the attache case (up handguns, right shotguns and "
+                "machine guns, down rifles, left grenades); hold any direction to put the weapon away. Auto turns it "
+                "on only when an enabled mod pack includes a quick-slot sound.");
 }
 
 void SpeedrunRows() {

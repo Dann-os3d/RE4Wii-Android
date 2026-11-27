@@ -65,6 +65,8 @@ public final class GameActivity extends SDLActivity
     static native int[] nativeShaderWait();
     /** Settings > Display > Camera Distance (1 = the game's view). */
     static native void nativeSetCameraDistance(float distance);
+    /** Settings > Display > Quick Slots (D-pad): 0 Auto, 1 On, 2 Off (quick_slots.cpp). */
+    static native void nativeSetQuickSlots(int mode);
     static native void nativeSetSpeedrunMode(boolean on);
     static native void nativeSetMouseCameraLocked(boolean locked);
     static native void nativeSetSpeedrunOverlay(int corner, int sizePercent, int opacityPercent, int shows);
@@ -1427,6 +1429,7 @@ public final class GameActivity extends SDLActivity
         try {
             nativeSetLaserColor(settings.laserColor());
             nativeSetCameraDistance(settings.cameraDistanceFactor());
+            nativeSetQuickSlots(settings.quickSlots());
             nativeSetSpeedrunMode(settings.speedrunMode());
             nativeSetSpeedrunOverlay(settings.speedrunCorner(), settings.speedrunSize(), settings.speedrunOpacity(),
                     settings.speedrunShows());

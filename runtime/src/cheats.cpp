@@ -942,7 +942,6 @@ extern "C" void Cheats_ItemRoomInit_80033604(CpuContext* ctx) {
             RT_LOGF(RT_TAG_OS, "cheats: silencer taken off Leon's handgun (slot %u)\n", slot);
         }
     }
-    if (!biggest) return;
     if (biggest && !HasItem(0x7F) && (HasItem(0x7C) || HasItem(0x7D) || HasItem(0x7E))) {
         for (uint32_t id = 0x7C; id <= 0x7E; ++id) {
             if (HasItem(static_cast<uint16_t>(id))) CallItemMgr(ctx, func_80034D98, id, 0);
@@ -950,13 +949,50 @@ extern "C" void Cheats_ItemRoomInit_80033604(CpuContext* ctx) {
         CallItemMgr(ctx, func_8003443C, 0x7F, 0);
         RT_LOGF(RT_TAG_OS, "cheats: attache case XL (now %s)\n", HasItem(0x7F) ? "in the case" : "missing");
     }
+#if !defined(__ANDROID__)
+    // RE4_TEST_KIT=1 (Windows tests, e.g. weapon mods / quick slots): Leon's guns and rounds go in
+    // the case at each room start until they are there; with RE4_BIGGEST_CASE=1 all of them fit.
+    // Another list: hex ids, comma-separated (RE4_TEST_KIT=25,2D,94).
+    static const std::vector<uint16_t> s_kit = [] {
+        std::vector<uint16_t> ids;
+        const char* e = std::getenv("RE4_TEST_KIT");
+        if (e == nullptr || *e == '\0' || std::strcmp(e, "0") == 0) return ids;
+        if (std::strcmp(e, "1") == 0) {
+            // Red9, Blacktail, Punisher, Broken Butterfly, Killer7, shotgun, Striker, Riot Gun, rifle,
+            // semi-auto rifle, TMP, Matilda
+            return std::vector<uint16_t>{0x25, 0x27, 0x21, 0x29, 0x2A, 0x2C, 0x2D, 0x94, 0x2E, 0x2F, 0x30, 0x03};
+        }
+        for (const char* c = e; *c != '\0';) {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(c, &end, 16);
+            if (end == c) break;
+            ids.push_back(static_cast<uint16_t>(v));
+            c = *end == ',' ? end + 1 : end;
+        }
+        return ids;
+    }();
+    if (!s_kit.empty() && PlType() == 0 && CaseSize() + HasItem(0x7C) != 0) {
+        int added = 0, left = 0;
+        for (const uint16_t id : s_kit) {
+            if (HasItem(id)) continue;
+            if (PutInCase(ctx, id, 1)) ++added; else ++left;
+        }
+        // Rounds: handgun 0x04, shotgun 0x18, rifle 0x07, TMP 0x20, magnum 0x00
+        for (const uint16_t ammo : {uint16_t{0x04}, uint16_t{0x18}, uint16_t{0x07}, uint16_t{0x20}, uint16_t{0x00}}) {
+            if (!HasItem(ammo)) PutInCase(ctx, ammo, ammo == 0x00 ? 10 : 50);
+        }
+        if (added != 0 || left != 0) {
+            RT_LOGF(RT_TAG_OS, "cheats: test kit: %d weapon(s) put in the case, %d without room\n", added, left);
+        }
+    }
+#endif
     ctx->gpr[3] = r3;
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80033604, Cheats_ItemRoomInit_80033604, "Cheats_ItemRoomInit_80033604");
 
 #if !defined(__ANDROID__)
-extern "C" void func_80138F78(CpuContext* ctx);  // cPlayer::weaponLoad(r4 weapon no, r5 type)
-extern "C" void func_80138F94(CpuContext* ctx);  // cPlayer::weaponInit
+extern "C" void func_80138F78(CpuContext* ctx);                // cPlayer::weaponLoad(r4 weapon no, r5 type)
+extern "C" void RemakeMove_WeaponInit_80138F94(CpuContext* ctx);  // cPlayer::weaponInit (hooked by remake_move.cpp)
 namespace Cheats {
 // RE4_TEST_ARM, second half: 3 s into play, the equip the GC's r22c weapon switch does (weaponLoad,
 // weaponInit, ItemMgr.arm), once a room, for any item in wep_info (rifle 0x2E, semi-auto 0x2F, handgun 0x23, shotgun 0x2C);
@@ -1012,7 +1048,7 @@ void TestArmTick(CpuContext* ctx) {
     ctx->gpr[5] = s_armType;
     func_80138F78(ctx);
     ctx->gpr[3] = pl;
-    func_80138F94(ctx);
+    RemakeMove_WeaponInit_80138F94(ctx);
     ctx->gpr[3] = kItemMgr;
     ctx->gpr[4] = item;
     func_800357B8(ctx);

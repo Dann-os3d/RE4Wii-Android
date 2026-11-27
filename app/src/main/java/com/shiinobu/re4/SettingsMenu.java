@@ -246,6 +246,11 @@ final class SettingsMenu {
                         + "2x and 3x cost more GPU (and some CPU); lower it if the game slows down."),
                 new String[] {Tr.t("Default"), "1x", "2x", "3x"}, settings.cameraDistance(), true,
                 which -> settings.setCameraDistance(which));
+        choiceRow(Tr.t("Quick Slots (D-pad)"), Tr.t("Tap the D-pad to switch weapons without opening the attache case "
+                        + "(up handguns, right shotguns and machine guns, down rifles, left grenades); hold any direction "
+                        + "to put the weapon away. Auto turns it on only when an enabled mod pack includes a quick-slot sound."),
+                new String[] {Tr.t("Auto"), Tr.t("On"), Tr.t("Off")}, settings.quickSlots(), true,
+                which -> settings.setQuickSlots(which));
 
         group(Tr.t("Minimap"));
         minimapRows();
@@ -740,11 +745,13 @@ final class SettingsMenu {
                 status = String.format(java.util.Locale.ROOT, Tr.t("⚠ 0 matched, %d left out"), u.leftOut);
                 color = Ui.WARNING;
             } else if (u.leftOut > 0) {
-                status = String.format(java.util.Locale.ROOT, Tr.t("✓ %d matched, %d left out"),
+                status = String.format(java.util.Locale.ROOT,
+                        u.extra > 0 ? Tr.t("✓ %d used, %d left out") : Tr.t("✓ %d matched, %d left out"),
                         u.matched, u.leftOut);
                 color = Ui.SUCCESS;
             } else {
-                status = String.format(java.util.Locale.ROOT, Tr.t("✓ %d matched"), u.matched);
+                status = String.format(java.util.Locale.ROOT,
+                        u.extra > 0 ? Tr.t("✓ %d used") : Tr.t("✓ %d matched"), u.matched);
                 color = Ui.SUCCESS;
             }
         } else if (pack.on && enabled && lost != null && lost > 0) {
@@ -804,7 +811,9 @@ final class SettingsMenu {
                     ? String.format(java.util.Locale.ROOT, Tr.t(" (%d converted from GC/PC)"), u.converted)
                     : "";
             sheet.paragraph(String.format(java.util.Locale.ROOT,
-                    Tr.t("Last start: %d files matched the disc, %d left out."), u.matched, u.leftOut) + convNote);
+                    u.extra > 0 ? Tr.t("Last start: %d files used, %d left out.")
+                            : Tr.t("Last start: %d files matched the disc, %d left out."),
+                    u.matched, u.leftOut) + convNote);
             if (u.skipSample != null) {
                 sheet.paragraph(Tr.t("Example left out: ") + u.skipSample
                         + (u.skipReason != null && !u.skipReason.isEmpty() ? " (" + u.skipReason + ")" : ""));
