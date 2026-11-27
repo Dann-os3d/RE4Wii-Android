@@ -284,6 +284,10 @@ final class GamepadButtons {
             case KeyEvent.KEYCODE_DPAD_DOWN: return "dpdown";
             case KeyEvent.KEYCODE_DPAD_LEFT: return "dpleft";
             case KeyEvent.KEYCODE_DPAD_RIGHT: return "dpright";
+            // Some cheap pads (SHANWAN / Retro-bit 2563:0575) send A as BTN_C and R1 as BTN_Z;
+            // SDL's Android joystick code numbers them as buttons 17 and 18.
+            case KeyEvent.KEYCODE_BUTTON_C: return "joy17";
+            case KeyEvent.KEYCODE_BUTTON_Z: return "joy18";
             default:
                 // Generic HID pads report BUTTON_1..16; SDL numbers them as joystick buttons 20..35.
                 if (keyCode >= KeyEvent.KEYCODE_BUTTON_1 && keyCode <= KeyEvent.KEYCODE_BUTTON_16) {
@@ -329,6 +333,8 @@ final class GamepadButtons {
             case "dpdown": return "D-pad Down";
             case "dpleft": return "D-pad Left";
             case "dpright": return "D-pad Right";
+            case "joy17": return Tr.t("Button") + " C";
+            case "joy18": return Tr.t("Button") + " Z";
             default:
                 if (source.startsWith("joy")) {
                     try {
