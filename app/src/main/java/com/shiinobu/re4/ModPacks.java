@@ -13,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Disc-file mods: each folder in Mods/ is one pack mirroring the disc (<pack>/<disc path>,
  * <pack>/files/<disc path>, or <pack>/riivolution/*.xml). Folders ending with .off are switched
- * off. Settings > Textures > Mods ticks packs and sets their order (top wins); GameActivity passes
+ * off. Settings > Mods > Game Mods ticks packs and sets their order (top wins); GameActivity passes
  * active packs through Config.toml overlay_roots and RE4_MOD_ROOTS.
  */
 final class ModPacks {

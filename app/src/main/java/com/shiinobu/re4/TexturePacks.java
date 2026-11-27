@@ -9,7 +9,7 @@ import java.util.regex.Pattern;
 
 /**
  * Texture mods: each folder in Textures/ is one mod (Dump/ is not), and the files left directly in
- * Textures/ are one more, LOOSE. Settings > Textures ticks them and puts them in order; the game gets
+ * Textures/ are one more, LOOSE. Settings > Mods > Texture Packs ticks them and puts them in order; the game gets
  * the ticked ones, first wins, in RE4_TEXTURE_PACKS (aurora texture_replacement.cpp build_index).
  */
 final class TexturePacks {

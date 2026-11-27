@@ -1861,7 +1861,7 @@ int RuntimeMain(int argc, char** argv) {
         if (const char* textureDir = std::getenv("RE4_TEXTURE_DIR"); textureDir && *textureDir) {
             auroraConfig.textureRoot = textureDir;
         }
-        // The packs ticked in Settings > Textures, in order (set even when none is ticked).
+        // The packs ticked in Settings > Mods > Texture Packs, in order (set even when none is ticked).
         auroraConfig.texturePacks = std::getenv("RE4_TEXTURE_PACKS");
         if (const char* hdDir = std::getenv("RE4_HD_CACHE_DIR"); hdDir && *hdDir) {
             auroraConfig.hdCacheRoot = hdDir;

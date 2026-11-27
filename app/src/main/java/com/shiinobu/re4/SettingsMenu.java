@@ -24,9 +24,9 @@ final class SettingsMenu {
     private static final String TAG = "RE4";
 
     static final int DISPLAY = 0, GRAPHICS = 1, PERFORMANCE = 2, CONTROLS = 3, SAVE_DATA = 4, CHEATS = 5,
-            TEXTURES = 6, SYSTEM = 7, DEVELOPER = 8, SPEEDRUN = 9;
+            MODS = 6, SYSTEM = 7, DEVELOPER = 8, SPEEDRUN = 9;
     private static final String[] NAMES = {"Display", "Graphics", "Performance", "Controls", "Save Data",
-        "Cheats", "Textures", "System", "Developer", "Speedrun"};
+        "Cheats", "Mods", "System", "Developer", "Speedrun"};
     private static final int[] ICONS = {R.drawable.ic_display, R.drawable.ic_graphics, R.drawable.ic_performance,
         R.drawable.ic_controls, R.drawable.ic_save, R.drawable.ic_cheats, R.drawable.ic_textures,
         R.drawable.ic_system, R.drawable.ic_developer, R.drawable.ic_speedrun};
@@ -43,7 +43,7 @@ final class SettingsMenu {
      * Cheats is listed in every build, greyed out without BuildConfig.CHEATS.
      */
     static int[] gameSections() {
-        return new int[] {DISPLAY, GRAPHICS, PERFORMANCE, CONTROLS, SAVE_DATA, CHEATS, SPEEDRUN, TEXTURES, SYSTEM};
+        return new int[] {DISPLAY, GRAPHICS, PERFORMANCE, CONTROLS, SAVE_DATA, CHEATS, SPEEDRUN, MODS, SYSTEM};
     }
 
     /** The game's own rows for System (game file, updates). */
@@ -136,7 +136,7 @@ final class SettingsMenu {
 
     /** Draws `index` again in place (the views swap before the next frame, so nothing jumps). */
     void show(int index) {
-        if (index == TEXTURES && section != index && !hdBusy) hdCacheBytes = -1;  // count again on entry
+        if (index == MODS && section != index && !hdBusy) hdCacheBytes = -1;  // count again on entry
         if (index != section) openInfoKey = null;
         section = index;
         settings = new AppSettings(activity);  // the other process may have written it
@@ -154,7 +154,7 @@ final class SettingsMenu {
             case SAVE_DATA: showSaveData(); break;
             case CHEATS: showCheats(); break;
             case SPEEDRUN: showSpeedrun(); break;
-            case TEXTURES: showTextures(); break;
+            case MODS: showMods(); break;
             default:
                 if (systemRows != null) systemRows.fill(this);
                 break;
@@ -491,13 +491,13 @@ final class SettingsMenu {
                 Tr.t("Choose"), () -> DevTools.showReset(activity, gameRunning, () -> show(SYSTEM)));
     }
 
-    /** Everything about the game's textures: packs, dump, the key report and HD Textures. */
-    private void showTextures() {
-        group(Tr.t("Texture Mods"));
-        showCustomTextures();
-        group(Tr.t("Mods"));
+    /** Mods: disc-file mod packs, texture packs, the texture dump and key report, and HD Textures. */
+    private void showMods() {
+        group(Tr.t("Game Mods"));
         showDiscMods();
-        group(Tr.t("Mod Tools"));
+        group(Tr.t("Texture Packs"));
+        showCustomTextures();
+        group(Tr.t("Tools"));
         showTextureTools();
         group(Tr.t("HD Textures"));
         showHdTextures();
@@ -519,7 +519,7 @@ final class SettingsMenu {
             activity.runOnUiThread(() -> {
                 hdBusy = false;
                 hdCacheBytes = bytes;
-                if (section == TEXTURES && !activity.isFinishing()) show(section);
+                if (section == MODS && !activity.isFinishing()) show(section);
             });
         }, "hd-cache-size").start();
     }
@@ -573,7 +573,7 @@ final class SettingsMenu {
         final boolean enabled = settings.customTextures();
         used = TexturePacks.used(root);
         TexturePacks.countMissing(activity, root, packs, () -> {
-            if (section == TEXTURES) show(section);
+            if (section == MODS) show(section);
         });
         final java.util.Map<String, Integer> overridden = TexturePacks.overridden(packs);
         showTextureStatus(packs, overridden, enabled, folder);
@@ -629,7 +629,7 @@ final class SettingsMenu {
         final boolean enabled = settings.modsEnabled();
         modUsed = ModPacks.used(root);
         ModPacks.countMissing(activity, root, packs, () -> {
-            if (section == TEXTURES) show(section);
+            if (section == MODS) show(section);
         });
         final java.util.Map<String, Integer> overridden = ModPacks.overridden(packs);
         showModStatus(packs, overridden, enabled, folder);
