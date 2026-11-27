@@ -337,7 +337,15 @@ void ApplyEspOff() {
     }();
     (void)s_envFog;
     // Light (1) and Off (2) both disable the heavy fog/dust Esp sheets and particles (FogEspId).
-    const bool fogOff = aurora_get_fog_level() >= 1;
+    // Stand down in puzzle rooms too: r307's lit colour-panel arrows (r307_effDone 0x04..0x13) use
+    // Esp class 0x08 (scrolling tiled sprite), so Fog Light/Off hid them while leaving the 0x18 glow
+    // frame visible (tester 1.2 report, 2026-11-26). Kill switch: RE4_FOG_PUZZLE_GUARD=0 restores the
+    // old cull for A/B checks.
+    static const bool s_fogPuzzleGuard = [] {
+        const char* v = std::getenv("RE4_FOG_PUZZLE_GUARD");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool fogOff = aurora_get_fog_level() >= 1 && !(s_fogPuzzleGuard && puzzle);
     if (!allOff && !fogOff && !g_espAnySaved) return;
     bool anySaved = false;
     for (int id = 0; id < kEspIds; ++id) {

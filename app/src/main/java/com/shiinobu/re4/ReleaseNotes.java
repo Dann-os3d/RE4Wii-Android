@@ -97,7 +97,8 @@ final class ReleaseNotes {
                     "Camera Distance is now Default / 1x / 2x / 3x (1x and 2x are the old 1.5x and 2x, 3x is new) and moves the shoulder camera farther back behind the player at the normal field of view instead of widening and raising it, keeping the distance steady (including while aiming) and pulling in smoothly near walls. A farther camera draws more of the world and costs more GPU.",
                     "Custom ISOs saved without the disc's encryption and hashes (made with Wiimm's tools, such as the Back To Hell mod) now open instead of failing at the start.",
                     "Play As: loading a save made with another character while Speedrun Mode is on (or Play As is off) now returns cleanly to Leon instead of breaking weapon icons in the attache case or going black when equipping a weapon.",
-                    "Fog (Settings > Performance) now has Full / Light / Off instead of Disable Fog: Light removes the heavy drifting fog and dust layers while keeping softer distance haze so far areas do not turn dark."},
+                    "Fog (Settings > Performance) now has Full / Light / Off instead of Disable Fog: Light removes the heavy drifting fog and dust layers while keeping softer distance haze so far areas do not turn dark.",
+                    "Island colour-panel puzzle (room 3-07): matched panels keep their arrows with Fog set to Light or Off (scrolling arrows shared the effect class Fog turned off)."},
                 new String[] {
                     "Adreno 710 phones on their own GPU driver can stay on a black or grey screen at the start. Install a Turnip driver (.zip) in Settings > GPU Driver and use the Vulkan renderer until this is fixed.",
                     "60 FPS adds a picture between two of the game's frames. Fast moves, fire and water can still look like 30 FPS there; 60 FPS Adaptive or 30 FPS look steadier."}),
