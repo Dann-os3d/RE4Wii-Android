@@ -1525,7 +1525,14 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         ApplyTouchGesturesLocked(intent, SDL_GetTicksNS());
         ApplyReloadKeyLocked(intent, SDL_GetTicksNS());
         if (GameTweaks::SkipBootPressesA()) intent.cl |= kClA;
-        if (const uint32_t qte = Cheats::AutoQteButtons(SDL_GetTicksNS()); qte != 0) {
+        bool qteActive = false;
+        const uint32_t qte = Cheats::AutoQteButtons(SDL_GetTicksNS(), qteActive);
+        if (qteActive) {
+            // A prompt Auto QTE answers: its presses alone, the player's face and shoulder buttons (and
+            // analog triggers) dropped until it closes. Added to them, a held button bridged the cheat's
+            // releases (no new press, the mash failed) and a stray one spoiled the exact-key prompts.
+            intent.cl &= ~(kClA | kClB | kClX | kClY | kClL | kClR);
+            intent.triggerL = intent.triggerR = 0;
             intent.cl |= ((qte & Cheats::kQteA) ? kClA : 0) | ((qte & Cheats::kQteB) ? kClB : 0) |
                          ((qte & Cheats::kQteL) ? kClL : 0) | ((qte & Cheats::kQteR) ? kClR : 0) |
                          ((qte & Cheats::kQteY) ? kClY : 0);
@@ -1542,7 +1549,9 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         }
         // Auto Run (Settings > Controls): B (run) flipped while the stick points forward, so Leon runs
         // and a held B walks. Back and sideways keep B as pressed: back + B is the quick turn.
-        if (intent.lStick[1] > 0.3f && !g_runLatched.load(std::memory_order_relaxed) && GameTweaks::AutoRunActive()) {
+        // Not during an Auto QTE prompt: B is the cheat's there (prompts 5 and 13 ask for it).
+        if (!qteActive && intent.lStick[1] > 0.3f && !g_runLatched.load(std::memory_order_relaxed) &&
+            GameTweaks::AutoRunActive()) {
             intent.cl ^= kClB;
         }
     }

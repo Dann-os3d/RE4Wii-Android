@@ -425,12 +425,16 @@ uint32_t UnlockAllNow() {
 // direction and of L/R once per frame, so it gets the stick flicked left and right too. Left to the
 // player, as in CubeEvil4 (qte_touch.cpp): 1 plain A (doors, ladders), 6 X (Ashley: hide, a choice)
 // and the stick prompts 12/15/16 (the crane r30b and the jet ski r333 are steered, not timed).
-// Pressed and let go every 40 ms while the prompt is up: a fresh press for the dodges, about twelve
-// a second for the mashes. Only in play (pG->Rno0 3, no menu or sub screen): START during a mash
+// Pressed and let go on alternate input reads while the prompt is up, a step at most every 25 ms (a
+// read is a game frame: 15 presses a second at 30 FPS; 40 ms wall-clock steps gave 12 and could put a
+// press and its release inside one frame): a fresh press for the dodges, the mashes as fast as the game
+// counts them. While such a prompt is up the player's own buttons are dropped (virtual_remote.cpp): a
+// held A kept A down between the presses, so the game saw no new press and the mash failed (tester
+// report: Auto QTE "does not work" when the player presses along). Only in play (pG->Rno0 3, no menu or sub screen): START during a mash
 // stops move with the last prompt still in the byte, and A would answer the pause menu (CubeEvil4
 // user report 08.11.2026, the Retry question).
 constexpr uint32_t kActBtnDispWord = 0x803295E4u;  // m_disp_flag is its second byte
-constexpr uint64_t kQtePulseNs = 40'000'000;
+constexpr uint64_t kQteStepNs = 25'000'000;
 
 uint32_t QteButtonsFor(uint8_t disp) {
     switch (disp) {
@@ -458,7 +462,8 @@ uint32_t QteButtonsFor(uint8_t disp) {
 }
 } // namespace
 
-uint32_t AutoQteButtons(uint64_t nowNs) {
+uint32_t AutoQteButtons(uint64_t nowNs, bool& active) {
+    active = false;
     static const bool s_env = std::getenv("RE4_AUTO_QTE") != nullptr;  // Windows tests
     if (!(s_env || g_autoQte.load(std::memory_order_relaxed)) || !Available() || GameTweaks::SpeedrunMode()) {
         return 0;
@@ -475,7 +480,16 @@ uint32_t AutoQteButtons(uint64_t nowNs) {
     if (disp != 0 && disp < 32 && (s_logged.fetch_or(1u << disp, std::memory_order_relaxed) & (1u << disp)) == 0) {
         RT_LOGF(RT_TAG_OS, "cheats: auto QTE prompt %u%s\n", disp, buttons != 0 ? "" : " (left to the player)");
     }
-    const uint64_t phase = nowNs / kQtePulseNs;
+    if (buttons == 0) return 0;
+    active = true;
+    // One step per input read (a game frame), at most one per kQteStepNs when the game reads more often.
+    static uint64_t s_stepAt = 0;
+    static uint32_t s_step = 0;
+    if (nowNs - s_stepAt >= kQteStepNs) {
+        s_stepAt = nowNs;
+        ++s_step;
+    }
+    const uint32_t phase = s_step;
     if ((buttons & kQteStickL) != 0 && phase % 4u >= 2u) {
         buttons ^= kQteStickL | kQteStickR;  // left, right, left: a stick trigger at each change
     }
