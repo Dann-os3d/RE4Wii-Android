@@ -162,6 +162,12 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetVSync(JNIEnv*
     if (settings_overlay::VSync() != (on == JNI_TRUE)) settings_overlay::SetVSync(on == JNI_TRUE);
 }
 
+// GameActivity.nativeSetRealWidescreen: Settings > Display > Real Widescreen (Fill mode Hor+).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetRealWidescreen(JNIEnv*, jclass, jboolean on)
+{
+    DisplaySettings::SetRealWidescreen(on == JNI_TRUE);
+}
+
 // GameActivity.nativeApplyCheats: Settings > Cheats (cheats.h). A Once request applies at the next frame.
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeApplyCheats(JNIEnv*, jclass, jboolean unlockAll,
                                                       jboolean infiniteHealth, jboolean infiniteAmmo,

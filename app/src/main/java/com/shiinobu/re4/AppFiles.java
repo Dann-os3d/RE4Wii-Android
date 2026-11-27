@@ -608,6 +608,7 @@ final class AppFiles {
                 + "\n[video]\n"
                 + "aspect_mode = " + (settings.aspectMode() == AppSettings.ASPECT_4_3_FULL ? AppSettings.ASPECT_4_3
                         : Math.min(settings.aspectMode(), AppSettings.ASPECT_FILL)) + "\n"
+                + "real_widescreen = " + settings.realWidescreen() + "\n"
                 + "gpu_compat = " + settings.gpuCompat() + "\n"
                 + "fsr = " + settings.fsr() + "\n"
                 + "texture_filter = " + settings.textureFilter() + "\n"

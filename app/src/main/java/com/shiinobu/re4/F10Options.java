@@ -40,7 +40,8 @@ final class F10Options {
 
     static {
         // Display / Screen & Overlay (non-Opt rows bridged so Config.toml [video] never drifts)
-        add("aspect_mode", AppSettings::aspectMode, (s, v) -> s.setAspectMode(Math.max(0, Math.min(4, asInt(v)))));
+        add("aspect_mode", AppSettings::aspectMode, (s, v) -> s.setAspectMode(asInt(v) == 3 ? AppSettings.ASPECT_FILL : Math.max(0, Math.min(4, asInt(v)))));
+        add("real_widescreen", s -> s.realWidescreen() ? 1 : 0, (s, v) -> s.setRealWidescreen(asBool(v)));
         add("resolution_scale", AppSettings::resolutionScale, (s, v) -> s.setResolutionScale((float) v));
         add("show_fps", s -> s.showFps() ? 1 : 0, (s, v) -> s.setShowFps(asBool(v)));
         add("overlay_style", AppSettings::overlayStyle, (s, v) -> s.setOverlayStyle(asInt(v) == 1 ? 1 : 0));

@@ -2460,11 +2460,18 @@ constexpr const char* kSensitivityLabels[] = {"25%",  "50%",  "75%", "100%", "12
 void ScreenRows() {
 #if defined(__ANDROID__)
     {
-        static constexpr const char* kLabels[] = {"Original 4:3", "16:9", "Fill Screen", "Fill + Bars", "4:3 Full"};
-        OptSegments("Aspect Ratio", "aspect_mode", kLabels, 5,
-                    "The shape of the picture. Switching between 4:3 and widescreen takes effect after a restart.",
-                    kTagRestart);
+        // Values 0 4:3, 1 16:9, 2 Fill, 4 4:3 Full; 3 (Fill + Bars, removed in 2.0) shows as Fill.
+        static constexpr const char* kLabels[] = {"Original 4:3", "16:9", "Fill Screen", "4:3 Full"};
+        static constexpr int kValues[] = {0, 1, 2, 4};
+        const float width = RowBegin("Aspect Ratio", kTagRestart);
+        const int mode = OptI("aspect_mode");
+        int index = mode == 4 ? 3 : std::clamp(mode, 0, 2);
+        if (Segments(kLabels, 4, index, width)) SetOpt("aspect_mode", kValues[index]);
+        RowEnd("The shape of the picture. Switching between 4:3 and widescreen takes effect after a restart.");
     }
+    OptSwitch("Real Widescreen", "real_widescreen",
+              "Widens the 3D view on screens wider than 16:9 instead of stretching it. Works only with Aspect Ratio "
+              "Fill Screen. Menus, Load/Save, scope and movies stay undistorted.");
     {
         static constexpr std::array<float, 9> kAndroidResScales{0.0f, 0.5f, 0.75f, 1.0f, 1.125f, 1.5f, 2.0f, 3.0f, 4.0f};
         static constexpr const char* kAndroidResLabels[] = {
@@ -2485,6 +2492,16 @@ void ScreenRows() {
         const float width = RowBegin("Aspect Ratio", kTagRestart);
         if (Segments(kLabels, 3, index, width)) SetAspectMode(kAspects[static_cast<size_t>(index)].mode);
         RowEnd("The shape of the picture. Switching between 4:3 and widescreen takes effect after a restart.");
+    }
+    {
+        bool rw = DisplaySettings::RealWidescreen();
+        const float width = RowBegin("Real Widescreen");
+        if (Switch(rw, width)) {
+            DisplaySettings::SetRealWidescreen(rw);
+            RuntimeConfigFile::SetRealWidescreen(rw);
+        }
+        RowEnd("Widens the 3D view on windows wider than 16:9 instead of stretching it. Works only with Aspect Ratio "
+               "Fill Window. Menus, Load/Save, scope and movies stay undistorted.");
     }
     {
         std::array<const char*, kResolutions.size()> labels{};

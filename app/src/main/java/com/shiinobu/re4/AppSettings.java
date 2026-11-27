@@ -8,8 +8,6 @@ final class AppSettings {
     static final int ASPECT_4_3 = 0;
     static final int ASPECT_16_9 = 1;
     static final int ASPECT_FILL = 2;
-    /** Fill Screen with the game's black bars at the top and bottom (2 removes them). */
-    static final int ASPECT_FILL_BARS = 3;
     /** The original 4:3 picture stretched to the whole screen (the runtime's RE4_STRETCH_43). */
     static final int ASPECT_4_3_FULL = 4;
 
@@ -357,6 +355,9 @@ final class AppSettings {
     void setSpeedrunShows(int bits) { edit().putInt("speedrun_shows", bits & 31).commit(); }
     int aspectMode() { return prefs.getInt("aspect_mode", ASPECT_FILL); }
     void setAspectMode(int mode) { edit().putInt("aspect_mode", mode).commit(); }
+    /** Settings > Display > Real Widescreen: Hor+ 3D camera in Fill Screen (off by default). */
+    boolean realWidescreen() { return prefs.getBoolean("real_widescreen", false); }
+    void setRealWidescreen(boolean on) { edit().putBoolean("real_widescreen", on).commit(); }
 
     /** The nearest RESOLUTION_SCALES step: a value from Beta 12's percentage slider (1.35, ...) snaps. */
     float resolutionScale() {

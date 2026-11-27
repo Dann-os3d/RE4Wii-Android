@@ -1831,6 +1831,7 @@ int RuntimeMain(int argc, char** argv) {
                                                           : DisplaySettings::kAspectFill);
         displaySettings.renderScale = RuntimeConfigFile::ResolutionMultiplier(1.0f);
         DisplaySettings::Initialize(displaySettings);
+        DisplaySettings::SetRealWidescreen(RuntimeConfigFile::RealWidescreen());
         DisplaySettings::SetDynamicResolution(RuntimeConfigFile::DynamicResolution());
         aurora_set_frameskip(RuntimeConfigFile::Frameskip());
         Thermal::SetEnabled(RuntimeConfigFile::ThermalControl());

@@ -201,14 +201,23 @@ final class SettingsMenu {
                     changed();  // drawn again in the new language
                     if (languageChanged != null) languageChanged.run();  // the tabs, title and buttons too
                 });
+        // The choices' values: 3 (Fill Screen + Bars, removed in 2.0) is skipped, a saved 3 reads as Fill.
+        final int[] aspectValues = {AppSettings.ASPECT_4_3, AppSettings.ASPECT_16_9, AppSettings.ASPECT_FILL,
+                AppSettings.ASPECT_4_3_FULL};
+        int aspectIndex = 0;
+        for (int i = 0; i < aspectValues.length; i++) {
+            if (aspectValues[i] == settings.aspectMode()) aspectIndex = i;
+        }
         choiceRow(Tr.t("Aspect Ratio"), Tr.t("The shape of the picture.") + " "
-                        + Tr.t("Fill Screen covers the whole screen; Fill Screen + Bars keeps the game's black "
-                        + "bars at the top and bottom.") + " "
+                        + Tr.t("Fill Screen covers the whole screen.") + " "
                         + Tr.t("4:3 Full Screen stretches the original 4:3 picture to the whole screen."),
-                new String[] {Tr.t("Original 4:3"), "16:9", Tr.t("Fill Screen"), Tr.t("Fill Screen + Bars"),
-                        Tr.t("4:3 Full Screen")},
-                settings.aspectMode(), true,
-                which -> settings.setAspectMode(which));
+                new String[] {Tr.t("Original 4:3"), "16:9", Tr.t("Fill Screen"), Tr.t("4:3 Full Screen")},
+                aspectIndex, true,
+                which -> settings.setAspectMode(aspectValues[which]));
+        toggleRow(Tr.t("Real Widescreen"),
+                Tr.t("Widens the 3D view on screens wider than 16:9 instead of stretching it. Works only with "
+                        + "Aspect Ratio Fill Screen. Menus, Load/Save, scope and movies stay undistorted."),
+                settings.realWidescreen(), on -> settings.setRealWidescreen(on));
         resolutionRow();
         displayResolutionRow();
         brightnessRow();

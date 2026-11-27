@@ -49,6 +49,11 @@ std::atomic<bool> g_stretch43{[] {
     const char* v = std::getenv("RE4_STRETCH_43");
     return v != nullptr && *v == '1';
 }()};
+// Real Widescreen: off by default; RE4_REAL_WIDESCREEN=0/1 overrides (lazy-read so Android env.txt
+// works). Atomic copies of current aspect and surface ratio let guest camera hooks read lock-free.
+std::atomic<bool> g_realWidescreen{false};
+std::atomic<int32_t> g_aspectAtomic{kAspectFill};
+std::atomic<float> g_surfaceAspectAtomic{0.0f};
 uint32_t g_surfaceWidth = 0;
 uint32_t g_surfaceHeight = 0;
 
@@ -558,6 +563,7 @@ void Initialize(const Settings& requested) {
     const Settings settings = Lockstep(requested);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_current = settings;
+    g_aspectAtomic.store(g_current.aspect, std::memory_order_relaxed);
     g_rendererDirty = true;
 }
 
@@ -724,10 +730,14 @@ void OnFrameBoundary(uint32_t surfaceWidth, uint32_t surfaceHeight) {
             g_hasPending = false;
             g_rendererDirty = true;
         }
+        g_aspectAtomic.store(g_current.aspect, std::memory_order_relaxed);
         if (surfaceWidth != 0 && surfaceHeight != 0 &&
             (surfaceWidth != g_surfaceWidth || surfaceHeight != g_surfaceHeight)) {
             g_surfaceWidth = surfaceWidth;
             g_surfaceHeight = surfaceHeight;
+            g_surfaceAspectAtomic.store(
+                static_cast<float>(surfaceWidth) / static_cast<float>(surfaceHeight),
+                std::memory_order_relaxed);
             // A "match screen" render follows every size.
             if (g_current.renderScale <= 0.0f) {
                 g_rendererDirty = true;
@@ -765,6 +775,41 @@ void SetStretch43(bool enabled) {
         g_rendererDirty = true;
         RT_LOGF(RT_TAG_VI, "display: 4:3 full screen %s\n", enabled ? "on" : "off");
     }
+}
+
+void SetRealWidescreen(bool enabled) {
+    if (g_realWidescreen.exchange(enabled, std::memory_order_relaxed) != enabled) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_rendererDirty = true;
+        RT_LOGF(RT_TAG_VI, "display: real widescreen %s\n", enabled ? "on" : "off");
+    }
+}
+
+bool RealWidescreen() {
+    static const int s_env = [] {
+        const char* v = std::getenv("RE4_REAL_WIDESCREEN");
+        if (v != nullptr && v[0] == '1') return 1;
+        if (v != nullptr && v[0] == '0') return 0;
+        return -1;
+    }();
+    if (s_env >= 0) return s_env != 0;
+    return g_realWidescreen.load(std::memory_order_relaxed);
+}
+
+int32_t CurrentAspect() {
+    return g_aspectAtomic.load(std::memory_order_relaxed);
+}
+
+float RealWidescreenAspect() {
+    constexpr float kAspect4x3Val = 4.0f / 3.0f;
+    if (!RealWidescreen() || g_aspectAtomic.load(std::memory_order_relaxed) != kAspectFill) {
+        return kAspect4x3Val;
+    }
+    const float sa = g_surfaceAspectAtomic.load(std::memory_order_relaxed);
+    if (!(sa > kRatio16x9 + 0.005f)) {
+        return kAspect4x3Val;
+    }
+    return std::clamp(0.75f * sa, kAspect4x3Val, 4.0f);
 }
 
 bool DynamicResolutionEnabled() {

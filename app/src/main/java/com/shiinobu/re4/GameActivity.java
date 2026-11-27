@@ -47,6 +47,7 @@ public final class GameActivity extends SDLActivity
             int playAs, boolean biggestCase, boolean oneShotKills, boolean steadyAim);
 
     static native void nativeSetDisableFog(boolean disabled);
+    static native void nativeSetRealWidescreen(boolean on);
     static native void nativeSetReduceEffects(boolean on);
     /** Developer > Stage Select (runtime game_tweaks.cpp RequestRoomJump). */
     /** The game's Options > Controller > Aim is Reverse (stick up aims down). */
@@ -630,11 +631,8 @@ public final class GameActivity extends SDLActivity
                     settings.setShowFps(changed[1] > 0.5f);
                     if (changed.length > 2) {
                         final int aspect = Math.round(changed[2]);
-                        // The game's window only knows Fill and 4:3: keep Fill + Bars when it says Fill,
-                        // and 4:3 Full Screen when it says 4:3.
-                        if (!(aspect == AppSettings.ASPECT_FILL
-                                && settings.aspectMode() == AppSettings.ASPECT_FILL_BARS)
-                                && !(aspect == AppSettings.ASPECT_4_3
+                        // The game's window only knows Fill and 4:3: keep 4:3 Full Screen when it says 4:3.
+                        if (!(aspect == AppSettings.ASPECT_4_3
                                 && settings.aspectMode() == AppSettings.ASPECT_4_3_FULL)) {
                             settings.setAspectMode(aspect);
                         }

@@ -422,8 +422,63 @@ std::atomic<bool> g_menuScreen{false};
 std::atomic<bool> g_rifleHold{false};
 std::atomic<bool> g_framedScreen{true};
 std::atomic<bool> g_framedBars{true};
+std::atomic<bool> g_cropOff{true};
+std::atomic<bool> g_cropOffLegacy{true}; // 16:9's crop rule from before Real Widescreen (framed && !mainMenu)
+std::atomic<bool> g_wideFrame{false};    // Real Widescreen: this frame builds a widened 3D projection
+std::atomic<bool> g_rwActive{false};     // Real Widescreen on (Fill, wider than 16:9): the hooks below may act
 std::atomic<int64_t> g_titleMainAt{0};  // steady_clock ticks of the last titleMain step
 std::atomic<uint16_t> g_room{0};        // the room in free play, 0 elsewhere
+
+constexpr uint32_t kCameraProjOffsetEarly = 0xD8u;
+
+float ReadFloatAt(uint32_t addr, float fallback) {
+    uint32_t bits = 0;
+    if (!Memory::TryRead32(addr, bits)) return fallback;
+    float f = fallback;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+uint32_t FloatToBits(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+// Perspective aspect currently held by pG->Camera.ProjMat (adapted from CubeEvil4 picture.cpp):
+// returns 4/3 unless ProjMat is a widened perspective projection.
+float CameraProjAspect() {
+    constexpr float k43 = 4.0f / 3.0f;
+    uint32_t pg = 0;
+    if (!Memory::TryRead32(kPGAddr, pg) || !GuestPointer(pg)) return k43;
+    const float m00 = ReadFloatAt(pg + kCameraProjOffsetEarly, 0.0f);
+    const float m11 = ReadFloatAt(pg + kCameraProjOffsetEarly + 20u, 0.0f);
+    const float m32 = ReadFloatAt(pg + kCameraProjOffsetEarly + 56u, 0.0f);
+    if (m32 != -1.0f || !(m00 > 0.0f) || !(m11 > 0.0f)) return k43;
+    const float a = m11 / m00;
+    return a > 1.3334f && a <= 4.0f ? a : k43;
+}
+
+// Target perspective aspect for the current frame: DisplaySettings::RealWidescreenAspect() while
+// Real Widescreen is active on this frame, else 4/3.
+float WideAspectForCamera() {
+    constexpr float k43 = 4.0f / 3.0f;
+    if (!g_wideFrame.load(std::memory_order_relaxed)) return k43;
+    return DisplaySettings::RealWidescreenAspect();
+}
+
+// Real Widescreen is on this frame. With it off, the hooks leave the game's own projections alone.
+bool RealWideActive() {
+    return g_rwActive.load(std::memory_order_relaxed);
+}
+
+bool LogOrthoEnabled() {
+    static const bool s_log = [] {
+        const char* e = std::getenv("RE4_LOG_ORTHO");
+        return e != nullptr && e[0] == '1';
+    }();
+    return s_log;
+}
 
 void UpdateMenuScreen() {
     uint32_t pg = 0;
@@ -466,19 +521,88 @@ void UpdateMenuScreen() {
     if (play) s_titleHold = {};
     g_framedScreen.store(framed, std::memory_order_relaxed);
     g_room.store(play && roomRead && !framed ? static_cast<uint16_t>(room >> 16) : 0, std::memory_order_relaxed);
-    // Fill: the title's main menu fills the screen like play, with the same crop (1.0 report: "why is
-    // the main menu not full screen"). It draws only inside the letterbox rows 56-392 (1.0 phone
-    // screenshot), so the crop loses nothing. Its Load / Options / Extras screens use the whole frame
-    // (cropping the Load screen's fade cut it, Beta 13) and keep their 16:9 bars, as do the boot logos
-    // (no title flag yet) and the typewriter's save screen.
+    // Fill: the title main menu, its New Game flow (difficulty, fade-out, costume select), Options,
+    // Extras, Load and Typewriter Save screens all draw inside the letterbox band (rows 56-392 of 448),
+    // so Fill crops and fills them all seamlessly without shrinking after New Game or snapping mid-fade
+    // on Load. Only boot logos / pre-title intro stay 16:9 uncropped, and pre-rendered Sofdec movies
+    // (STA_MOVIE_ON 3, STA_MOVIE2_ON 5) stay pillarboxed at 16:9 (cropped to rows 56-392 so they keep
+    // their true 16:9 aspect without double letterboxing). Kill switch: RE4_FILL_MENUS=0 restores the
+    // old titleMain-only Fill framing.
+    static const bool s_fillMenus = [] {
+        const char* e = std::getenv("RE4_FILL_MENUS");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    static bool s_titleMenuSeen = false;
+    if (!roomRead || (room >> 16) == 0) {
+        s_titleMenuSeen = false;
+    } else if (g_titleMainAt.load(std::memory_order_relaxed) != 0) {
+        s_titleMenuSeen = true;
+    }
     const auto sinceMain = now.time_since_epoch().count() - g_titleMainAt.load(std::memory_order_relaxed);
     const bool mainMenu = title && !typewriter &&
                           sinceMain < std::chrono::steady_clock::duration(std::chrono::milliseconds(250)).count();
-    g_framedBars.store(framed && !mainMenu, std::memory_order_relaxed);
+    const bool movie = game && (StatusBit(pg, 3) || StatusBit(pg, 5));
+    const bool preMenu = !roomRead || (room >> 16) == 0 || (!play && !s_titleMenuSeen);
+    const bool pause = game && Memory::TryRead32(pg + 0x20u, rno) && (rno >> 24) == 6u;
+    const bool subScreen = game && StatusBit(pg, 13);
+    // Status_flg bit 116 is held by CardMainTask (0x8002278C) for the whole Load/Save typewriter screen.
+    const bool cardAccess = game && (StatusBit(pg, 14) || StatusBit(pg, 116) || typewriter);
+    const bool firstPerson = game && (StatusBit(pg, 16) || StatusBit(pg, 21) || StatusBit(pg, 25) || RifleAimed());
+    const float rwAspect = g_removeBars.load(std::memory_order_relaxed) ? DisplaySettings::RealWidescreenAspect() : (4.0f / 3.0f);
+    const bool rwActive = rwAspect > 1.3334f;
+    // With Real Widescreen on (Fill + >16:9), 3D world scenes (free play, realtime cutscenes,
+    // Separate Ways, title / New Game) widen Hor+. Fixed 16:9 artwork and masks (sub screens,
+    // Load/Save typewriter, Pause, rifle scope, binoculars, movies, boot logos) keep 4:3 projection
+    // and present in the cropped 16:9 box so nothing stretches or leaks off-screen panels (after
+    // CubeEvil4's Native format, port/whole/runtime/picture.cpp).
+    const bool wideFrame =
+        rwActive && game && !preMenu && !movie && !subScreen && !cardAccess && !pause && !firstPerson;
+    g_wideFrame.store(wideFrame, std::memory_order_relaxed);
+    g_rwActive.store(rwActive, std::memory_order_relaxed);
+    // s_wideUsed: ProjMat was widened by us, so a wide one is ours to put back to 4/3. A projection the
+    // game itself made wider is left as it is (Real Widescreen off never touches it).
+    static bool s_wideUsed = false;
+    if (wideFrame) s_wideUsed = true;
+    if (game) {
+        const float curProjAspect = CameraProjAspect();
+        if (!wideFrame && curProjAspect <= 1.3334f) s_wideUsed = false;
+        if (!wideFrame && curProjAspect > 1.3334f && s_wideUsed) {
+            const float m11 = ReadFloatAt(pg + kCameraProjOffsetEarly + 20u, 0.0f);
+            if (m11 > 0.0f) {
+                Memory::TryWrite32(pg + kCameraProjOffsetEarly, FloatToBits(m11 / (4.0f / 3.0f)));
+            }
+        } else if (wideFrame && std::fabs(curProjAspect - rwAspect) > 1e-3f) {
+            // Screens that build ProjMat once at init (e.g. title camera 0x8015CA34 before titleMain
+            // ran) keep 4/3 until we widen m[0][0] directly to match rwAspect.
+            const float m11 = ReadFloatAt(pg + kCameraProjOffsetEarly + 20u, 0.0f);
+            const float m32 = ReadFloatAt(pg + kCameraProjOffsetEarly + 56u, 0.0f);
+            if (m32 == -1.0f && m11 > 0.0f) {
+                Memory::TryWrite32(pg + kCameraProjOffsetEarly, FloatToBits(m11 / rwAspect));
+            }
+        }
+    }
+    const bool framedBars = s_fillMenus
+                                // Load/Save fill like Real Widescreen off (a 16:9 box there looked shrunk).
+                                ? (preMenu || movie || (rwActive && !wideFrame && !cardAccess))
+                                : (framed && !mainMenu);
+    const bool cropOff = s_fillMenus ? (preMenu && !movie) : framedBars;
+    g_framedBars.store(framedBars, std::memory_order_relaxed);
+    g_cropOff.store(cropOff, std::memory_order_relaxed);
+    g_cropOffLegacy.store(framed && !mainMenu, std::memory_order_relaxed);
     static int s_mainMenu = -1;
     if (static_cast<int>(mainMenu) != s_mainMenu) {
         s_mainMenu = mainMenu;
         RT_LOGF(RT_TAG_RUNTIME, "screen: title main menu %s\n", mainMenu ? "up (filled)" : "gone");
+    }
+    static int s_barsState = -1;
+    const int barsState = (framedBars ? 2 : 0) | (cropOff ? 1 : 0) | (movie ? 4 : 0) | (wideFrame ? 8 : 0);
+    if (barsState != s_barsState) {
+        s_barsState = barsState;
+        RT_LOGF(RT_TAG_RUNTIME,
+                "screen: fill bars=%d cropOff=%d wide=%d (aspect=%.4f preMenu=%d movie=%d title=%d sub=%d card=%d fp=%d)\n",
+                framedBars ? 1 : 0, cropOff ? 1 : 0, wideFrame ? 1 : 0, wideFrame ? rwAspect : (4.0f / 3.0f),
+                preMenu ? 1 : 0, movie ? 1 : 0, title ? 1 : 0, subScreen ? 1 : 0, cardAccess ? 1 : 0,
+                firstPerson ? 1 : 0);
     }
     // 60 FPS Lite warps a 3D scene; menus and the title / Load screen get the full interpolation.
     // Also the 3 s after them: a loaded room fades in while it streams, and Lite's half-way redraws
@@ -545,7 +669,11 @@ void UpdateMenuScreen() {
 
 void ApplyBars() {
     static bool applied = false;
-    const bool remove = g_removeBars.load(std::memory_order_relaxed) && !g_framedBars.load(std::memory_order_relaxed);
+    // 16:9 crops the bars too (Android aspect 1) and keeps its own rule: the Fill fixes (New Game,
+    // Load/Save) are Fill's only.
+    const bool fill = DisplaySettings::CurrentAspect() == DisplaySettings::kAspectFill;
+    const bool cropOff = fill ? g_cropOff.load(std::memory_order_relaxed) : g_cropOffLegacy.load(std::memory_order_relaxed);
+    const bool remove = g_removeBars.load(std::memory_order_relaxed) && !cropOff;
     if (!remove && !applied) {
         g_cropActive.store(false, std::memory_order_relaxed);
         return;
@@ -932,14 +1060,49 @@ void UpdateSpeedrun() {
 
 } // namespace GameTweaks
 
-// C_MTXPerspective (SDK mtx44.c), done natively so the game camera's call can be widened above.
+// C_MTXPerspective (SDK mtx44.c), done natively so the game camera's call can be widened for
+// Camera Distance (fovY) and Real Widescreen (aspect, Hor+ adapted from CubeEvil4 0214).
 extern "C" void MtxPerspective_HLE_801825c4(CpuContext* ctx) {
+    constexpr uint32_t kExamineProjReturn = 0x800FAFD8u;
+    constexpr uint32_t kTexRenderProjReturn = 0x8015BA78u;
+    constexpr uint32_t kTitleCameraProjReturn = 0x8015CA34u;
     const uint32_t m = ctx->gpr[3];
+    const uint32_t lr = ctx->lr;
     float fovY = static_cast<float>(ctx->fpr[1].d);
-    const float aspect = static_cast<float>(ctx->fpr[2].d);
+    const float origAspect = static_cast<float>(ctx->fpr[2].d);
+    float aspect = origAspect;
     const float n = static_cast<float>(ctx->fpr[3].d);
     const float f = static_cast<float>(ctx->fpr[4].d);
-    if (ctx->lr == GameTweaks::kCameraMoveProjectionReturn) fovY = GameTweaks::CameraFovy(m, fovY);
+    if (lr == GameTweaks::kCameraMoveProjectionReturn) fovY = GameTweaks::CameraFovy(m, fovY);
+    if (std::fabs(origAspect - (4.0f / 3.0f)) < 0.01f) {
+        if (lr == GameTweaks::kCameraMoveProjectionReturn || lr == kTitleCameraProjReturn ||
+            lr == kTexRenderProjReturn) {
+            aspect = GameTweaks::WideAspectForCamera();
+        } else if (lr == kExamineProjReturn) {
+            aspect = GameTweaks::CameraProjAspect();
+        }
+    }
+    if (GameTweaks::LogOrthoEnabled()) {
+        static uint32_t s_seenLr[16]{};
+        static uint8_t s_seenWide[16]{};
+        static int s_seenCount = 0;
+        const uint8_t widened = aspect > 1.3334f ? 1u : 0u;
+        bool known = false;
+        for (int i = 0; i < s_seenCount; ++i) {
+            if (s_seenLr[i] == lr && s_seenWide[i] == widened) {
+                known = true;
+                break;
+            }
+        }
+        if (!known && s_seenCount < 16) {
+            s_seenLr[s_seenCount] = lr;
+            s_seenWide[s_seenCount] = widened;
+            ++s_seenCount;
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "ortho: C_MTXPerspective lr=%08X dst=%08X fov=%.2f aspect %.4f -> %.4f (near=%.2f far=%.1f)\n",
+                    lr, m, fovY, origAspect, aspect, n, f);
+        }
+    }
     const float cot = 1.0f / std::tan(fovY * 0.5f * 0.01745329252f);
     const float tmp = 1.0f / (f - n);
     const float v[16] = {cot / aspect, 0.0f, 0.0f, 0.0f, 0.0f, cot, 0.0f, 0.0f,
@@ -948,10 +1111,160 @@ extern "C" void MtxPerspective_HLE_801825c4(CpuContext* ctx) {
 }
 PPC_NATIVE_OVERRIDE_VOID(801825C4, MtxPerspective_HLE_801825c4, (CpuContext* ctx), (ctx));
 
-// C_MTXLookAt (SDK mtx.c), done natively so the game camera's view can be raised: with Camera Distance
-// widening the view, the eye goes up by a share of its distance to the target and looks down at it
-// (a view from higher behind Leon instead of a wide one from his shoulder). Only the drawn view
-// changes; the game's Campos, which aiming and the camera logic use, stays.
+// C_MTXLightPerspective (0x80182388): the 12 screen-copy / shimmer / refraction / mirror callers
+// pass 4/3 (while the 3 shadow callers pass 1.0). Match pG->Camera.ProjMat's widened aspect.
+extern "C" void func_80182388(CpuContext* ctx);
+extern "C" void MtxLightPerspective_80182388(CpuContext* ctx) {
+    const float aspect = static_cast<float>(ctx->fpr[2].d);
+    if (GameTweaks::RealWideActive() && std::fabs(aspect - (4.0f / 3.0f)) < 0.01f) {
+        const float wide = GameTweaks::CameraProjAspect();
+        if (wide > 1.3334f) ctx->fpr[2].d = static_cast<double>(wide);
+    }
+    func_80182388(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80182388, MtxLightPerspective_80182388, "MtxLightPerspective_80182388");
+
+// C_MTXOrtho (0x801826B0): narrow messageCamera (mes.cpp, func_8010FE8C: 0..448, 0..512, 0..-100)
+// horizontally around 256 so 2D text keeps its 16:9 shape and aligns with IDSystem 3D HUD icons.
+extern "C" void func_801826B0(CpuContext* ctx);
+extern "C" void MtxOrtho_801826B0(CpuContext* ctx) {
+    const float t = static_cast<float>(ctx->fpr[1].d);
+    const float b = static_cast<float>(ctx->fpr[2].d);
+    const float l = static_cast<float>(ctx->fpr[3].d);
+    const float r = static_cast<float>(ctx->fpr[4].d);
+    const float n = static_cast<float>(ctx->fpr[5].d);
+    const float f = static_cast<float>(ctx->fpr[6].d);
+    const bool isMessageCam = t == 0.0f && (b == 448.0f || b == 384.0f) && l == 0.0f && r == 512.0f &&
+                              n == 0.0f && f == -100.0f;
+    if (isMessageCam && GameTweaks::RealWideActive()) {
+        const float camAspect = GameTweaks::CameraProjAspect();
+        if (camAspect > 1.3334f) {
+            const float half = r * 0.5f;
+            const float wider = half * (camAspect / (4.0f / 3.0f));
+            ctx->fpr[3].d = static_cast<double>(half - wider);
+            ctx->fpr[4].d = static_cast<double>(half + wider);
+            if (GameTweaks::LogOrthoEnabled()) {
+                static float s_loggedAspect = 0.0f;
+                if (std::fabs(camAspect - s_loggedAspect) > 1e-3f) {
+                    s_loggedAspect = camAspect;
+                    RT_LOGF(RT_TAG_RUNTIME, "ortho: messageCamera narrowed [%.1f..%.1f] for aspect %.4f\n",
+                            half - wider, half + wider, camAspect);
+                }
+            }
+        }
+    }
+    func_801826B0(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x801826B0, MtxOrtho_801826B0, "MtxOrtho_801826B0");
+
+// VIEW::move (0x8016B418) and VIEW::initPerspective (0x8016B4A0): widen the culling frustum to
+// match Real Widescreen so objects at the left and right edges are not culled early.
+namespace {
+float g_lastViewAspect = 4.0f / 3.0f;
+} // namespace
+
+extern "C" void func_8016B418(CpuContext* ctx);
+extern "C" void ViewMove_8016B418(CpuContext* ctx) {
+    const float target = GameTweaks::WideAspectForCamera();
+    const uint32_t view = ctx->gpr[3];
+    if (std::fabs(target - g_lastViewAspect) > 1e-4f && Memory::Contains(view, 32)) {
+        // Invalidate _old_fovy (view + 24) so VIEW::move immediately calls VIEW::initPerspective.
+        Memory::TryWrite32(view + 24u, GameTweaks::BitsOf(-1.0f));
+    }
+    func_8016B418(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8016B418, ViewMove_8016B418, "ViewMove_8016B418");
+
+extern "C" void func_8016B4A0(CpuContext* ctx);
+extern "C" void ViewInitPerspective_8016B4A0(CpuContext* ctx) {
+    const float aspect = static_cast<float>(ctx->fpr[2].d);
+    if (std::fabs(aspect - (4.0f / 3.0f)) < 0.01f) {
+        const float target = GameTweaks::WideAspectForCamera();
+        ctx->fpr[2].d = static_cast<double>(target);
+        g_lastViewAspect = target;
+        if (GameTweaks::LogOrthoEnabled()) {
+            static float s_logged = 0.0f;
+            if (std::fabs(target - s_logged) > 1e-3f) {
+                s_logged = target;
+                RT_LOGF(RT_TAG_RUNTIME, "ortho: VIEW::initPerspective aspect -> %.4f\n", target);
+            }
+        }
+    }
+    func_8016B4A0(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8016B4A0, ViewInitPerspective_8016B4A0, "ViewInitPerspective_8016B4A0");
+
+// IDSystem::drawUnit (0x8010D254): place the life gauge tree (IDC_LIFE_METER = 33, unit 0) into the
+// bottom-right corner of the widened picture with a 4% margin (adapted from CubeEvil4 0215).
+// On Wii, ID_UNIT fields from 0x6C onward sit +0x0C further than GC (pParent +0x68, pos0 +0x94,
+// stride 0x144); IDSystem::m_scrn_mat is at 0x80332158.
+extern "C" void func_8010D254(CpuContext* ctx);
+extern "C" void IdDrawUnit_8010D254(CpuContext* ctx) {
+    static const bool s_hudCorner = [] {
+        const char* e = std::getenv("RE4_HUD_CORNER");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    constexpr uint32_t kIdScrnMatAddr = 0x80332158u;
+    constexpr uint32_t kIdUnitStride = 0x144u;
+    constexpr uint8_t kIdcLifeMeter = 33u;
+    const float camAspect = GameTweaks::CameraProjAspect();
+    bool shifted = false;
+    uint32_t savedX = 0, savedY = 0;
+    if (s_hudCorner && GameTweaks::RealWideActive() && camAspect > 1.3334f) {
+        uint32_t root = ctx->gpr[3];
+        for (int depth = 0; depth < 16 && GameTweaks::GuestPointer(root); ++depth) {
+            uint32_t parent = 0;
+            if (!Memory::TryRead32(root + 0x68u, parent) || parent == 0u) break;
+            root = parent;
+        }
+        uint32_t hdr0 = 0, hdr1 = 0, rootParent = 1;
+        if (GameTweaks::GuestPointer(root) && Memory::TryRead32(root, hdr0) &&
+            Memory::TryRead32(root + 4u, hdr1) && Memory::TryRead32(root + 0x68u, rootParent) &&
+            rootParent == 0u) {
+            const uint8_t classNo = static_cast<uint8_t>((hdr0 >> 8) & 0xFFu);
+            const uint8_t markNo = static_cast<uint8_t>(hdr0 & 0xFFu);
+            const uint8_t levelNo = static_cast<uint8_t>((hdr1 >> 16) & 0xFFu);
+            if (classNo == kIdcLifeMeter && markNo == 0u && levelNo == 0u) {
+                const float ax = GameTweaks::ReadFloatAt(root + 0x94u, 217.0f);
+                const float ay = GameTweaks::ReadFloatAt(root + 0x98u, -130.0f);
+                // Check partner ring (unit 1 immediately after unit 0 in IDSystem's unit array).
+                float ringRight = 91.0f;
+                uint32_t pHdr = 0;
+                if (Memory::TryRead32(root + kIdUnitStride, pHdr)) {
+                    const uint8_t pFlag = static_cast<uint8_t>((pHdr >> 24) & 0xFFu);
+                    const uint8_t pClass = static_cast<uint8_t>((pHdr >> 8) & 0xFFu);
+                    const uint8_t pMark = static_cast<uint8_t>(pHdr & 0xFFu);
+                    if (pClass == kIdcLifeMeter && pMark == 1u && pFlag != 0xFFu && (pFlag & 8u) != 0u) {
+                        ringRight = 96.0f;
+                    }
+                }
+                const float side = 240.0f * camAspect;
+                const float low = -180.0f;   // (224 - 392) * 480 / 448
+                const float high = 180.0f;   // (224 - 56) * 480 / 448
+                const float margin = 0.04f * (high - low);
+                const float tx = side - margin - ringRight;
+                const float ty = low + margin + 46.0f;
+                if (Memory::TryRead32(kIdScrnMatAddr + 12u, savedX) &&
+                    Memory::TryRead32(kIdScrnMatAddr + 28u, savedY)) {
+                    const float curX = GameTweaks::FloatOf(savedX);
+                    const float curY = GameTweaks::FloatOf(savedY);
+                    Memory::TryWrite32(kIdScrnMatAddr + 12u, GameTweaks::BitsOf(curX + (tx - ax)));
+                    Memory::TryWrite32(kIdScrnMatAddr + 28u, GameTweaks::BitsOf(curY + (ty - ay)));
+                    shifted = true;
+                }
+            }
+        }
+    }
+    func_8010D254(ctx);
+    if (shifted) {
+        Memory::TryWrite32(kIdScrnMatAddr + 12u, savedX);
+        Memory::TryWrite32(kIdScrnMatAddr + 28u, savedY);
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8010D254, IdDrawUnit_8010D254, "IdDrawUnit_8010D254");
+
+// C_MTXLookAt (SDK mtx.c), done natively so 60 FPS Lite can read the game camera's view matrix
+// (and legacy RE4_CAMERA_DISTANCE_FOV=1 mode can raise the eye with its widened Fovy).
 extern "C" void MtxLookAt_HLE_80182214(CpuContext* ctx) {
     const auto readVec = [](uint32_t a, float v[3]) {
         for (int i = 0; i < 3; ++i) {
@@ -1302,8 +1615,8 @@ void OnRetrace() {
         return e && *e == '1';
     }();
     if (s_noBarsEnv) g_removeBars.store(true, std::memory_order_relaxed);
-    ApplyBars();
     UpdateMenuScreen();
+    ApplyBars();
     RoomShaderWarmup();
     // RE4_ROOM_JUMP=<room hex>,<point>,<x>,<y>,<z>,<angle> (Windows tests): Stage Select once, at the
     // first free play (values from debug/roominfo.dat).

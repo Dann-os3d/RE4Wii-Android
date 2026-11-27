@@ -46,6 +46,16 @@ void SetDynamicResolution(bool enabled);
 bool DynamicResolutionEnabled();
 // 4:3 Full Screen: with the 4:3 aspect, the picture is stretched to the whole screen instead of fitted.
 void SetStretch43(bool enabled);
+// Real Widescreen (Settings > Display): in Fill mode on screens wider than 16:9, widens the world
+// camera projection (Hor+) instead of stretching 16:9 sideways. Off by default. Any thread.
+void SetRealWidescreen(bool enabled);
+bool RealWidescreen();
+// Target perspective aspect for Real Widescreen (0.75 * surfaceAspect = 4/3 * surfaceAspect / (16/9))
+// while Aspect = Fill, Real Widescreen is on, and the surface is wider than 16:9; 4/3 otherwise.
+// Lock-free, safe from guest hooks.
+float RealWidescreenAspect();
+// The chosen Aspect (kAspect4x3, kAspect16x9 or kAspectFill), lock-free, safe from guest hooks.
+int32_t CurrentAspect();
 // Render height for a scale (480 lines per 1x).
 float LinesForScale(float renderScale);
 // Adaptive 60 FPS: true while this phone could not hold 60 in the current area, so the in-between

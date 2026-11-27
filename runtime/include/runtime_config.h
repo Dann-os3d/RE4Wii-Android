@@ -35,6 +35,7 @@ struct RuntimeUserConfig {
     std::optional<bool> widescreen;
     std::optional<bool> forceAspect169;
     std::optional<int32_t> aspectMode;  // 0 original 4:3, 1 16:9, 2 fill the window (DisplaySettings)
+    std::optional<bool> realWidescreen; // [video] real_widescreen: Hor+ in Fill mode (default false)
     std::optional<int32_t> gpuCompat;  // 0 auto (by graphics adapter), 1 on, 2 off (AuroraGpuCompat)
     std::optional<uint32_t> overlayItems;   // [video] overlay_items: what the FPS overlay shows (bit mask)
     std::optional<bool> dynamicResolution;  // lower the render lines while the GPU holds the game back
@@ -574,6 +575,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     if (auto value = FindConfigInt(document, "video", "aspect_mode"); value && *value >= 0 && *value <= 2) {
         config.aspectMode = *value;
     }
+    config.realWidescreen = FindConfigValue<bool>(document, "video", "real_widescreen");
     if (auto value = FindConfigInt(document, "video", "gpu_compat"); value && *value >= 0 && *value <= 2) {
         config.gpuCompat = *value;
     }
@@ -1102,6 +1104,12 @@ inline int32_t AspectMode(int32_t fallback) {
     return Get().aspectMode.value_or(fallback);
 }
 
+// Real Widescreen (DisplaySettings): Hor+ world camera in Fill mode on wide screens. Default false.
+inline bool RealWidescreen() {
+    if (const char* env = std::getenv("RE4_REAL_WIDESCREEN"); env && *env) return *env != '0';
+    return Get().realWidescreen.value_or(false);
+}
+
 inline int32_t GpuCompat() {
     return Get().gpuCompat.value_or(0);
 }
@@ -1159,6 +1167,11 @@ inline bool SetGpuCompat(int32_t value) {
 inline bool SetAspectMode(int32_t value) {
     Mutable().aspectMode = value;
     return WriteSetting("video", "aspect_mode", std::to_string(value));
+}
+
+inline bool SetRealWidescreen(bool value) {
+    Mutable().realWidescreen = value;
+    return WriteSetting("video", "real_widescreen", value ? "true" : "false");
 }
 
 inline bool SetForceAspect169(bool value) {
