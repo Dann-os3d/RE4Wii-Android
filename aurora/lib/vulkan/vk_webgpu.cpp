@@ -996,6 +996,9 @@ struct WGPUDeviceImpl : Object {
   std::mutex pipelineCacheSaveMutex;
   size_t pipelineCacheSavedSize = 0;
   bool pipelineCacheDisabled = false;  // AURORA_VK_PIPELINE_CACHE=0 (or crash safety net)
+  // Set when a pipeline that failed with the cache was made without it: from then on no pipeline uses
+  // the cache, it is not saved again and its file is removed (see wgpuDeviceCreateRenderPipeline).
+  std::atomic<bool> pipelineCacheBroken{false};
   std::atomic<int64_t> pipelineCacheLastSave{0};  // steady_clock ticks
   VkPhysicalDeviceProperties props{};
   bool hasBC = false;
@@ -2686,7 +2689,7 @@ constexpr auto kPipelineCacheSaveInterval = std::chrono::seconds(30);
 
 void SavePipelineCache(WGPUDeviceImpl* dev) {
   if (dev == nullptr || dev->device == VK_NULL_HANDLE || dev->pipelineCache == VK_NULL_HANDLE ||
-      dev->pipelineCacheDisabled) {
+      dev->pipelineCacheDisabled || dev->pipelineCacheBroken.load(std::memory_order_acquire)) {
     return;
   }
   std::lock_guard saveLock(dev->pipelineCacheSaveMutex);
@@ -4665,7 +4668,26 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice dev, const WGPURend
   {
     std::unique_lock serial(dev->compileMutex, std::defer_lock);
     if (dev->serialPipelines) serial.lock();
-    result = vkCreateGraphicsPipelines(dev->device, dev->pipelineCache, 1, &info, nullptr, &pipeline->pipeline);
+    const bool cacheBroken = dev->pipelineCacheBroken.load(std::memory_order_acquire);
+    result = vkCreateGraphicsPipelines(dev->device, cacheBroken ? VK_NULL_HANDLE : dev->pipelineCache, 1, &info,
+                                       nullptr, &pipeline->pipeline);
+    // Infinix X656 (PowerVR GE8320, driver 1.1.100, Android 10, 2.0 test 2026-11-27): with the saved
+    // cache loaded, vkCreateGraphicsPipelines returned -1 (OUT_OF_HOST_MEMORY) after ~170 pipelines of
+    // the shader wait, every start; the run that began with no saved cache got past that point. So a
+    // failure with the cache is tried once more without it, and if that works the cache is dropped for
+    // good: no later pipeline uses it, it is not saved, and the file goes so the next start is unseeded.
+    if (result != VK_SUCCESS && !cacheBroken && dev->pipelineCache != VK_NULL_HANDLE) {
+      const VkResult first = result;
+      result = vkCreateGraphicsPipelines(dev->device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline->pipeline);
+      if (result == VK_SUCCESS && !dev->pipelineCacheBroken.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard saveLock(dev->pipelineCacheSaveMutex);
+        std::error_code ec;
+        std::filesystem::remove(dev->pipelineCachePath, ec);
+        Log("pipeline cache: vkCreateGraphicsPipelines failed with it (%d) and worked without it; cache off "
+            "for this run, saved file removed",
+            static_cast<int>(first));
+      }
+    }
   }
   g_pipelineTime.pipelineNs += NanosSince(vkStart);
   if (result == VK_SUCCESS) {
