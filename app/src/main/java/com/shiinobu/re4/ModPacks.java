@@ -19,6 +19,11 @@ import java.util.concurrent.ConcurrentHashMap;
 final class ModPacks {
     private ModPacks() {}
 
+    private static final Set<String> KNOWN_TOP_DIRS = new HashSet<>(java.util.Arrays.asList(
+            "bgm", "debug", "em", "etc", "evd", "font", "movie", "op", "rel",
+            "ss", "st1", "st2", "st3", "st4", "st5", "sys", "wii",
+            "melee", "sound"));
+
     static final class Pack {
         final String name;
         final boolean offSuffix;
@@ -29,10 +34,26 @@ final class ModPacks {
             this.offSuffix = offSuffix;
             this.on = !offSuffix && on;
         }
+
+        /** Wrapper folder name when this pack sits one level down ("wrapper/sub"), else null. */
+        String wrapper() {
+            final int slash = name.indexOf('/');
+            return slash > 0 ? name.substring(0, slash) : null;
+        }
+
+        /** Subfolder name when inside a wrapper, else the flat pack name. */
+        String displayName() {
+            final int slash = name.indexOf('/');
+            return slash > 0 ? name.substring(slash + 1) : name;
+        }
     }
 
     static boolean hasOffSuffix(String name) {
-        return name != null && name.length() > 4 && name.toLowerCase(Locale.ROOT).endsWith(".off");
+        if (name == null) return false;
+        for (String part : name.split("/")) {
+            if (part.length() > 4 && part.toLowerCase(Locale.ROOT).endsWith(".off")) return true;
+        }
+        return false;
     }
 
     private static boolean isPackFolder(File f) {
@@ -40,7 +61,29 @@ final class ModPacks {
     }
 
     /**
+     * Same rule as runtime dvd.cpp: a folder is a direct pack when it has a riivolution/*.xml or at
+     * least one top-level entry (directly or under files/) matching a Wii disc top-level folder or
+     * a known non-disc mod folder (melee, sound).
+     */
+    private static boolean isDirectPack(File dir) {
+        if (hasRiivolutionXml(dir)) return true;
+        final File filesDir = new File(dir, "files");
+        final File contentRoot = filesDir.isDirectory() ? filesDir : dir;
+        final File[] children = contentRoot.listFiles();
+        if (children == null) return false;
+        for (File c : children) {
+            final String n = c.getName();
+            if (n.isEmpty() || n.startsWith(".")) continue;
+            if (c.isDirectory() && KNOWN_TOP_DIRS.contains(n.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Saved order and ticks ("1|name" or "0|name" per line) merged with what is in `root` now.
+     * Supports flat packs ("Pack") and wrapper folders holding packs one level down ("Wrapper/Pack").
      * New packs appear at the bottom, unticked; folders ending in .off stay switched off.
      */
     static List<Pack> load(AppSettings settings, File root) {
@@ -49,7 +92,19 @@ final class ModPacks {
         if (children != null) {
             java.util.Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
             for (File f : children) {
-                if (isPackFolder(f)) found.add(f.getName());
+                if (!isPackFolder(f)) continue;
+                if (isDirectPack(f)) {
+                    found.add(f.getName());
+                    continue;
+                }
+                final File[] subs = f.listFiles();
+                if (subs == null) continue;
+                java.util.Arrays.sort(subs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                for (File sub : subs) {
+                    if (isPackFolder(sub) && isDirectPack(sub)) {
+                        found.add(f.getName() + "/" + sub.getName());
+                    }
+                }
             }
         }
         final List<Pack> packs = new ArrayList<>();

@@ -616,7 +616,7 @@ final class SettingsMenu {
         restart(null);
         toggleRow(Tr.t("Game Mods"),
                 Tr.t("Replace disc files from folders in ") + folder
-                        + Tr.t(". Changes apply after a restart."),
+                        + Tr.t(". A zip's own top folder is fine. Changes apply after a restart."),
                 settings.modsEnabled(), files, on -> settings.setModsEnabled(on));
         note(Tr.t("⚠ Mods that change room or item data can make a save incompatible if turned off later. "
                 + "Back up your saves first."), Ui.WARNING);
@@ -720,13 +720,27 @@ final class SettingsMenu {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(3), 0, dp(3));
         row.addView(Ui.toggle(activity, pack.on && enabled && !pack.offSuffix));
-        final TextView name = Ui.text(activity, pack.name, 13, Ui.TEXT);
+        final String wrapper = pack.wrapper();
+        final TextView name = Ui.text(activity, pack.displayName(), 13, Ui.TEXT);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         final LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         nameParams.leftMargin = dp(8);
-        row.addView(name, nameParams);
+        final View nameView;
+        if (wrapper != null) {
+            final LinearLayout col = new LinearLayout(activity);
+            col.setOrientation(LinearLayout.VERTICAL);
+            final TextView group = Ui.text(activity, wrapper, 10, Ui.MUTED);
+            group.setSingleLine(true);
+            group.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            col.addView(group);
+            col.addView(name);
+            nameView = col;
+        } else {
+            nameView = name;
+        }
+        row.addView(nameView, nameParams);
         final ModPacks.Info info = ModPacks.info(pack.name);
         final ModPacks.Used u = modUsed.get(pack.name);
         final Integer lost = overridden.get(pack.name);
@@ -788,7 +802,7 @@ final class SettingsMenu {
                 changed();
             });
         } else {
-            name.setAlpha(0.4f);
+            nameView.setAlpha(0.4f);
             files.setAlpha(0.4f);
         }
         target.addView(row, Ui.matchWidth(0));
@@ -797,7 +811,7 @@ final class SettingsMenu {
     private void showModPackInfo(ModPacks.Pack pack, Integer lost) {
         final ModPacks.Info i = ModPacks.info(pack.name);
         if (i == null) return;
-        final Sheet sheet = new Sheet(activity, pack.name, null);
+        final Sheet sheet = new Sheet(activity, pack.displayName(), pack.wrapper());
         final String layout = i.riivolution ? Tr.t("Riivolution XML")
                 : i.filesSubdir ? Tr.t("files/ folder") : Tr.t("disc-shaped folder");
         sheet.paragraph(String.format(java.util.Locale.ROOT, Tr.t("%d files (%s), %s."),

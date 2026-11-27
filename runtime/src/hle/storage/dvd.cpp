@@ -1156,14 +1156,60 @@ bool DvdHasOversizedPlayerMod() {
     return DvdBigPlayerModsEnabled() && g_hasOversizedPlayerMod;
 }
 
+static fs::path ResolveModsDir() {
+    if (const char* envDir = std::getenv("RE4_MODS_DIR"); envDir != nullptr && envDir[0] != '\0') {
+        return RuntimeConfigFile::PathFromUtf8(envDir);
+    }
+    return RuntimeConfigFile::ResolveConfigPath().parent_path() / "Mods";
+}
+
+static fs::path NormalizeForCompare(const fs::path& p) {
+    std::error_code ec;
+    fs::path n = fs::weakly_canonical(p, ec);
+    if (ec) n = p.lexically_normal();
+    return n;
+}
+
+static bool IsSubpathOf(const fs::path& child, const fs::path& parent, std::string& relOut) {
+    std::string c = HostPathText(NormalizeForCompare(child));
+    std::string p = HostPathText(NormalizeForCompare(parent));
+    std::replace(c.begin(), c.end(), '\\', '/');
+    std::replace(p.begin(), p.end(), '\\', '/');
+    while (c.size() > 1 && c.back() == '/') c.pop_back();
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    std::string cl = c, pl = p;
+#ifdef _WIN32
+    RuntimeHle::LowerInPlace(cl);
+    RuntimeHle::LowerInPlace(pl);
+#endif
+    if (cl.size() <= pl.size() + 1 || cl.compare(0, pl.size(), pl) != 0 || cl[pl.size()] != '/') {
+        return false;
+    }
+    relOut = c.substr(pl.size() + 1);
+    return !relOut.empty();
+}
+
+static std::string ComputeModPackName(const fs::path& packRoot) {
+    std::string rel;
+    if (IsSubpathOf(packRoot, ResolveModsDir(), rel)) {
+        return rel;
+    }
+    return HostPathText(packRoot.filename());
+}
+
 static fs::path ResolveModsCacheBase(const fs::path& overlayRoot) {
+    const fs::path modsDir = ResolveModsDir();
+    std::string rel;
+    if (IsSubpathOf(overlayRoot, modsDir, rel)) {
+        return modsDir / ".converted";
+    }
     if (const char* envDir = std::getenv("RE4_MODS_DIR"); envDir != nullptr && envDir[0] != '\0') {
         return RuntimeConfigFile::PathFromUtf8(envDir) / ".converted";
     }
     if (!overlayRoot.empty() && overlayRoot.has_parent_path()) {
         return overlayRoot.parent_path() / ".converted";
     }
-    return RuntimeConfigFile::ResolveConfigPath().parent_path() / "Mods" / ".converted";
+    return modsDir / ".converted";
 }
 
 static bool CheckModBufferSize(const std::string& normDvdPath, uint32_t part0Size, uint32_t discP0Size,
@@ -1536,10 +1582,86 @@ static bool ValidateModReplacement(const std::string& normDvdPath, const std::st
     return true;
 }
 
-static void ScanModOverlayPack(const fs::path& overlayRoot,
+static bool HasOffSuffixName(const std::string& name) {
+    return name.size() > 4 && EndsWithIgnoreCase(name, ".off");
+}
+
+static bool HasRiivolutionXmlDir(const fs::path& dir) {
+    std::error_code ec;
+    const fs::path riivo = dir / "riivolution";
+    if (!fs::is_directory(riivo, ec) || ec) return false;
+    for (const auto& entry : fs::directory_iterator(riivo, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code fEc;
+        if (entry.is_regular_file(fEc) && !fEc && EndsWithIgnoreCase(HostPathText(entry.path().filename()), ".xml")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsDirectModPack(const fs::path& dir, const std::unordered_set<std::string>& validTopDirs,
+                            const std::unordered_map<std::string, VanillaDiscInfo>& vanillaDisc) {
+    if (HasRiivolutionXmlDir(dir)) return true;
+    std::error_code ec;
+    fs::path contentRoot = dir;
+    if (fs::is_directory(dir / "files", ec) && !ec) {
+        contentRoot = dir / "files";
+    }
+    for (const auto& entry : fs::directory_iterator(contentRoot, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::string name = HostPathText(entry.path().filename());
+        if (name.empty() || name[0] == '.') continue;
+        std::error_code itemEc;
+        if (entry.is_directory(itemEc) && !itemEc) {
+            RuntimeHle::LowerInPlace(name);
+            if (validTopDirs.find(name) != validTopDirs.end()) {
+                return true;
+            }
+        } else if (entry.is_regular_file(itemEc) && !itemEc) {
+            if (vanillaDisc.find(NormalizePath("/" + name)) != vanillaDisc.end()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::vector<fs::path> FindWrappedSubPacks(const fs::path& wrapperDir, const std::string& wrapperName,
+                                                 const std::unordered_set<std::string>& validTopDirs,
+                                                 const std::unordered_map<std::string, VanillaDiscInfo>& vanillaDisc,
+                                                 bool logOff) {
+    std::vector<fs::path> subs;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(wrapperDir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code dEc;
+        if (!entry.is_directory(dEc) || dEc) continue;
+        const std::string subName = HostPathText(entry.path().filename());
+        if (subName.empty() || subName[0] == '.') continue;
+        if (HasOffSuffixName(subName)) {
+            if (logOff) {
+                RT_LOGF(RT_TAG_DVD, "DVD: mod %s/%s is switched off\n", wrapperName.c_str(), subName.c_str());
+            }
+            continue;
+        }
+        if (IsDirectModPack(entry.path(), validTopDirs, vanillaDisc)) {
+            subs.push_back(entry.path());
+        }
+    }
+    std::sort(subs.begin(), subs.end(), [](const fs::path& a, const fs::path& b) {
+        std::string sa = HostPathText(a.filename());
+        std::string sb = HostPathText(b.filename());
+        RuntimeHle::LowerInPlace(sa);
+        RuntimeHle::LowerInPlace(sb);
+        return sa < sb;
+    });
+    return subs;
+}
+
+static void ScanModOverlayPack(const fs::path& overlayRoot, const std::string& packName,
                                const std::unordered_map<std::string, VanillaDiscInfo>& vanillaDisc,
                                ModScanReport& report) {
-    const std::string packName = HostPathText(overlayRoot.filename());
     std::error_code ec;
     fs::path contentRoot = overlayRoot;
     if (fs::is_directory(overlayRoot / "files", ec) && !ec) {
@@ -1654,13 +1776,32 @@ static void ScanModOverlayPack(const fs::path& overlayRoot,
 
 static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay,
                             const std::unordered_map<std::string, VanillaDiscInfo>& vanillaDisc,
+                            const std::unordered_set<std::string>& validTopDirs,
                             ModScanReport& report) {
+    const std::string packName = ComputeModPackName(overlay.root);
     if (!overlay.patches) {
-        ScanModOverlayPack(overlay.root, vanillaDisc, report);
+        const bool direct = IsDirectModPack(overlay.root, validTopDirs, vanillaDisc);
+        const std::vector<fs::path> subPacks =
+            FindWrappedSubPacks(overlay.root, packName, validTopDirs, vanillaDisc, /*logOff=*/!direct);
+        if (direct) {
+            if (!subPacks.empty()) {
+                RT_LOGF(RT_TAG_DVD,
+                        "DVD: mod %s: has both top-level mod folders and pack subfolders; treating as one pack\n",
+                        packName.c_str());
+            }
+            ScanModOverlayPack(overlay.root, packName, vanillaDisc, report);
+        } else if (!subPacks.empty()) {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod wrapper %s: %zu pack(s)\n", packName.c_str(), subPacks.size());
+            // Apply in reverse sorted order so higher (earlier) sub-packs win, matching top-level order.
+            for (auto it = subPacks.rbegin(); it != subPacks.rend(); ++it) {
+                ScanModOverlayPack(*it, packName + "/" + HostPathText(it->filename()), vanillaDisc, report);
+            }
+        } else {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod %s: no game mod folders found, ignored\n", packName.c_str());
+        }
         return;
     }
 
-    const std::string packName = HostPathText(overlay.root.filename());
     for (const auto& mapping : overlay.patches->mappings) {
         switch (mapping.kind) {
         case RuntimeRiivolution::Mapping::Kind::File: {
@@ -2035,10 +2176,18 @@ extern "C" void DVDInit_8015EA1C()
     // Snapshot vanilla disc entries before overlays apply so mod replacements keep canonical
     // disc casing, skip non-disc files, and validate against vanilla .drs/.rel metadata.
     std::unordered_map<std::string, VanillaDiscInfo> vanillaDisc;
+    std::unordered_set<std::string> validTopDirs = {"melee", "sound"};
     vanillaDisc.reserve(g_fileEntries.size());
     for (const DVDFileEntry& entry : g_fileEntries) {
         if (!entry.isDirectory) {
-            vanillaDisc[NormalizePath(entry.dvdPath)] = {entry.dvdPath, entry.hostPath, entry.size};
+            const std::string norm = NormalizePath(entry.dvdPath);
+            vanillaDisc[norm] = {entry.dvdPath, entry.hostPath, entry.size};
+            if (norm.size() > 1 && norm[0] == '/') {
+                const size_t slash = norm.find('/', 1);
+                if (slash != std::string::npos && slash > 1) {
+                    validTopDirs.insert(norm.substr(1, slash - 1));
+                }
+            }
         }
     }
     // RegisterFileEntry lets the last registration win, so apply the roots in
@@ -2046,7 +2195,7 @@ extern "C" void DVDInit_8015EA1C()
     const size_t vanillaEntryCount = g_fileEntries.size();
     ModScanReport modReport;
     for (auto overlay = overlays.rbegin(); overlay != overlays.rend(); ++overlay) {
-        ScanOverlayRoot(*overlay, vanillaDisc, modReport);
+        ScanOverlayRoot(*overlay, vanillaDisc, validTopDirs, modReport);
     }
     if (!overlays.empty() || !modReport.loadedLines.empty()) {
         RT_LOGF(RT_TAG_DVD, "DVD: disc: %zu file(s) from mods\n", modReport.replacedPaths.size());
