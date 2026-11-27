@@ -126,6 +126,17 @@ inline std::filesystem::path ManagedNandRootPath() {
         RT_LOGF(RT_TAG_NAND, "this game's saves: %s\n", RuntimeConfigFile::PathToUtf8(own).c_str());
         return own;
     }();
+    // Settings > Save Data (app SaveData.java) imports and exports the saves of the game played last:
+    // Saves/.current names its NAND, so an import lands where a mod's own Saves/<key>/NAND is read.
+    static const bool s_noted = [] {
+        std::error_code ec;
+        const std::filesystem::path note = RuntimeConfigFile::ApplicationDataDirectory() / "Saves" / ".current";
+        std::filesystem::create_directories(note.parent_path(), ec);
+        std::ofstream out(note, std::ios::trunc);
+        out << RuntimeConfigFile::PathToUtf8(path) << "\n";
+        return true;
+    }();
+    (void) s_noted;
     return path;
 }
 

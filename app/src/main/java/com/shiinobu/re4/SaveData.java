@@ -68,10 +68,16 @@ final class SaveData {
     static File saveDir(Context context) {
         final File data = AppFiles.dataDir(context);
         final java.util.List<File> roots = new java.util.ArrayList<>();
-        roots.add(data);
-        final File[] keyed = new File(data, "Saves").listFiles(File::isDirectory);
-        if (keyed != null) roots.addAll(Arrays.asList(keyed));
-        File best = new File(data, TITLES[0]);
+        final File current = currentRoot(data);
+        if (current != null) {
+            // The game played last: its folder even while it has no save yet (a mod's first import).
+            roots.add(current);
+        } else {
+            roots.add(data);
+            final File[] keyed = new File(data, "Saves").listFiles(File::isDirectory);
+            if (keyed != null) roots.addAll(Arrays.asList(keyed));
+        }
+        File best = new File(roots.get(0), TITLES[0]);
         long newest = 0;
         for (File root : roots) {
             for (String title : TITLES) {
@@ -84,6 +90,21 @@ final class SaveData {
             }
         }
         return best;
+    }
+
+    /** The folder holding NAND/ of the game played last, from Saves/.current (runtime nand_path.h). */
+    private static File currentRoot(File data) {
+        final File note = new File(new File(data, "Saves"), ".current");
+        if (!note.isFile()) return null;
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.FileReader(note))) {
+            final String line = in.readLine();
+            if (line == null || line.trim().isEmpty()) return null;
+            final File nand = new File(line.trim());
+            final File root = nand.getParentFile();
+            return nand.isDirectory() && "NAND".equals(nand.getName()) && root != null ? root : null;
+        } catch (java.io.IOException e) {
+            return null;
+        }
     }
 
     static boolean hasSave(Context context) {
