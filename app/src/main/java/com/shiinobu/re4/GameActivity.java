@@ -68,6 +68,7 @@ public final class GameActivity extends SDLActivity
     static native void nativeSetSpeedrunMode(boolean on);
     static native void nativeSetMouseCameraLocked(boolean locked);
     static native void nativeSetSpeedrunOverlay(int corner, int sizePercent, int opacityPercent, int shows);
+    static native void nativeSetSpeedrunRules(int pauses, int startMode);
     static native void nativeSetAutoRun(boolean on);
     static native void nativeSetToggleAim(boolean on);
     static native int nativeAimLatched();
@@ -1429,6 +1430,7 @@ public final class GameActivity extends SDLActivity
             nativeSetSpeedrunMode(settings.speedrunMode());
             nativeSetSpeedrunOverlay(settings.speedrunCorner(), settings.speedrunSize(), settings.speedrunOpacity(),
                     settings.speedrunShows());
+            nativeSetSpeedrunRules(settings.speedrunPauses(), settings.speedrunStart());
             nativeSetCrosshair(settings.crosshair(), settings.crosshairSize());
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "laser / camera bridge missing from libmain.so", e);

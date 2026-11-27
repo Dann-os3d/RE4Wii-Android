@@ -361,7 +361,17 @@ final class AppSettings {
      */
     int speedrunShows() { return prefs.getInt("speedrun_shows", 31) & 31; }
     void setSpeedrunShows(int bits) { edit().putInt("speedrun_shows", bits & 31).commit(); }
-    int aspectMode() { return prefs.getInt("aspect_mode", ASPECT_FILL); }
+    /** Settings > Speedrun > Timer Pauses: bit 0 Doors / Room Loads, bit 1 Pause Menu (default both on). */
+    int speedrunPauses() { return prefs.getInt("speedrun_pauses", 3) & 3; }
+    void setSpeedrunPauses(int bits) { edit().putInt("speedrun_pauses", bits & 3).commit(); }
+    /** Settings > Speedrun > Timer Start: 0 New Game, 1 Player Control, 2 Manual. */
+    int speedrunStart() { return Math.max(0, Math.min(2, prefs.getInt("speedrun_start", 0))); }
+    void setSpeedrunStart(int mode) { edit().putInt("speedrun_start", Math.max(0, Math.min(2, mode))).commit(); }
+    /** 3 was Fill Screen + Bars (removed in 2.0): it reads as Fill Screen. */
+    int aspectMode() {
+        final int mode = prefs.getInt("aspect_mode", ASPECT_FILL);
+        return mode == 3 ? ASPECT_FILL : mode;
+    }
     void setAspectMode(int mode) { edit().putInt("aspect_mode", mode).commit(); }
     /** Settings > Display > Real Widescreen: Hor+ 3D camera in Fill Screen (off by default). */
     boolean realWidescreen() { return prefs.getBoolean("real_widescreen", false); }

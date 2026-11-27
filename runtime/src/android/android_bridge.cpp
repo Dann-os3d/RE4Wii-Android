@@ -296,12 +296,19 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetSpeedrunOverl
                                                                                    jint sizePercent,
                                                                                    jint opacityPercent, jint shows)
 {
-    GameTweaks::SpeedrunOverlay overlay;
+    GameTweaks::SpeedrunOverlay overlay = GameTweaks::SpeedrunOverlaySettings();
     overlay.corner = corner;
     overlay.sizePercent = sizePercent;
     overlay.opacityPercent = opacityPercent;
     overlay.shows = static_cast<uint32_t>(shows);
     GameTweaks::SetSpeedrunOverlay(overlay);
+}
+
+// GameActivity.nativeSetSpeedrunRules: Settings > Speedrun (kSpeedrunPause* bits, kSpeedrunStart* mode).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetSpeedrunRules(JNIEnv*, jclass, jint pauses,
+                                                                                 jint startMode)
+{
+    GameTweaks::SetSpeedrunRules(static_cast<uint32_t>(pauses), static_cast<int>(startMode));
 }
 
 // GameActivity.nativeSetAutoRun: Settings > Controls > Auto Run (game_tweaks.cpp).

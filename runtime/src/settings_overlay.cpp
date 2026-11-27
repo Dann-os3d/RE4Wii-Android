@@ -2026,7 +2026,8 @@ struct GameOptionDefault {
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
-    {"speedrun_shows", 31},   {"brightness", 0},          {"minimap", 0},           {"minimap_markers", 11},
+    {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
+    {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
     {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
     {"minimap_opacity", 80},  {"fog_level", 0},           {"draw_distance", 0},     {"frameskip", 0},
     {"picture_hold", 0},      {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
@@ -2128,6 +2129,9 @@ void ApplyGameOptions(std::string_view changed = {}) {
         overlay.sizePercent = OptI("speedrun_size");
         overlay.opacityPercent = OptI("speedrun_opacity");
         overlay.shows = static_cast<uint32_t>(OptI("speedrun_shows"));
+        overlay.pauses = static_cast<uint32_t>(OptI("speedrun_pauses")) & GameTweaks::kSpeedrunPauseDefault;
+        overlay.startMode = std::clamp(OptI("speedrun_start"), GameTweaks::kSpeedrunStartNewGame,
+                                       GameTweaks::kSpeedrunStartManual);
         GameTweaks::SetSpeedrunOverlay(overlay);
     }
     if (want("brightness")) GameTweaks::SetBrightness(OptI("brightness"));
@@ -2589,6 +2593,40 @@ void SpeedrunRows() {
     static constexpr const char* kOpacityLabels[] = {"0%", "20%", "40%", "60%", "80%", "100%"};
     OptSteps("Timer Background", "speedrun_opacity", kOpacities, kOpacityLabels,
              "How dark the box behind the timer is; 0% leaves the text alone.");
+    {
+        static constexpr const char* kPauses[] = {"Doors / Room Loads", "Pause Menu"};
+        int bits = OptI("speedrun_pauses") & 3;
+        const float width = RowBegin("Timer Pauses");
+        if (Flags(kPauses, 2, bits, width)) SetOpt("speedrun_pauses", bits);
+        RowEnd("Stops the timer during doors and room loads or while the game's pause menu is open. The attache "
+               "case, map and files keep the timer running.");
+    }
+    static constexpr const char* kStarts[] = {"New Game", "Player Control", "Manual"};
+    OptSegments("Timer Start", "speedrun_start", kStarts, 3,
+                "When the timer begins: at New Game, on the first frame Leon can move in 1-1, or only when you "
+                "press Start Timer (F9 on PC). Changing it applies to the next run.");
+    {
+        static double s_startedAt = -10.0, s_resetAt = -10.0;
+        const float width = RowBegin("Timer Controls");
+        const bool running = GameTweaks::SpeedrunTimerRunning();
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float btnW = (width - gap) * 0.5f;
+        ImGui::BeginDisabled(running);
+        const bool startedRecent = ImGui::GetTime() - s_startedAt < 2.0;
+        if (ImGui::Button(startedRecent && !running ? "Starting..." : "Start Timer", ImVec2(btnW, 0.0f))) {
+            GameTweaks::StartSpeedrunTimer();
+            s_startedAt = ImGui::GetTime();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool resetRecent = ImGui::GetTime() - s_resetAt < 2.0;
+        if (ImGui::Button(resetRecent ? "Reset!" : "Reset Timer", ImVec2(btnW, 0.0f))) {
+            GameTweaks::ResetSpeedrunTimer();
+            s_resetAt = ImGui::GetTime();
+        }
+        RowEnd("Start Timer begins a Manual (or waiting) run; on PC, F9 also starts it without opening F10. "
+               "Reset Timer clears the current run and writes a reset line to speedrun.csv.");
+    }
     {
         const int all = OptI("speedrun_shows");
         bool save = (all & 16) != 0;
@@ -3791,6 +3829,11 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             aurora_set_display_mode(mode);
             g_displayMode = static_cast<int>(aurora_get_display_mode());
             RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(g_displayMode)]));
+        }
+        // F9 starts a waiting/manual Speedrun timer without opening F10.
+        if (!g_rebind.active && !f10::ModalOpen() && Keybinds::Capturing() < 0 && !ImGui::GetIO().WantTextInput &&
+            GameTweaks::SpeedrunMode() && IsToggleKey(ev->sdl, SDL_SCANCODE_F9)) {
+            GameTweaks::StartSpeedrunTimer();
         }
         // F10 Settings: Q / E (or LB / RB) change the tab, Z / C the sub-tab.
         if (g_topBarVisible && !g_rebind.active && !f10::ModalOpen() && Keybinds::Capturing() < 0 &&

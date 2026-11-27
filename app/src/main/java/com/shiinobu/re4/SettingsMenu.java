@@ -1362,6 +1362,16 @@ final class SettingsMenu {
         }
         sliderRow(Tr.t("Timer Background"), Tr.t("How dark the box behind the timer is; 0% leaves the text alone."),
                 opacityLabels, opacityAt, on, which -> settings.setSpeedrunOpacity(opacities[which]));
+        final String[] pauseParts = {Tr.t("Doors / Room Loads"), Tr.t("Pause Menu")};
+        final int pauseBits = settings.speedrunPauses();
+        final boolean[] pauseLit = {(pauseBits & 1) != 0, (pauseBits & 2) != 0};
+        multiRow(Tr.t("Timer Pauses"), Tr.t("Stops the timer during doors and room loads or while the game's pause "
+                        + "menu is open. The attache case, map and files keep the timer running."),
+                pauseParts, pauseLit, on, which -> settings.setSpeedrunPauses(settings.speedrunPauses() ^ (1 << which)));
+        choiceRow(Tr.t("Timer Start"), Tr.t("When the timer begins: at New Game, on the first frame Leon can move in "
+                        + "1-1, or only when you press Start Timer in F10. Changing it applies to the next run."),
+                new String[] {Tr.t("New Game"), Tr.t("Player Control"), Tr.t("Manual")},
+                settings.speedrunStart(), on, which -> settings.setSpeedrunStart(which));
         toggleRow(Tr.t("Save Splits"), Tr.t("Each run's start, chapter splits and finish also go to speedrun.csv in "
                         + "the RE4Wii folder (and into shared logs)."),
                 (settings.speedrunShows() & 16) != 0, on, value -> settings.setSpeedrunShows(

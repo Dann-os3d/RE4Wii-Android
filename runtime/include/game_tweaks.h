@@ -61,18 +61,30 @@ float CameraDistance();
 void SetSpeedrunMode(bool on);
 bool SpeedrunMode();
 // Settings > Speedrun: the timer's corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), size and
-// background opacity in percent, what it shows (kSpeedrunShow* bits) and whether splits go to speedrun.csv
-// (kSpeedrunSaveSplits). Any thread.
+// background opacity in percent, what it shows (kSpeedrunShow* bits), whether splits go to speedrun.csv
+// (kSpeedrunSaveSplits), what pauses the timer (kSpeedrunPause* bits) and when a run starts (kSpeedrunStart*).
+// Any thread.
 constexpr uint32_t kSpeedrunShowIgt = 1u, kSpeedrunShowRta = 2u, kSpeedrunShowChapter = 4u,
                    kSpeedrunShowSplit = 8u, kSpeedrunSaveSplits = 16u, kSpeedrunShowDefault = 31u;
+constexpr uint32_t kSpeedrunPauseDoors = 1u, kSpeedrunPauseMenu = 2u, kSpeedrunPauseDefault = 3u;
+constexpr int kSpeedrunStartNewGame = 0, kSpeedrunStartPlayerControl = 1, kSpeedrunStartManual = 2;
 struct SpeedrunOverlay {
     int corner = 1;
     int sizePercent = 100;
     int opacityPercent = 40;
     uint32_t shows = kSpeedrunShowDefault;
+    uint32_t pauses = kSpeedrunPauseDefault;
+    int startMode = kSpeedrunStartNewGame;
 };
 void SetSpeedrunOverlay(const SpeedrunOverlay& overlay);
 SpeedrunOverlay SpeedrunOverlaySettings();
+// Settings > Speedrun > Timer Pauses / Timer Start (independent of overlay appearance). Any thread.
+void SetSpeedrunRules(uint32_t pauses, int startMode);
+// Manual timer controls (F10 > Speedrun buttons and Windows F9 hotkey). Any thread.
+void StartSpeedrunTimer();
+void ResetSpeedrunTimer();
+bool SpeedrunTimerRunning();
+bool SpeedrunTimerPaused();
 // Settings > Speedrun > Clear Splits: deletes speedrun.csv. False when it could not be removed.
 bool ClearSpeedrunSplits();
 // Settings > Controls > Auto Run: the input holds B (run) for the player while the stick points forward,

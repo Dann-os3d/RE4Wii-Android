@@ -64,6 +64,8 @@ final class F10Options {
         add("speedrun_size", AppSettings::speedrunSize, (s, v) -> s.setSpeedrunSize(asInt(v)));
         add("speedrun_opacity", AppSettings::speedrunOpacity, (s, v) -> s.setSpeedrunOpacity(asInt(v)));
         add("speedrun_shows", AppSettings::speedrunShows, (s, v) -> s.setSpeedrunShows(asInt(v)));
+        add("speedrun_pauses", AppSettings::speedrunPauses, (s, v) -> s.setSpeedrunPauses(asInt(v)));
+        add("speedrun_start", AppSettings::speedrunStart, (s, v) -> s.setSpeedrunStart(asInt(v)));
 
         // Minimap
         add("minimap", s -> s.minimap() ? 1 : 0, (s, v) -> s.setMinimap(asBool(v)));
