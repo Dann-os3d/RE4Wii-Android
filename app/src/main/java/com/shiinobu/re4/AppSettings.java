@@ -331,7 +331,7 @@ final class AppSettings {
     int crosshairSize() { return Math.max(50, Math.min(200, prefs.getInt("crosshair_size", 100))); }
     void setCrosshairSize(int percent) { edit().putInt("crosshair_size", percent).commit(); }
     /** Settings > Display > Camera Distance: how far back the view is in free play (game_tweaks.cpp). */
-    static final float[] CAMERA_DISTANCES = {1f, 1.5f, 2f};
+    static final float[] CAMERA_DISTANCES = {1f, 1.5f, 2f, 3f};
     int cameraDistance() { return Math.max(0, Math.min(CAMERA_DISTANCES.length - 1, prefs.getInt("camera_distance", 0))); }
     void setCameraDistance(int which) { edit().putInt("camera_distance", which).commit(); }
     float cameraDistanceFactor() { return CAMERA_DISTANCES[cameraDistance()]; }

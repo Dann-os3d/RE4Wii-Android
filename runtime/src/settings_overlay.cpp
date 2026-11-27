@@ -2024,7 +2024,7 @@ struct GameOptionDefault {
     double value;
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
-    {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
+    {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"brightness", 0},          {"minimap", 0},           {"minimap_markers", 11},
     {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
@@ -2118,8 +2118,8 @@ void ApplyGameOptions(std::string_view changed = {}) {
     if (want("laser")) GameTweaks::SetLaserColor(OptI("laser_color"));
     if (want("crosshair")) Crosshair::Configure(OptI("crosshair"), OptI("crosshair_size"));
     if (want("camera")) {
-        static constexpr float kDistances[] = {1.0f, 1.5f, 2.0f};
-        GameTweaks::SetCameraDistance(kDistances[std::clamp(OptI("camera_distance"), 0, 2)]);
+        static constexpr float kDistances[] = {1.0f, 1.5f, 2.0f, 3.0f};
+        GameTweaks::SetCameraDistance(kDistances[std::clamp(OptI("camera_distance"), 0, 3)]);
     }
     if (want("speedrun")) {
         GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
@@ -2555,9 +2555,11 @@ void GameplayRows() {
     static constexpr const char* kSizeLabels[] = {"50%", "75%", "100%", "125%", "150%", "200%"};
     OptSteps("Crosshair Size", "crosshair_size", kSizes, kSizeLabels, "How big the aiming crosshair is on screen.");
     ImGui::EndDisabled();
-    static constexpr const char* kDistances[] = {"Default", "1.5x", "2x"};
-    OptSegments("Camera Distance", "camera_distance", kDistances, 3,
-                "A wider view behind the player, as if the camera stood farther back.");
+    static constexpr const char* kDistances[] = {"Default", "1x", "2x", "3x"};
+    OptSegments("Camera Distance", "camera_distance", kDistances, 4,
+                "Moves the shoulder camera farther back behind the player at the normal field of view, including "
+                "while aiming. Cutscenes, the scope, tight spaces, menus and Separate Ways keep the normal view. The farther the camera, "
+                "the more of the world is drawn, so 2x and 3x cost more GPU (and some CPU); lower it if the game slows down.");
 }
 
 void SpeedrunRows() {

@@ -807,23 +807,31 @@ void ApplyLaserColor() {
     }
 }
 
-// Camera Distance (the Sengoku Basara port's, as a wider view). CameraMove builds the game camera's
-// projection with C_MTXPerspective (0x801825C4) at 0x8008C620: r3 = pG + 0xD8 (Camera.ProjMat),
-// f1 = pG->Camera.param.Fovy (pG + 0x134). The view widens as if the eye stood k times farther back,
-// tan(fov'/2) = k * tan(fov/2); the eye stays where the game's camera collision put it. The wider Fovy
-// is written to pG->Camera too, as the effects that project onto the scene (C_MTXLightPerspective with
-// Camera.param.Fovy) must match the projection. CameraMove copies the camera controller's camera over
-// pG->Camera every frame of play; on a frame it doesn't, the Fovy written last is taken back to the
-// game's. Free play only: cutscenes, events, the scope, menus and the title keep the game's view.
+// Camera Distance (Settings > Display > Camera Distance: Default / 1x / 2x / 3x = 1 / 1.5 / 2 / 3).
+// Default mode (adapted from CubeEvil4 port/whole/patches/0171-far-camera.patch, GPL-3.0): in
+// CameraQuasiFPS::hitCheck (0x8008AB6C, called from CameraQuasiFPS::move 0x8008B9E4), pushes the
+// shoulder eye (ofs->m_campos[0]) back along its line from the close point (ofs->m_campos[1]) in
+// free play (both walking/standing m_site >= 2 and aiming m_site < 2, excluding rifle scope and
+// binoculars), at normal game FOV, so the game's own wall/ceiling collision runs on the pushed-back
+// eye while enemies behind Leon (EmHitCheck 0x8007FC04) do not pump the camera forward.
+// Legacy mode (RE4_CAMERA_DISTANCE_FOV=1, A/B comparison): widens CameraMove's C_MTXPerspective Fovy
+// (0x8008C620) and raises C_MTXLookAt's eye (0x8008C644) instead.
 std::atomic<float> g_cameraDistance{1.0f};
 constexpr uint32_t kCameraMoveProjectionReturn = 0x8008C624u;
 // CameraMove's C_MTXLookAt (0x80182214) call at 0x8008C644, v_mat from Campos / Up / Target.
 constexpr uint32_t kCameraMoveLookAtReturn = 0x8008C648u;
-// The factor CameraFovy widened this frame's view by (1 = not widened): the look-at that follows
-// raises the eye with it (CameraLookAt).
+// The factor CameraFovy widened this frame's view by (1 = not widened): only > 1 in legacy FOV mode.
 float g_cameraWidened = 1.0f;
 constexpr uint32_t kCameraFovyOffset = 0x134u;
 constexpr uint32_t kCameraProjOffset = 0xD8u;
+
+bool CameraDistanceFovMode() {
+    static const bool s_fovMode = [] {
+        const char* e = std::getenv("RE4_CAMERA_DISTANCE_FOV");
+        return e != nullptr && e[0] == '1';
+    }();
+    return s_fovMode;
+}
 
 float FloatOf(uint32_t bits) {
     float f;
@@ -836,7 +844,48 @@ uint32_t BitsOf(float f) {
     return bits;
 }
 
+bool ReadVec3(uint32_t addr, float v[3]) {
+    uint32_t w0 = 0, w1 = 0, w2 = 0;
+    if (!Memory::TryRead32(addr, w0) || !Memory::TryRead32(addr + 4u, w1) || !Memory::TryRead32(addr + 8u, w2)) {
+        return false;
+    }
+    v[0] = FloatOf(w0);
+    v[1] = FloatOf(w1);
+    v[2] = FloatOf(w2);
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+bool WriteVec3(uint32_t addr, const float v[3]) {
+    return Memory::TryWrite32(addr, BitsOf(v[0])) && Memory::TryWrite32(addr + 4u, BitsOf(v[1])) &&
+           Memory::TryWrite32(addr + 8u, BitsOf(v[2]));
+}
+
+// Returns 0 in free play, or the first reason it is not (-1 if Rno0 != 3, -5 Separate Ways when
+// excludeSeparateWays is true, or the active Status_flg bit / 16 for RifleAimed).
+int CameraDistanceFreePlayWhy(uint32_t pg, uint32_t& rnoOut, bool excludeSeparateWays) {
+    // Movie (3, 5), sub screen (13), first-person view (STA_LOOK_THROUGH 16: the rifle scope and the
+    // binoculars), event (19), binoculars (21), scope camera (25), event system (76), title (80); not the
+    // cinema scope (7), which the Wii build keeps on in all of free play (its letterbox).
+    static constexpr int kNotPlay[] = {3, 5, 13, 16, 19, 21, 25, 76, 80};
+    rnoOut = 0;
+    int why = Memory::TryRead32(pg + 0x20u, rnoOut) && (rnoOut >> 24) == 3u ? 0 : -1;
+    uint32_t roomWord = 0;
+    if (excludeSeparateWays && why == 0 && Memory::TryRead32(pg + 0x4FACu, roomWord) && (roomWord >> 24) == 5u) {
+        why = -5;
+    }
+    for (int bit : kNotPlay) {
+        if (why == 0 && StatusBit(pg, bit)) why = bit;
+    }
+    // A rifle aimed counts as the scope (logged as bit 16) before and after the game's own flag.
+    if (why == 0 && RifleAimed()) why = 16;
+    return why;
+}
+
 float CameraFovy(uint32_t proj, float fov) {
+    if (!CameraDistanceFovMode()) {
+        g_cameraWidened = 1.0f;
+        return fov;
+    }
     static uint32_t s_written = 0, s_original = 0;
     uint32_t pg = 0, rno = 0;
     if (!Memory::TryRead32(kPGAddr, pg) || !GuestPointer(pg) || proj != pg + kCameraProjOffset) {
@@ -845,22 +894,9 @@ float CameraFovy(uint32_t proj, float fov) {
     // A Fovy this hook wrote and nobody replaced: the game's is the one it came from.
     if (s_written != 0u && BitsOf(fov) == s_written) fov = FloatOf(s_original);
     const float k = g_cameraDistance.load(std::memory_order_relaxed);
-    // Movie (3, 5), sub screen (13), first-person view (STA_LOOK_THROUGH 16: the rifle scope and the
-    // binoculars), event (19), binoculars (21), scope camera (25), event system (76), title (80); not the
-    // cinema scope (7), which the Wii build keeps on in all of free play (its letterbox). `why`: the first
-    // that holds, 0 in free play (-1: Rno0 is not 3).
-    static constexpr int kNotPlay[] = {3, 5, 13, 16, 19, 21, 25, 76, 80};
-    int why = Memory::TryRead32(pg + 0x20u, rno) && (rno >> 24) == 3u ? 0 : -1;
-    // Separate Ways (stage 5, room_id at pG + 0x4FAC = stage << 8 | room): its scenes overload the GPU
-    // once the view widens (Redmi: 200-490 ms frames, then VK_ERROR_DEVICE_LOST in room 500; turned on
-    // again in Beta 13 and the Redmi lost its GPU there at 2x the same way), so the game's view is kept (-5).
-    uint32_t roomWord = 0;
-    if (why == 0 && Memory::TryRead32(pg + 0x4FACu, roomWord) && (roomWord >> 24) == 5u) why = -5;
-    for (int bit : kNotPlay) {
-        if (why == 0 && StatusBit(pg, bit)) why = bit;
-    }
-    // A rifle aimed counts as the scope (logged as bit 16) before and after the game's own flag.
-    if (why == 0 && RifleAimed()) why = 16;
+    // Separate Ways (stage 5): its scenes overload the GPU once the view widens (Redmi DEVICE_LOST in
+    // room 500 with FOV widening), so legacy FOV mode keeps the game's view there (-5).
+    const int why = CameraDistanceFreePlayWhy(pg, rno, true);
     const bool play = why == 0;
     static int s_why = -2;
     if (k > 1.0f && why != s_why) {
@@ -888,6 +924,158 @@ float CameraFovy(uint32_t proj, float fov) {
         s_written = 0;
     }
     return out;
+}
+
+// Camera Distance (eye-back) state for CameraQuasiFPS::hitCheck (0x8008AB6C), adapted from
+// CubeEvil4 port/whole/patches/0171-far-camera.patch (GPL-3.0).
+// Wii CameraQuasiFPS offsets: m_init_flag +0x1B6 (GC +0x1B2), m_site +0x200 (GC +0x1FC).
+// QFPS_OFFSET: m_campos[0] +0x00 (eye), m_campos[1] +0x0C (close point), m_fovy +0x28.
+// CAMERA_POINT: Campos +0x00 (collision-resolved eye in player-local space).
+struct FarCameraState {
+    float ratio = 1.0f;
+    float wallFrac = -1.0f;  // 0..1 wall-clearance fraction of pushedDist (1 = no wall hit)
+    float close[3]{};
+    float rawDist = 0.0f;
+    float pushedDist = 0.0f;
+    bool validClose = false;
+    bool init = false;
+    bool active = false;
+    bool inHitCheck = false;
+    uint8_t site = 0;
+    float k = 1.0f;
+};
+FarCameraState g_farCam;
+
+bool FarCameraSkipEnemyHit() {
+    return g_farCam.inHitCheck && g_farCam.active;
+}
+
+void FarCameraBeforeHitCheck(uint32_t qfps, uint32_t ofs) {
+    constexpr float kEase = 0.2f;
+    g_farCam.validClose = false;
+    g_farCam.active = false;
+    g_farCam.rawDist = 0.0f;
+    g_farCam.pushedDist = 0.0f;
+    g_farCam.init = false;
+    g_farCam.site = 0;
+    g_farCam.k = g_cameraDistance.load(std::memory_order_relaxed);
+    if (CameraDistanceFovMode()) {
+        g_farCam.ratio = 1.0f;
+        g_farCam.wallFrac = -1.0f;
+        return;
+    }
+    uint32_t pg = 0, rno = 0, initWord = 0, siteWord = 0;
+    if (!Memory::TryRead32(kPGAddr, pg) || !GuestPointer(pg) || !GuestPointer(qfps) ||
+        !Memory::TryRead32(qfps + 0x1B4u, initWord) || !Memory::TryRead32(qfps + 0x200u, siteWord)) {
+        return;
+    }
+    const bool init = ((initWord >> 8) & 0xFFu) != 0u;
+    const uint8_t site = static_cast<uint8_t>((siteWord >> 24) & 0xFFu);
+    // Separate Ways stays at the game's camera (rule since 1.0: its rooms are too heavy for a wider view).
+    const int why = CameraDistanceFreePlayWhy(pg, rno, true);
+    const bool play = why == 0;
+    const float k = g_farCam.k;
+    // Keep the chosen distance across both transit (m_site 2/3) and ready/aim (m_site 0/1) tables;
+    // rifle scope, binoculars, cutscenes, sub-screens and Separate Ways are excluded via `why`.
+    const float want = (k > 1.0f && play) ? k : 1.0f;
+
+    g_farCam.init = init;
+    g_farCam.site = site;
+
+    static int s_lastWhy = -2;
+    static float s_lastK = 0.0f;
+    if (k > 1.0f && (why != s_lastWhy || k != s_lastK)) {
+        s_lastWhy = why;
+        s_lastK = k;
+        RT_LOGF(RT_TAG_RUNTIME, "camera distance: %s (%.2fx, back, Rno0 %u, Status_flg bit %d, site %u)\n",
+                play ? "on" : "off", k, rno >> 24, why, static_cast<unsigned>(site));
+    }
+
+    if (init) {
+        g_farCam.ratio = want;
+    } else {
+        g_farCam.ratio += (want - g_farCam.ratio) * kEase;
+        if (std::fabs(want - g_farCam.ratio) < 0.001f) g_farCam.ratio = want;
+    }
+
+    float eye[3], close[3];
+    if (!ReadVec3(ofs, eye) || !ReadVec3(ofs + 12u, close)) return;
+    g_farCam.close[0] = close[0];
+    g_farCam.close[1] = close[1];
+    g_farCam.close[2] = close[2];
+    g_farCam.validClose = true;
+
+    const float dx = eye[0] - close[0], dy = eye[1] - close[1], dz = eye[2] - close[2];
+    g_farCam.rawDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    g_farCam.pushedDist = g_farCam.rawDist;
+
+    if (g_farCam.ratio > 1.001f) {
+        const float pushed[3] = {
+            close[0] + dx * g_farCam.ratio,
+            close[1] + dy * g_farCam.ratio,
+            close[2] + dz * g_farCam.ratio,
+        };
+        WriteVec3(ofs, pushed);
+        g_farCam.pushedDist = g_farCam.rawDist * g_farCam.ratio;
+        g_farCam.active = true;
+    }
+}
+
+void FarCameraAfterHitCheck(uint32_t ofs, uint32_t prm) {
+    // Track wall-clearance fraction (hitDist / pushedDist) rather than raw distance so table
+    // transitions (walk <-> run <-> aim) never stall behind wall-recovery rate limiting.
+    // Real walls pull in immediately (no clipping); outward recovery eases smoothly once cleared.
+    constexpr float kWallOutEase = 0.18f;
+    constexpr float kWallOutMinStep = 0.03f;
+    if (CameraDistanceFovMode() || !g_farCam.validClose) return;
+    if (g_farCam.k <= 1.0f && g_farCam.ratio <= 1.001f) {
+        g_farCam.wallFrac = -1.0f;
+        return;
+    }
+    float out[3];
+    if (!ReadVec3(prm, out)) return;
+    const float dx = out[0] - g_farCam.close[0];
+    const float dy = out[1] - g_farCam.close[1];
+    const float dz = out[2] - g_farCam.close[2];
+    const float hitDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float targetFrac =
+        g_farCam.pushedDist > 1e-3f ? std::clamp(hitDist / g_farCam.pushedDist, 0.0f, 1.0f) : 1.0f;
+    float finalDist = hitDist;
+    if (g_farCam.init || g_farCam.wallFrac < 0.0f || targetFrac <= g_farCam.wallFrac) {
+        g_farCam.wallFrac = targetFrac;
+    } else {
+        const float step = std::max((targetFrac - g_farCam.wallFrac) * kWallOutEase, kWallOutMinStep);
+        g_farCam.wallFrac = std::min(targetFrac, g_farCam.wallFrac + step);
+        if (g_farCam.wallFrac < targetFrac - 1e-4f && hitDist > 1e-4f) {
+            finalDist = g_farCam.pushedDist * g_farCam.wallFrac;
+            const float scale = finalDist / hitDist;
+            const float clamped[3] = {
+                g_farCam.close[0] + dx * scale,
+                g_farCam.close[1] + dy * scale,
+                g_farCam.close[2] + dz * scale,
+            };
+            WriteVec3(prm, clamped);
+        }
+    }
+
+    static const int s_camLog = [] {
+        const char* e = std::getenv("RE4_CAMERA_LOG");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
+    if (s_camLog > 0) {
+        static uint32_t s_tick = 0;
+        ++s_tick;
+        if (s_camLog >= 2 || (s_tick % 15u == 1u)) {
+            uint32_t fovBits = 0, pl = 0, plRno = 0;
+            const float fovy = Memory::TryRead32(ofs + 40u, fovBits) ? FloatOf(fovBits) : 0.0f;
+            if (Memory::TryRead32(0x8043DEA0u, pl) && GuestPointer(pl)) Memory::TryRead32(pl + 0xFCu, plRno);
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "camdist: tick=%u k=%.2f ratio=%.3f site=%u init=%u pl=%u/%u raw=%.1f push=%.1f hit=%.1f out=%.1f fovy=%.1f\n",
+                    s_tick, g_farCam.k, g_farCam.ratio, static_cast<unsigned>(g_farCam.site),
+                    g_farCam.init ? 1u : 0u, plRno >> 24, (plRno >> 16) & 0xFFu, g_farCam.rawDist,
+                    g_farCam.pushedDist, hitDist, finalDist, fovy);
+        }
+    }
 }
 
 // Speedrun Mode (Settings > Speedrun): the game's own play clock (IGT) and real time since New Game (RTA),
@@ -1324,7 +1512,7 @@ void SetLaserColor(int preset) {
 }
 
 void SetCameraDistance(float k) {
-    g_cameraDistance.store(std::isfinite(k) ? std::clamp(k, 1.0f, 2.0f) : 1.0f, std::memory_order_relaxed);
+    g_cameraDistance.store(std::isfinite(k) ? std::clamp(k, 1.0f, 3.0f) : 1.0f, std::memory_order_relaxed);
 }
 
 int LaserColor() {
@@ -1600,7 +1788,7 @@ void OnRetrace() {
     ApplyEspOff();
     ApplyDrawDistance();
     UpdateSpeedrun();
-    // RE4_LASER_COLOR=0..3, RE4_CAMERA_DISTANCE=1..2 and RE4_SPEEDRUN=0/1 (Windows tests): the Display options.
+    // RE4_LASER_COLOR=0..3, RE4_CAMERA_DISTANCE=1..3 and RE4_SPEEDRUN=0/1 (Windows tests): the Display options.
     static const bool s_displayEnv = [] {
         if (const char* e = std::getenv("RE4_LASER_COLOR")) SetLaserColor(std::atoi(e));
         if (const char* e = std::getenv("RE4_CAMERA_DISTANCE")) SetCameraDistance(std::strtof(e, nullptr));
@@ -1964,6 +2152,29 @@ void ApplyTouchLook(uint32_t qfps) {
 }
 
 } // namespace GameTweaks
+
+extern "C" void func_8007FC04(CpuContext* ctx);
+extern "C" void CameraFar_EmHitCheck_8007FC04(CpuContext* ctx) {
+    if (GameTweaks::FarCameraSkipEnemyHit()) {
+        ctx->gpr[3] = 0;
+        return;
+    }
+    func_8007FC04(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8007FC04, CameraFar_EmHitCheck_8007FC04, "CameraFar_EmHitCheck_8007FC04");
+
+extern "C" void func_8008AB6C(CpuContext* ctx);
+extern "C" void CameraQuasiFPS_HitCheck_8008AB6C(CpuContext* ctx) {
+    const uint32_t qfps = ctx->gpr[3];
+    const uint32_t ofs = ctx->gpr[5];
+    const uint32_t prm = ctx->gpr[6];
+    GameTweaks::FarCameraBeforeHitCheck(qfps, ofs);
+    GameTweaks::g_farCam.inHitCheck = true;
+    func_8008AB6C(ctx);
+    GameTweaks::g_farCam.inHitCheck = false;
+    GameTweaks::FarCameraAfterHitCheck(ofs, prm);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8008AB6C, CameraQuasiFPS_HitCheck_8008AB6C, "CameraQuasiFPS_HitCheck_8008AB6C");
 
 extern "C" void func_80089E8C(CpuContext* ctx);
 extern "C" void TouchLook_CalcDepressionRatio_80089E8C(CpuContext* ctx) {

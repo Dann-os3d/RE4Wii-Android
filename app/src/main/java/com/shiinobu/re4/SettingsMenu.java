@@ -240,9 +240,11 @@ final class SettingsMenu {
         sliderRow(Tr.t("Crosshair Size"), Tr.t("How big the aiming crosshair is on screen."),
                 crosshairLabels, crosshairSelected, settings.crosshair() != 0,
                 which -> settings.setCrosshairSize(crosshairSizes[which]));
-        choiceRow(Tr.t("Camera Distance"), Tr.t("A wider view behind the player, as if the camera stood farther back. "
-                        + "Cutscenes, the scope, menus and Separate Ways keep the normal view."),
-                new String[] {Tr.t("Default"), "1.5x", "2x"}, settings.cameraDistance(), true,
+        choiceRow(Tr.t("Camera Distance"), Tr.t("Moves the shoulder camera farther back behind the player at the "
+                        + "normal field of view, including while aiming. Cutscenes, the scope, tight spaces, menus "
+                        + "and Separate Ways keep the normal view. The farther the camera, the more of the world is drawn, so "
+                        + "2x and 3x cost more GPU (and some CPU); lower it if the game slows down."),
+                new String[] {Tr.t("Default"), "1x", "2x", "3x"}, settings.cameraDistance(), true,
                 which -> settings.setCameraDistance(which));
 
         group(Tr.t("Minimap"));

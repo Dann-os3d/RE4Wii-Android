@@ -52,8 +52,8 @@ void NoteTitleMainMenu();
 // 2 yellow, 3 green. Any thread.
 void SetLaserColor(int preset);
 int LaserColor();
-// Settings > Display > Camera Distance: 1 = the game's view, up to 2 = as if the camera stood twice as
-// far back (a wider view in free play). Any thread.
+// Settings > Display > Camera Distance: 1 = the game's view, 1.5 / 2 / 3 = moves the shoulder camera
+// farther back behind the player at normal FOV (RE4_CAMERA_DISTANCE_FOV=1 for legacy FOV mode). Any thread.
 void SetCameraDistance(float distance);
 float CameraDistance();
 // Settings > Speedrun > Speedrun Mode: the game's play clock (IGT), real time since New Game (RTA) and
