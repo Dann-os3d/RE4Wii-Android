@@ -24,6 +24,7 @@ bool enableLodBias = true;
 // aurora_set_texture_filter: 0 as the game asks, 1 sharp (mip LOD as at native resolution + 4x
 // anisotropic), 2 sharpest (same + 16x anisotropic).
 int g_textureFilterMode = 1;
+float fog_strength() noexcept;  // gx.cpp
 
 namespace {
 Module Log("aurora::gx");
@@ -66,7 +67,7 @@ Fog fog_uniform() {
   const int rangeCenter = static_cast<int>(rangeBase & 0x3ffu) - 342;
   const float screenSpaceCenter = rangeEnabled ? ((static_cast<float>(rangeCenter) / rangeWidth) * 2.0f) - 1.0f
                                                : 0.0f;
-  fog.rangeBase = {screenSpaceCenter, rangeEnabled ? rangeWidth : 1.0f, 0.0f, 0.0f};
+  fog.rangeBase = {screenSpaceCenter, rangeEnabled ? rangeWidth : 1.0f, fog_strength(), 0.0f};
 
   std::array<float, 12> rangeK{};
   size_t kIndex = 0;

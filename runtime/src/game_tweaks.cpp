@@ -324,13 +324,20 @@ void ApplyEspOff() {
     }
     const bool allOff = (aurora_get_reduce_effects() || s_envAll) && !puzzle && !boat && !MenuScreen() &&
                         !FramedScreen() && room != 0x120;
-    static const bool s_envFog = [] {  // Windows tests
-        const bool on = std::getenv("RE4_DISABLE_FOG") != nullptr;
-        if (on) aurora_set_disable_fog(true);
-        return on;
+    static const bool s_envFog = [] {  // Windows tests: RE4_FOG_LEVEL=0/1/2 (RE4_DISABLE_FOG -> 2)
+        if (const char* v = std::getenv("RE4_FOG_LEVEL"); v != nullptr && *v != '\0') {
+            aurora_set_fog_level(std::clamp(std::atoi(v), 0, 2));
+            return true;
+        }
+        if (const char* v = std::getenv("RE4_DISABLE_FOG"); v != nullptr && v[0] != '0') {
+            aurora_set_fog_level(2);
+            return true;
+        }
+        return false;
     }();
     (void)s_envFog;
-    const bool fogOff = aurora_get_disable_fog();
+    // Light (1) and Off (2) both disable the heavy fog/dust Esp sheets and particles (FogEspId).
+    const bool fogOff = aurora_get_fog_level() >= 1;
     if (!allOff && !fogOff && !g_espAnySaved) return;
     bool anySaved = false;
     for (int id = 0; id < kEspIds; ++id) {

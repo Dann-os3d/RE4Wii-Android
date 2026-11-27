@@ -2028,7 +2028,7 @@ constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"brightness", 0},          {"minimap", 0},           {"minimap_markers", 11},
     {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
-    {"minimap_opacity", 80},  {"disable_fog", 0},         {"draw_distance", 0},     {"frameskip", 0},
+    {"minimap_opacity", 80},  {"fog_level", 0},           {"draw_distance", 0},     {"frameskip", 0},
     {"picture_hold", 0},      {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
     {"toggle_run", 0},        {"alt_controls", 0},        {"game_vibration", 0},    {"stick_dead_zone", 0},
     {"stick_range", 100},
@@ -2139,7 +2139,11 @@ void ApplyGameOptions(std::string_view changed = {}) {
         Minimap::Configure(flags, OptI("minimap_size"), OptI("minimap_corner"), OptI("minimap_zoom"),
                            OptI("minimap_opacity"));
     }
-    if (want("disable_fog")) aurora_set_disable_fog(OptB("disable_fog"));
+    if (want("fog_level")) aurora_set_fog_level(std::clamp(OptI("fog_level"), 0, 2));
+#if defined(__ANDROID__)
+    // Android keeps Real Widescreen with the game options (F10 switch); the desktop row sets it directly.
+    if (want("real_widescreen")) DisplaySettings::SetRealWidescreen(OptB("real_widescreen"));
+#endif
     if (want("draw_distance")) {
         static constexpr float kScales[] = {1.0f, 0.75f, 0.5f};
         GameTweaks::SetDrawDistance(kScales[std::clamp(OptI("draw_distance"), 0, 2)]);
@@ -2793,7 +2797,11 @@ void PerformanceRows() {
     }
 #endif
     Group("Effects");
-    OptSwitch("Disable Fog", "disable_fog", "Removes the distance haze and the drifting fog, dust and rain.");
+    static constexpr const char* kFogLevels[] = {"Full", "Light", "Off"};
+    OptSegments("Fog", "fog_level", kFogLevels, 3,
+                "Full: original distance haze and drifting fog, dust and rain. Light: removes the heavy drifting "
+                "fog and dust layers while keeping softer distance haze so far areas stay visible. Off: removes "
+                "all fog (far areas can look dark).");
     static constexpr const char* kDistances[] = {"Full", "Medium", "Short"};
     OptSegments("Draw Distance", "draw_distance", kDistances, 3,
                 "How far away the game still draws trees, houses and enemies.");
@@ -3737,6 +3745,10 @@ void InitializeRuntimeSettings() noexcept {
                             "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_qte",
                             "cheat_item_stack", "cheat_biggest_case", "cheat_one_shot", "cheat_steady_aim"}) {
         if (RuntimeConfigFile::GameValues().count(key) != 0) g_cheatsFromConfig = true;
+    }
+    if (!RuntimeConfigFile::HasGameValue("fog_level") && RuntimeConfigFile::HasGameValue("disable_fog")) {
+        RuntimeConfigFile::SetGameValue("fog_level",
+                                        RuntimeConfigFile::GameValue("disable_fog", 0.0) != 0.0 ? 2.0 : 0.0);
     }
     ApplyGameOptions();
 #else

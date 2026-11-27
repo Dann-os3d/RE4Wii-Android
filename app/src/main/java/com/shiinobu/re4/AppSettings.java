@@ -282,8 +282,16 @@ final class AppSettings {
     int displayLines() { return Math.max(0, prefs.getInt("display_lines", 480)); }
     void setDisplayLines(int lines) { edit().putInt("display_lines", lines).commit(); }
 
-    boolean disableFog() { return prefs.getBoolean("disable_fog", false); }
-    void setDisableFog(boolean on) { edit().putBoolean("disable_fog", on).commit(); }
+    static final int FOG_FULL = 0, FOG_LIGHT = 1, FOG_OFF = 2;
+    int fogLevel() {
+        if (prefs.contains("fog_level")) return Math.max(FOG_FULL, Math.min(FOG_OFF, prefs.getInt("fog_level", FOG_FULL)));
+        final int migrated = prefs.getBoolean("disable_fog", false) ? FOG_OFF : FOG_FULL;
+        edit().putInt("fog_level", migrated).commit();
+        return migrated;
+    }
+    void setFogLevel(int level) {
+        edit().putInt("fog_level", Math.max(FOG_FULL, Math.min(FOG_OFF, level))).commit();
+    }
     boolean reduceEffects() { return prefs.getBoolean("reduce_effects", false); }
     // 60 FPS by frame interpolation (Beta 8): the game logic stays at 30, so the old switch's bugs are
     // gone. A new key, off for everyone: it needs GPU headroom, so the player picks it.

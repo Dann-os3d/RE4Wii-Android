@@ -46,6 +46,7 @@ public final class GameActivity extends SDLActivity
             boolean specialWeapons, boolean maxMoney, boolean autoAim, boolean autoQte, boolean itemStack,
             int playAs, boolean biggestCase, boolean oneShotKills, boolean steadyAim);
 
+    static native void nativeSetFogLevel(int level);
     static native void nativeSetDisableFog(boolean disabled);
     static native void nativeSetRealWidescreen(boolean on);
     static native void nativeSetReduceEffects(boolean on);
@@ -1405,7 +1406,8 @@ public final class GameActivity extends SDLActivity
                 settings.cheatAutoAim(), settings.cheatAutoQte(), settings.cheatItemStack(), settings.cheatPlayAs(),
                 settings.cheatBiggestCase(), settings.cheatOneShotKills(), settings.cheatSteadyAim());
         try {
-            nativeSetDisableFog(settings.disableFog());
+            nativeSetFogLevel(settings.fogLevel());
+            nativeSetRealWidescreen(settings.realWidescreen());
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "fog bridge missing from libmain.so", e);
         }

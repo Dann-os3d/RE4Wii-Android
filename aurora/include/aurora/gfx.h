@@ -134,7 +134,10 @@ bool aurora_get_room_pipeline_progress(uint32_t room, uint32_t* readyOut, uint32
 // Controls whether display copies bypass the Wii's vertical copy filter.
 void aurora_set_disable_copy_filter(bool disabled);
 bool aurora_get_disable_copy_filter();
-// Settings > Performance > Disable Fog: draw without GX fog (Dolphin's Disable Fog).
+// Settings > Performance > Fog: 0 Full (original), 1 Light (softer GX fog, no fog/dust Esp sheets),
+// 2 Off (no GX fog and no fog/dust Esp sheets, like Dolphin's Disable Fog).
+void aurora_set_fog_level(int level);
+int aurora_get_fog_level();
 void aurora_set_disable_fog(bool disabled);
 bool aurora_get_disable_fog();
 // Settings > Performance > Reduce Effects (Experimental): skip additive 3D effect draws.

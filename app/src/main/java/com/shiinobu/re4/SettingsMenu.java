@@ -1166,9 +1166,11 @@ final class SettingsMenu {
                 settings.sustainedPerformance(), sustained, on -> settings.setSustainedPerformance(on));
 
         group(Tr.t("Effects"));
-        toggleRow(Tr.t("Disable Fog"), Tr.t("Removes the distance haze and the drifting fog, dust and rain, the heaviest "
-                        + "blending in foggy places such as the village road. Faraway scenery stays clear."),
-                settings.disableFog(), on -> settings.setDisableFog(on));
+        choiceRow(Tr.t("Fog"), Tr.t("Full: original distance haze and drifting fog, dust and rain. Light: removes the "
+                        + "heavy drifting fog and dust layers while keeping softer distance haze so far areas stay "
+                        + "visible. Off: removes all fog (far areas can look dark)."),
+                new String[] {Tr.t("Full"), Tr.t("Light"), Tr.t("Off")}, settings.fogLevel(), true,
+                which -> settings.setFogLevel(which));
         heldToggle("reduce_effects", Tr.t("Disable Effects"), Tr.t("Turns off every effect: sparks, blood, smoke, fire, fog and "
                         + "muzzle flashes. Menus and puzzle rooms keep theirs, as some puzzles are made of effects."),
                 settings.reduceEffects(), on -> settings.setReduceEffects(on));

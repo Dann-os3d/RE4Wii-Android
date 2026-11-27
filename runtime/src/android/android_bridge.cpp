@@ -195,7 +195,13 @@ JNIEXPORT jboolean JNICALL Java_com_shiinobu_re4_GameActivity_nativeAimReversed(
     return GameTweaks::AimReversed() ? JNI_TRUE : JNI_FALSE;
 }
 
-// GameActivity.nativeSetDisableFog: Settings > Performance > Disable Fog (aurora gx.cpp).
+// GameActivity.nativeSetFogLevel: Settings > Performance > Fog (0 Full, 1 Light, 2 Off; aurora gx.cpp).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetFogLevel(JNIEnv*, jclass, jint level)
+{
+    aurora_set_fog_level(static_cast<int>(level));
+}
+
+// GameActivity.nativeSetDisableFog: legacy bridge wrapper (aurora gx.cpp).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetDisableFog(JNIEnv*, jclass, jboolean disabled)
 {
     aurora_set_disable_fog(disabled == JNI_TRUE);

@@ -78,7 +78,7 @@ final class F10Options {
         add("texture_filter", AppSettings::textureFilter, (s, v) -> s.setTextureFilter(asInt(v)));
         add("frameskip", AppSettings::frameskip, (s, v) -> s.setFrameskip(asInt(v)));
         add("picture_hold", s -> s.pictureHold() ? 1 : 0, (s, v) -> s.setPictureHold(asBool(v)));
-        add("disable_fog", s -> s.disableFog() ? 1 : 0, (s, v) -> s.setDisableFog(asBool(v)));
+        add("fog_level", AppSettings::fogLevel, (s, v) -> s.setFogLevel(asInt(v)));
         add("draw_distance", AppSettings::drawDistance, (s, v) -> s.setDrawDistance(asInt(v)));
 
         // Controls (gamepad + comfort; keyboard & mouse are owned by F10 in Config.toml)

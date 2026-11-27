@@ -2119,15 +2119,33 @@ static u8 index_attr_size(GXAttr attr, GXCompCnt cnt, GXAttrType type) noexcept 
   return indexSize;
 }
 
-// Settings > Performance > Disable Fog: shaders skip GX fog, as Dolphin's Disable Fog does.
-static std::atomic<bool> g_disableFog{false};
+// Settings > Performance > Fog: 0 Full, 1 Light (weaker GX fog via uniform, Esp fog sheets off),
+// 2 Off (GX fog skipped in shaders, Esp fog sheets off).
+static std::atomic<int> g_fogLevel{0};
+
+float fog_strength() noexcept {
+  const int level = g_fogLevel.load(std::memory_order_relaxed);
+  if (level <= 0) {
+    return 1.0f;
+  }
+  if (level >= 2) {
+    return 0.0f;
+  }
+  static const float kLightStrength = [] {
+    if (const char* env = std::getenv("RE4_FOG_LIGHT_K"); env != nullptr && *env != '\0') {
+      return std::clamp(std::strtof(env, nullptr), 0.0f, 1.0f);
+    }
+    return 0.6f;
+  }();
+  return kLightStrength;
+}
 
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ZoneScoped;
 
   const auto& vtxFmt = g_gxState.vtxFmts[fmt];
   // GX applies integer logic ops in the PE after fog.
-  config.shaderConfig.fogType = g_disableFog.load(std::memory_order_relaxed)
+  config.shaderConfig.fogType = g_fogLevel.load(std::memory_order_relaxed) >= 2
                                     ? static_cast<u8>(GX_FOG_NONE)
                                     : effective_pipeline_fog_type(
                                           g_gxState.fog.type, g_gxState.zTextureOp, g_gxState.zCompLocBeforeTex,
@@ -2573,7 +2591,9 @@ wgpu::SamplerDescriptor aurora::gfx::TextureBind::get_descriptor() const noexcep
   };
 } // namespace aurora::gx
 
-extern "C" void aurora_set_disable_fog(bool disabled) {
-  aurora::gx::g_disableFog.store(disabled, std::memory_order_relaxed);
+extern "C" void aurora_set_fog_level(int level) {
+  aurora::gx::g_fogLevel.store(std::clamp(level, 0, 2), std::memory_order_relaxed);
 }
-extern "C" bool aurora_get_disable_fog() { return aurora::gx::g_disableFog.load(std::memory_order_relaxed); }
+extern "C" int aurora_get_fog_level() { return aurora::gx::g_fogLevel.load(std::memory_order_relaxed); }
+extern "C" void aurora_set_disable_fog(bool disabled) { aurora_set_fog_level(disabled ? 2 : 0); }
+extern "C" bool aurora_get_disable_fog() { return aurora_get_fog_level() >= 2; }
