@@ -25,6 +25,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "runtime_product.h"
+#include "system_bridge.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1019,10 +1020,311 @@ static bool ReadFilePrefix(const fs::path& hostPath, uint64_t offset, uint32_t l
     return ReadHostFile(hostPath, offset, length, out, failure) && out.size() == length;
 }
 
+static bool ModsConvertDisabledByEnv() {
+    const char* v = std::getenv("RE4_MODS_CONVERT");
+    return v != nullptr && v[0] == '0';
+}
+
+static bool ModsBigPlayerDisabledByEnv() {
+    const char* v = std::getenv("RE4_MODS_BIG_PLAYER");
+    return v != nullptr && v[0] == '0';
+}
+
+static bool g_hasOversizedPlayerMod = false;
+uint32_t DvdGetDrsPart0Size(const std::string& dvdPath);
+
+bool DvdBigPlayerModsEnabled() {
+    return !ModsBigPlayerDisabledByEnv();
+}
+
+bool DvdHasOversizedPlayerMod() {
+    return DvdBigPlayerModsEnabled() && g_hasOversizedPlayerMod;
+}
+
+static fs::path ResolveModsCacheBase(const fs::path& overlayRoot) {
+    if (const char* envDir = std::getenv("RE4_MODS_DIR"); envDir != nullptr && envDir[0] != '\0') {
+        return RuntimeConfigFile::PathFromUtf8(envDir) / ".converted";
+    }
+    if (!overlayRoot.empty() && overlayRoot.has_parent_path()) {
+        return overlayRoot.parent_path() / ".converted";
+    }
+    return RuntimeConfigFile::ResolveConfigPath().parent_path() / "Mods" / ".converted";
+}
+
+static bool CheckModBufferSize(const std::string& normDvdPath, uint32_t part0Size, uint32_t discP0Size,
+                               std::string& reasonOut) {
+    if (StartsWithIgnoreCase(normDvdPath, "/em/pl")) {
+        const uint32_t room = DvdBigPlayerModsEnabled() ? kBigPlayerSize : std::max(kWiiPlDataRoom, discP0Size);
+        if (part0Size > room) {
+            reasonOut = "too large for the game's buffer (" + std::to_string(part0Size) + " > " +
+                        std::to_string(room) + ")";
+            return false;
+        }
+    } else if (StartsWithIgnoreCase(normDvdPath, "/em/wep")) {
+        const uint32_t room = std::max(kWiiWepDataRoom, discP0Size);
+        if (part0Size > room) {
+            reasonOut = "too large for the game's buffer (" + std::to_string(part0Size) + " > " +
+                        std::to_string(room) + ")";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct ParsedDrsPart0 {
+    uint32_t p0Size = 0;
+    uint32_t p1Size = 0;
+    uint32_t p1Off = 0;
+    uint32_t cnt = 0;
+    uint32_t offsetCount = 0;                     // cnt+3 when tag table is present, else cnt
+    bool hasTags = false;
+    std::vector<uint32_t> offs;                   // 1-based [1..offsetCount]
+    std::unordered_map<uint32_t, uint32_t> sizes; // non-zero offset -> byte span
+};
+
+static bool ParseDrsPart0FromBytes(const std::vector<uint8_t>& data, ParsedDrsPart0& out) {
+    if (data.size() < 0x420u) return false;
+    const uint32_t p0Size = BigEndian::Read32(&data[0x24]);
+    const uint32_t p0Off = BigEndian::Read32(&data[0x2C]);
+    if (p0Off != 0x400u || p0Size == 0 || static_cast<uint64_t>(p0Off) + p0Size > data.size()) return false;
+    const uint32_t p1Size = BigEndian::Read32(&data[0x44]);
+    const uint32_t p1Off = BigEndian::Read32(&data[0x4C]);
+    if (p1Size != 0 && static_cast<uint64_t>(p1Off) + p1Size > data.size()) return false;
+    const uint32_t cnt = BigEndian::Read32(&data[p0Off]);
+    if (cnt == 0 || cnt >= 4096u || static_cast<uint64_t>(cnt + 1u) * 4u > p0Size) return false;
+
+    // RE4 .drs archives with an embedded REL store:
+    //   [0]            = cnt (number of data entries in slots [4..cnt+3])
+    //   [1]            = offset of embedded REL (at the end of part 0)
+    //   [2..3]         = 0, 0
+    //   [4..cnt+3]     = cnt entry offsets (total offset slots = cnt+3)
+    //   [cnt+4..2*cnt+3] = cnt 4-byte ASCII type tags ("EFF", "TPL", "BIN", "FCV", "SEQ")
+    // padded to 32 bytes before the first entry's bytes.
+    uint32_t offsetCount = cnt;
+    bool hasTags = false;
+    const uint64_t taggedHeaderBytes = ((static_cast<uint64_t>(2u) * cnt + 4u) * 4u + 31u) & ~31ull;
+    if (taggedHeaderBytes <= p0Size) {
+        uint32_t minNz = p0Size;
+        bool validTagged = true;
+        for (uint32_t i = 1u; i <= cnt + 3u; ++i) {
+            const uint32_t o = BigEndian::Read32(&data[p0Off + i * 4u]);
+            if (o >= p0Size) {
+                validTagged = false;
+                break;
+            }
+            if (o != 0u && o < minNz) minNz = o;
+        }
+        if (validTagged && minNz >= taggedHeaderBytes) {
+            offsetCount = cnt + 3u;
+            hasTags = true;
+        }
+    }
+
+    out.p0Size = p0Size;
+    out.p1Size = p1Size;
+    out.p1Off = p1Off;
+    out.cnt = cnt;
+    out.offsetCount = offsetCount;
+    out.hasTags = hasTags;
+    out.offs.assign(offsetCount + 1u, 0u);
+    std::vector<uint32_t> uniqueOffs;
+    uniqueOffs.reserve(offsetCount + 1u);
+    for (uint32_t i = 1u; i <= offsetCount; ++i) {
+        const uint32_t o = BigEndian::Read32(&data[p0Off + i * 4u]);
+        if (o >= p0Size) return false;
+        out.offs[i] = o;
+        if (o != 0u) uniqueOffs.push_back(o);
+    }
+    uniqueOffs.push_back(p0Size);
+    std::sort(uniqueOffs.begin(), uniqueOffs.end());
+    uniqueOffs.erase(std::unique(uniqueOffs.begin(), uniqueOffs.end()), uniqueOffs.end());
+    out.sizes.clear();
+    for (size_t i = 0; i + 1 < uniqueOffs.size(); ++i) {
+        out.sizes[uniqueOffs[i]] = uniqueOffs[i + 1] - uniqueOffs[i];
+    }
+    return true;
+}
+
+static bool TryConvertGcDrsToWii(const std::string& normDvdPath, const std::string& packName,
+                                 const fs::path& overlayRoot, const VanillaDiscInfo& vanilla,
+                                 const fs::path& modPath, uint32_t modSize, uint32_t modCnt, uint32_t discCnt,
+                                 uint32_t discP0Size, fs::path& outPath, uint32_t& outSize, bool& outCached,
+                                 std::string& reasonOut) {
+    // Only convert when entry counts match (or if trailing extras are strictly empty, checked below).
+    if (modCnt != discCnt) {
+        reasonOut = "entry count differs (" + std::to_string(modCnt) + " vs disc " + std::to_string(discCnt) +
+                    "), left out";
+        return false;
+    }
+
+    // Build cache path: <ModsDir>/.converted/<pack>/<disc path>
+    std::string relDvd = vanilla.dvdPath;
+    while (!relDvd.empty() && (relDvd.front() == '/' || relDvd.front() == '\\')) relDvd.erase(relDvd.begin());
+    const fs::path cachePath = ResolveModsCacheBase(overlayRoot) / RuntimeConfigFile::PathFromUtf8(packName) /
+                               RuntimeConfigFile::PathFromUtf8(relDvd);
+    fs::path metaPath = cachePath;
+    metaPath += ".meta";
+
+    std::error_code ec;
+    const auto mtime = fs::last_write_time(modPath, ec);
+    const int64_t mtimeTicks = ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+
+    // Fast path: check cache validity (v2, modSize, modMtime, discSize, cached file exists and size matches).
+    {
+        std::ifstream metaIn(metaPath, std::ios::binary);
+        std::string ver;
+        uint32_t cModSize = 0, cDiscSize = 0, cOutSize = 0, cOutP0Size = 0;
+        int64_t cMtime = 0;
+        if (metaIn && (metaIn >> ver >> cModSize >> cMtime >> cDiscSize >> cOutSize >> cOutP0Size) &&
+            ver == "v2" && cModSize == modSize && cMtime == mtimeTicks && cDiscSize == vanilla.size &&
+            cOutSize >= 0x420u) {
+            std::error_code cacheEc;
+            if (fs::is_regular_file(cachePath, cacheEc) && !cacheEc &&
+                fs::file_size(cachePath, cacheEc) == cOutSize && !cacheEc) {
+                if (!CheckModBufferSize(normDvdPath, cOutP0Size, discP0Size, reasonOut)) {
+                    return false;
+                }
+                outPath = cachePath;
+                outSize = cOutSize;
+                outCached = true;
+                return true;
+            }
+        }
+    }
+
+    std::vector<uint8_t> discBytes, modBytes;
+    DvdReadContract::HostReadFailure failure{};
+    if (!ReadHostFile(vanilla.hostPath, 0, vanilla.size, discBytes, failure) || discBytes.size() != vanilla.size ||
+        !ReadHostFile(modPath, 0, modSize, modBytes, failure) || modBytes.size() != modSize) {
+        reasonOut = "failed to read archive for GC/PC conversion";
+        return false;
+    }
+
+    ParsedDrsPart0 discDrs, modDrs;
+    if (!ParseDrsPart0FromBytes(discBytes, discDrs) || !ParseDrsPart0FromBytes(modBytes, modDrs)) {
+        reasonOut = "not a disc-format archive";
+        return false;
+    }
+    if (modDrs.cnt != discDrs.cnt || modDrs.offsetCount != discDrs.offsetCount ||
+        modDrs.hasTags != discDrs.hasTags) {
+        reasonOut = "entry count differs (" + std::to_string(modDrs.cnt) + " vs disc " +
+                    std::to_string(discDrs.cnt) + "), left out";
+        return false;
+    }
+
+    // Rebuild part 0 in the disc's layout: header (offset table + 4-byte ASCII type tags), then
+    // entries 2..offsetCount from the mod (preserving shared source offsets and 32-byte alignment),
+    // and finally entry 1 (the Wii REL) at the end so ReadWepData/ReadPlayerData see the exact
+    // archive/module split (relSize = totalSize - entry1).
+    const uint32_t cnt = discDrs.cnt;
+    const uint32_t offsetCount = discDrs.offsetCount;
+    const uint32_t tableSize = discDrs.hasTags ? (((2u * cnt + 4u) * 4u + 31u) & ~31u)
+                                               : (((offsetCount + 1u) * 4u + 31u) & ~31u);
+    std::vector<uint8_t> part0(tableSize, 0u);
+    BigEndian::Write32(&part0[0], cnt);
+    if (discDrs.hasTags) {
+        const uint32_t tagStart = (cnt + 4u) * 4u;
+        const uint32_t tagBytes = cnt * 4u;
+        std::memcpy(&part0[tagStart], &discBytes[0x400u + tagStart], tagBytes);
+    }
+
+    const auto appendEntry = [&](const uint8_t* src, uint32_t len) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(part0.size());
+        part0.insert(part0.end(), src, src + len);
+        const uint32_t pad = (-len) & 31u;
+        if (pad != 0u) part0.insert(part0.end(), pad, 0u);
+        return off;
+    };
+
+    std::unordered_map<uint32_t, uint32_t> modOffToNewOff;
+    modOffToNewOff.reserve(offsetCount);
+    for (uint32_t i = 2u; i <= offsetCount; ++i) {
+        const uint32_t mo = modDrs.offs[i];
+        if (mo == 0u) continue;
+        const auto it = modOffToNewOff.find(mo);
+        if (it != modOffToNewOff.end()) {
+            BigEndian::Write32(&part0[i * 4u], it->second);
+            continue;
+        }
+        const uint32_t len = modDrs.sizes[mo];
+        const uint32_t newOff = appendEntry(&modBytes[0x400u + mo], len);
+        modOffToNewOff.emplace(mo, newOff);
+        BigEndian::Write32(&part0[i * 4u], newOff);
+    }
+
+    if (discDrs.offs[1] != 0u) {
+        const uint32_t len = discDrs.sizes[discDrs.offs[1]];
+        const uint32_t newOff = appendEntry(&discBytes[0x400u + discDrs.offs[1]], len);
+        BigEndian::Write32(&part0[4u], newOff);
+    }
+
+    const uint32_t newP0Size = static_cast<uint32_t>(part0.size());
+    if (!CheckModBufferSize(normDvdPath, newP0Size, discDrs.p0Size, reasonOut)) {
+        return false;
+    }
+
+    // Assemble final Wii .drs: Wii header (0..0x400) with updated part 0 / part 1 fields + new part 0 + Wii part 1.
+    std::vector<uint8_t> outBytes;
+    outBytes.reserve(0x400u + newP0Size + discDrs.p1Size);
+    outBytes.insert(outBytes.end(), discBytes.begin(), discBytes.begin() + 0x400u);
+    BigEndian::Write32(&outBytes[0x24], newP0Size);
+    BigEndian::Write32(&outBytes[0x2C], 0x400u);
+    BigEndian::Write32(&outBytes[0x44], discDrs.p1Size);
+    BigEndian::Write32(&outBytes[0x4C], discDrs.p1Size != 0u ? (0x400u + newP0Size) : 0u);
+    outBytes.insert(outBytes.end(), part0.begin(), part0.end());
+    if (discDrs.p1Size != 0u) {
+        outBytes.insert(outBytes.end(), discBytes.begin() + discDrs.p1Off,
+                        discBytes.begin() + discDrs.p1Off + discDrs.p1Size);
+    }
+
+    std::error_code dirEc;
+    fs::create_directories(cachePath.parent_path(), dirEc);
+    if (dirEc) {
+        reasonOut = "could not create .converted cache folder";
+        return false;
+    }
+    {
+        std::ofstream outFile(cachePath, std::ios::binary | std::ios::trunc);
+        if (!outFile || !outFile.write(reinterpret_cast<const char*>(outBytes.data()),
+                                       static_cast<std::streamsize>(outBytes.size()))) {
+            reasonOut = "could not write converted archive to cache";
+            return false;
+        }
+    }
+    {
+        std::ofstream metaOut(metaPath, std::ios::binary | std::ios::trunc);
+        if (metaOut) {
+            metaOut << "v2 " << modSize << ' ' << mtimeTicks << ' ' << vanilla.size << ' '
+                    << outBytes.size() << ' ' << newP0Size << '\n';
+        }
+    }
+
+    outPath = cachePath;
+    outSize = static_cast<uint32_t>(outBytes.size());
+    outCached = false;
+    return true;
+}
+
+struct ModReplacementResult {
+    fs::path hostPath;
+    uint32_t size = 0;
+    bool converted = false;
+    bool cached = false;
+};
+
 // Guards against oversized archives that would overwrite MEM1 past PL_DATA/WEP_DATA and against
 // GameCube / malformed .drs or .rel files whose embedded REL module cannot be linked on Wii.
-static bool ValidateModReplacement(const std::string& normDvdPath, const VanillaDiscInfo& vanilla,
-                                   const fs::path& modPath, uint32_t modSize, std::string& reasonOut) {
+// When a GC/PC .drs has a mismatched embedded REL and matching entry count, converts it to Wii
+// format on the fly (cached under <ModsDir>/.converted/) unless RE4_MODS_CONVERT=0.
+static bool ValidateModReplacement(const std::string& normDvdPath, const std::string& packName,
+                                   const fs::path& overlayRoot, const VanillaDiscInfo& vanilla,
+                                   const fs::path& modPath, uint32_t modSize, ModReplacementResult& resultOut,
+                                   std::string& reasonOut) {
+    resultOut.hostPath = modPath;
+    resultOut.size = modSize;
+    resultOut.converted = false;
+    resultOut.cached = false;
+
     if (EndsWithIgnoreCase(normDvdPath, ".drs")) {
         std::vector<uint8_t> modHdr;
         if (modSize < 0x420u || !ReadFilePrefix(modPath, 0, 0x420u, modHdr)) {
@@ -1040,35 +1342,20 @@ static bool ValidateModReplacement(const std::string& normDvdPath, const Vanilla
         }
 
         uint32_t discP0Size = 0;
+        uint32_t discCnt = 0;
         uint32_t discE1 = 0;
         std::vector<uint8_t> discHdr;
         if (vanilla.size >= 0x420u && ReadFilePrefix(vanilla.hostPath, 0, 0x420u, discHdr)) {
             if (BigEndian::Read32(&discHdr[0x2C]) == 0x400u) {
                 discP0Size = BigEndian::Read32(&discHdr[0x24]);
+                discCnt = BigEndian::Read32(&discHdr[0x400]);
                 discE1 = BigEndian::Read32(&discHdr[0x404]);
             }
         }
 
-        // Fixed MEM1 buffer checks for player and weapon archives (part 0 is loaded into MEM1;
-        // part 1 type 4 is ARAM sound).
-        if (StartsWithIgnoreCase(normDvdPath, "/em/pl")) {
-            const uint32_t room = std::max(kWiiPlDataRoom, discP0Size);
-            if (modP0Size > room) {
-                reasonOut = "too large for the game's buffer (" + std::to_string(modP0Size) + " > " +
-                            std::to_string(room) + ")";
-                return false;
-            }
-        } else if (StartsWithIgnoreCase(normDvdPath, "/em/wep")) {
-            const uint32_t room = std::max(kWiiWepDataRoom, discP0Size);
-            if (modP0Size > room) {
-                reasonOut = "too large for the game's buffer (" + std::to_string(modP0Size) + " > " +
-                            std::to_string(room) + ")";
-                return false;
-            }
-        }
-
         // Embedded REL compatibility: static recompilation only has translated Wii REL homes, so a
-        // GameCube .drs (different module ID / bssSize in entry 1) would crash at OSLink/prolog.
+        // GameCube .drs (different module ID / bssSize in entry 1) is converted by keeping the Wii
+        // disc's entry 1 (REL) and part 1 (ARAM sound) and taking the mod's models/textures.
         if (discE1 != 0 && static_cast<uint64_t>(0x400u) + discE1 + 0x24u <= vanilla.size) {
             std::vector<uint8_t> discRel;
             if (ReadFilePrefix(vanilla.hostPath, 0x400ull + discE1, 0x24u, discRel)) {
@@ -1085,12 +1372,33 @@ static bool ValidateModReplacement(const std::string& normDvdPath, const Vanilla
                     const uint32_t modRelId = BigEndian::Read32(&modRel[0x00]);
                     const uint32_t modRelBss = BigEndian::Read32(&modRel[0x20]);
                     if (modRelId != discRelId || modRelBss != discRelBss) {
-                        reasonOut = "not a disc-format archive (embedded REL id " + std::to_string(modRelId) +
-                                    ", disc expects " + std::to_string(discRelId) + ")";
-                        return false;
+                        if (ModsConvertDisabledByEnv()) {
+                            reasonOut = "not a disc-format archive (embedded REL id " + std::to_string(modRelId) +
+                                        ", disc expects " + std::to_string(discRelId) + ")";
+                            return false;
+                        }
+                        fs::path convPath;
+                        uint32_t convSize = 0;
+                        bool convCached = false;
+                        if (!TryConvertGcDrsToWii(normDvdPath, packName, overlayRoot, vanilla, modPath, modSize,
+                                                  modCnt, discCnt, discP0Size, convPath, convSize, convCached,
+                                                  reasonOut)) {
+                            return false;
+                        }
+                        resultOut.hostPath = std::move(convPath);
+                        resultOut.size = convSize;
+                        resultOut.converted = true;
+                        resultOut.cached = convCached;
+                        return true;
                     }
                 }
             }
+        }
+
+        // Fixed MEM1 buffer checks for native Wii player and weapon archives (part 0 is loaded into MEM1;
+        // part 1 type 4 is ARAM sound).
+        if (!CheckModBufferSize(normDvdPath, modP0Size, discP0Size, reasonOut)) {
+            return false;
         }
     } else if (EndsWithIgnoreCase(normDvdPath, ".rel")) {
         std::vector<uint8_t> discRel, modRel;
@@ -1158,19 +1466,31 @@ static void ScanModOverlayPack(const fs::path& overlayRoot,
         }
 
         const uint32_t modSize = static_cast<uint32_t>(size64);
+        ModReplacementResult res;
         std::string rejectReason;
-        if (!ValidateModReplacement(normPath, vit->second, hostPath, modSize, rejectReason)) {
+        if (!ValidateModReplacement(normPath, packName, overlayRoot, vit->second, hostPath, modSize, res,
+                                    rejectReason)) {
             RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
                     packName.c_str(), vit->second.dvdPath.c_str(), rejectReason.c_str());
             report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
             continue;
         }
 
-        RegisterFileEntry(vit->second.dvdPath, hostPath, modSize);
+        RegisterFileEntry(vit->second.dvdPath, res.hostPath, res.size);
+        if (StartsWithIgnoreCase(normPath, "/em/pl") && DvdGetDrsPart0Size(vit->second.dvdPath) > kWiiPlDataRoom) {
+            g_hasOversizedPlayerMod = true;
+        }
         report.replacedPaths.insert(normPath);
-        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s replaces the disc's file (%u bytes, on the disc %u)\n",
-                packName.c_str(), vit->second.dvdPath.c_str(), modSize, vit->second.size);
-        report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath);
+        if (res.converted) {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s converted from GC/PC (%s%u bytes, on the disc %u)\n",
+                    packName.c_str(), vit->second.dvdPath.c_str(), res.cached ? "cached, " : "", res.size,
+                    vit->second.size);
+            report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath + "\tconverted");
+        } else {
+            RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s replaces the disc's file (%u bytes, on the disc %u)\n",
+                    packName.c_str(), vit->second.dvdPath.c_str(), res.size, vit->second.size);
+            report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath);
+        }
     }
 }
 
@@ -1194,19 +1514,30 @@ static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay,
             if (!ec) {
                 const std::string norm = NormalizePath(DvdFstContract::CanonicalizePath(mapping.discPath));
                 if (const auto vit = vanillaDisc.find(norm); vit != vanillaDisc.end()) {
+                    ModReplacementResult res;
                     std::string rejectReason;
-                    if (!ValidateModReplacement(norm, vit->second, mapping.hostPath, static_cast<uint32_t>(size),
-                                                rejectReason)) {
+                    if (!ValidateModReplacement(norm, packName, overlay.root, vit->second, mapping.hostPath,
+                                                static_cast<uint32_t>(size), res, rejectReason)) {
                         RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
                                 packName.c_str(), vit->second.dvdPath.c_str(), rejectReason.c_str());
                         report.loadedLines.push_back("skip\t" + packName + "\t" + vit->second.dvdPath + "\t" + rejectReason);
                         break;
                     }
-                    RegisterFileEntry(vit->second.dvdPath, mapping.hostPath, static_cast<uint32_t>(size));
+                    RegisterFileEntry(vit->second.dvdPath, res.hostPath, res.size);
+                    if (StartsWithIgnoreCase(norm, "/em/pl") && DvdGetDrsPart0Size(vit->second.dvdPath) > kWiiPlDataRoom) {
+                        g_hasOversizedPlayerMod = true;
+                    }
                     report.replacedPaths.insert(norm);
-                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s replaces the disc's file (%u bytes, on the disc %u)\n",
-                            packName.c_str(), vit->second.dvdPath.c_str(), static_cast<uint32_t>(size), vit->second.size);
-                    report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath);
+                    if (res.converted) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s converted from GC/PC (%s%u bytes, on the disc %u)\n",
+                                packName.c_str(), vit->second.dvdPath.c_str(), res.cached ? "cached, " : "", res.size,
+                                vit->second.size);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath + "\tconverted");
+                    } else {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s replaces the disc's file (%u bytes, on the disc %u)\n",
+                                packName.c_str(), vit->second.dvdPath.c_str(), res.size, vit->second.size);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + vit->second.dvdPath);
+                    }
                 } else {
                     RegisterFileEntry(mapping.discPath, mapping.hostPath, static_cast<uint32_t>(size));
                 }
@@ -1251,6 +1582,20 @@ bool DvdReadWholeFile(const std::string& dvdPath, std::vector<uint8_t>& out) {
     const DVDFileEntry& entry = g_fileEntries[it->second];
     DvdReadContract::HostReadFailure failure{};
     return entry.size != 0 && !entry.isDirectory && ReadHostFile(entry.hostPath, 0, entry.size, out, failure);
+}
+
+// Returns part 0 size of a resolved .drs entry (0 when missing or not a 0x400-header .drs).
+uint32_t DvdGetDrsPart0Size(const std::string& dvdPath) {
+    const auto it = g_pathToEntry.find(NormalizePath(DvdFstContract::CanonicalizePath(dvdPath)));
+    if (it == g_pathToEntry.end() || it->second < 0 || it->second >= static_cast<int32_t>(g_fileEntries.size())) {
+        return 0u;
+    }
+    const DVDFileEntry& entry = g_fileEntries[it->second];
+    if (entry.isDirectory || entry.size < 0x420u) return 0u;
+    std::vector<uint8_t> hdr;
+    if (!ReadFilePrefix(entry.hostPath, 0, 0x30u, hdr)) return 0u;
+    if (BigEndian::Read32(&hdr[0x2C]) != 0x400u) return 0u;
+    return BigEndian::Read32(&hdr[0x24]);
 }
 
 // DVDConvertPathToEntrynum (0x80182E54, called by DVDOpen 0x801831C4) runs translated; this wrapper only

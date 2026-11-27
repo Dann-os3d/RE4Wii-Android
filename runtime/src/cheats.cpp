@@ -10,6 +10,7 @@
 #include "netplay_session.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "system_bridge.h"
 
 #include <algorithm>
 #include <array>
@@ -1606,6 +1607,139 @@ int g_newGameArmWho = 0;
 uint16_t g_newGameArmItem = 0;
 } // namespace
 
+bool DvdBigPlayerModsEnabled();                      // hle/storage/dvd.cpp
+bool DvdHasOversizedPlayerMod();                     // hle/storage/dvd.cpp
+uint32_t DvdGetDrsPart0Size(const std::string& dvdPath);  // hle/storage/dvd.cpp
+extern "C" void func_8009525C(CpuContext* ctx);      // DvdReadN
+extern "C" void func_80072648(CpuContext* ctx);      // cPlayer::cPlayer
+extern "C" void func_80108948(CpuContext* ctx);      // PrimBuffInit
+
+namespace {
+constexpr uint32_t kWiiPlDataAddr = 0x804F0000u;
+constexpr uint32_t kWiiPlDataRoom = 0x144000u;
+constexpr uint32_t kPlayerGlobalPtr = 0x8043DEA0u;   // pPL (r13 - 0x6B80)
+constexpr uint32_t kPlayerSubArcOffset = 0x37Cu;     // cEm::subArc on Wii (func_80072648 stores 0x804F0000 here)
+constexpr uint32_t kPlayerSubArc2Offset = 0x380u;    // cEm::subArc2 on Wii
+constexpr uint32_t kMem2ArenaLoAddr = 0x8043D894u;   // __OSMEM2ArenaLo (r13 - 29068)
+constexpr uint32_t kMem2ArenaHiAddr = 0x8043E47Cu;   // __OSMEM2ArenaHi (r13 - 26020)
+
+void LogMem2ArenaIfTracing(const char* tag) {
+    static const bool s_trace = [] {
+        const char* v = std::getenv("RE4_MEM2_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!s_trace) return;
+    uint32_t lo = 0, hi = 0, pG = 0, arc = 0, pPL = 0, subArc = 0, roomWord = 0;
+    Memory::TryRead32(kMem2ArenaLoAddr, lo);
+    Memory::TryRead32(kMem2ArenaHiAddr, hi);
+    if (Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG)) {
+        Memory::TryRead32(pG + 0x50u, arc);
+        Memory::TryRead32(pG + 0x4FACu, roomWord);
+    }
+    if (Memory::TryRead32(kPlayerGlobalPtr, pPL) && Cheats::GuestPointer(pPL)) {
+        Memory::TryRead32(pPL + kPlayerSubArcOffset, subArc);
+    }
+    RT_LOGF(RT_TAG_OS, "mem2-trace [%s]: room=%03X arena=0x%08X..0x%08X (used=%.2f MiB, free=%.2f MiB) pPlayer=0x%08X subArc=0x%08X\n",
+            tag, (roomWord >> 16) & 0xFFFFu, lo, hi,
+            lo >= 0x90000000u ? static_cast<double>(lo - 0x90000000u) / (1024.0 * 1024.0) : 0.0,
+            hi >= lo ? static_cast<double>(hi - lo) / (1024.0 * 1024.0) : 0.0, arc, subArc);
+}
+
+// Keep cPlayer::subArc (+0x37C) and subArc2 (+0x380) pointed at pG->pPlayer (+0x50) whenever the
+// player archive moves between 0x804F0000 (disc-size) and kBigPlayerAddr (oversized player mod).
+void SyncPlayerSubArcToGlobal() {
+    uint32_t pG = 0, arc = 0, pPL = 0;
+    if (!Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
+        !Memory::TryRead32(pG + 0x50u, arc) || !Cheats::GuestPointer(arc) ||
+        !Memory::TryRead32(kPlayerGlobalPtr, pPL) || !Cheats::GuestPointer(pPL)) {
+        return;
+    }
+    uint32_t cur = 0;
+    if (Memory::TryRead32(pPL + kPlayerSubArcOffset, cur) &&
+        (cur == kWiiPlDataAddr || cur == kBigPlayerAddr) && cur != arc) {
+        Memory::TryWrite32(pPL + kPlayerSubArcOffset, arc);
+    }
+    uint32_t cur2 = 0;
+    if (Memory::TryRead32(pPL + kPlayerSubArc2Offset, cur2) &&
+        (cur2 == kWiiPlDataAddr || cur2 == kBigPlayerAddr) && cur2 != arc) {
+        Memory::TryWrite32(pPL + kPlayerSubArc2Offset, arc);
+    }
+}
+} // namespace
+
+// Redirect ReadPlayerData's (0x80141160 -> lr 0x80141328) DvdReadN into the 16 MiB MEM2 slot at
+// kBigPlayerAddr ONLY when the resolved player .drs part 0 exceeds the Wii's fixed 0x144000 buffer.
+// Disc-size player archives stay at 0x804F0000 unchanged.
+extern "C" void BigPlayer_DvdReadN_8009525C(CpuContext* ctx) {
+    if (ctx->lr == 0x80141328u && ctx->gpr[4] == kWiiPlDataAddr && DvdBigPlayerModsEnabled()) {
+        const uint32_t pathPtr = ctx->gpr[3];
+        std::string path;
+        for (uint32_t i = 0; i < 128u; ++i) {
+            if (!Memory::Contains(pathPtr + i)) break;
+            const uint8_t ch = Memory::Read8(pathPtr + i);
+            if (ch == 0u) break;
+            path.push_back(static_cast<char>(ch));
+        }
+        if (!path.empty()) {
+            const uint32_t part0Size = DvdGetDrsPart0Size(path[0] == '/' ? path : "/" + path);
+            if (part0Size > kWiiPlDataRoom && part0Size <= kBigPlayerSize) {
+                ctx->gpr[4] = kBigPlayerAddr;
+                uint32_t pG = 0;
+                if (Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG)) {
+                    Memory::TryWrite32(pG + 0x50u, kBigPlayerAddr);
+                }
+                RT_LOGF(RT_TAG_DVD, "DVD: player data of %u bytes (fixed place %u), read to 0x%08X (the mods' place)\n",
+                        part0Size, kWiiPlDataRoom, kBigPlayerAddr);
+                func_8009525C(ctx);
+                // ReadPlayerData reloads r31 from ctx->gpr[31] after DvdReadN and uses it for any
+                // embedded REL header / PlModule.pData (non-Leon characters).
+                ctx->gpr[31] = kBigPlayerAddr;
+                return;
+            }
+        }
+    }
+    func_8009525C(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8009525C, BigPlayer_DvdReadN_8009525C, "BigPlayer_DvdReadN_8009525C");
+
+// cPlayer::cPlayer() (0x80072648) hardcodes pPL->subArc (+0x37C) = 0x804F0000; sync it to pG->pPlayer.
+extern "C" void BigPlayer_CPlayerCtor_80072648(CpuContext* ctx) {
+    func_80072648(ctx);
+    SyncPlayerSubArcToGlobal();
+    LogMem2ArenaIfTracing("cPlayer::cPlayer");
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80072648, BigPlayer_CPlayerCtor_80072648, "BigPlayer_CPlayerCtor_80072648");
+
+// High-poly player mods (e.g. 5-7 MiB Leon Remake models with ~60k-80k skinned vertices/normals) exceed
+// the vanilla PrimBuff (~100-256 KiB per double-buffer half in rooms, 128 KiB in the Attache Case), causing
+// GetPrimBuff (0x80167BB8) to overflow and commonScreenMatSub (0x80162E28) to drop Leon's body completely.
+// When an oversized player mod is active, bump pG->PrimBuffSize (pG + 0x4F1C) before PrimBuffInit
+// (0x80108948) so it allocates a larger double-buffered PrimBuff (1.5 MiB/half = 3 MiB, automatically
+// halved by 0x80108948's own fallback loop if a heavy room has less MEM1 heap 0 free).
+namespace {
+constexpr uint32_t kPrimBuffSizeOffset = 20252u;   // pG + 0x4F1C
+constexpr uint32_t kPrimBuffBaseOffset = 20248u;   // pG + 0x4F18
+constexpr uint32_t kBigPrimBuffHalf = 0x00180000u; // 1.5 MiB per half (3 MiB double-buffered)
+} // namespace
+
+extern "C" void BigPlayer_PrimBuffInit_80108948(CpuContext* ctx) {
+    uint32_t pG = 0;
+    uint32_t origSz = 0;
+    bool raised = false;
+    if (DvdHasOversizedPlayerMod() && Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+        Memory::TryRead32(pG + kPrimBuffSizeOffset, origSz) && origSz < kBigPrimBuffHalf) {
+        Memory::Write32(pG + kPrimBuffSizeOffset, kBigPrimBuffHalf);
+        raised = true;
+    }
+    func_80108948(ctx);
+    if (raised) {
+        const uint32_t gotSz = Memory::Read32(pG + kPrimBuffSizeOffset);
+        const uint32_t base = Memory::Read32(pG + kPrimBuffBaseOffset);
+        RT_LOGF(RT_TAG_DVD, "DVD: PrimBuff raised from %u to %u bytes/half at 0x%08X\n", origSz, gotSz, base);
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80108948, BigPlayer_PrimBuffInit_80108948, "BigPlayer_PrimBuffInit_80108948");
+
 extern "C" void PlayAs_ReadPlayerData_80141160(CpuContext* ctx) {
     uint32_t pG = 0, sys = 0, word = 0;
     // Always run in Leon's story even when cheats are off (Speedrun Mode / Netplay): activeWant becomes 0
@@ -1654,7 +1788,20 @@ extern "C" void PlayAs_ReadPlayerData_80141160(CpuContext* ctx) {
                     roomWord);
         }
     }
+#if !defined(__ANDROID__)
+    if (const char* tc = std::getenv("RE4_TEST_COSTUME"); tc != nullptr && *tc != '\0' && ctx->gpr[3] == 0u) {
+        const uint32_t c = static_cast<uint32_t>(std::strtoul(tc, nullptr, 0)) & 0xFFu;
+        ctx->gpr[4] = c;
+        uint32_t pG2 = 0, w2 = 0;
+        if (Memory::TryRead32(Cheats::kPGAddress, pG2) && Cheats::GuestPointer(pG2) &&
+            Memory::TryRead32(pG2 + Cheats::kPlTypeOffset, w2)) {
+            Memory::TryWrite32(pG2 + Cheats::kPlTypeOffset, (w2 & 0xFF00FFFFu) | (c << 16));
+        }
+    }
+#endif
     func_80141160(ctx);
+    SyncPlayerSubArcToGlobal();
+    LogMem2ArenaIfTracing("ReadPlayerData");
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80141160, PlayAs_ReadPlayerData_80141160, "PlayAs_ReadPlayerData_80141160");
 

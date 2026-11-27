@@ -104,6 +104,7 @@ final class ModPacks {
     /** What the runtime matched or left out per pack, from Mods/Loaded.txt (dvd.cpp). */
     static final class Used {
         int matched;
+        int converted;
         int leftOut;
         String skipSample;
         String skipReason;
@@ -152,6 +153,9 @@ final class ModPacks {
                 final Used u = out.computeIfAbsent(parts[1], k -> new Used());
                 if ("ok".equals(parts[0])) {
                     ++u.matched;
+                    if (parts.length >= 4 && "converted".equals(parts[3])) {
+                        ++u.converted;
+                    }
                 } else if ("skip".equals(parts[0])) {
                     ++u.leftOut;
                     if (u.skipSample == null) {

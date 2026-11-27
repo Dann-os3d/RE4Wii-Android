@@ -800,8 +800,11 @@ final class SettingsMenu {
         }
         final ModPacks.Used u = modUsed.get(pack.name);
         if (u != null && (u.matched > 0 || u.leftOut > 0)) {
+            final String convNote = u.converted > 0
+                    ? String.format(java.util.Locale.ROOT, Tr.t(" (%d converted from GC/PC)"), u.converted)
+                    : "";
             sheet.paragraph(String.format(java.util.Locale.ROOT,
-                    Tr.t("Last start: %d files matched the disc, %d left out."), u.matched, u.leftOut));
+                    Tr.t("Last start: %d files matched the disc, %d left out."), u.matched, u.leftOut) + convNote);
             if (u.skipSample != null) {
                 sheet.paragraph(Tr.t("Example left out: ") + u.skipSample
                         + (u.skipReason != null && !u.skipReason.isEmpty() ? " (" + u.skipReason + ")" : ""));

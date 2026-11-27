@@ -74,6 +74,11 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
 // flag to override it.
 inline constexpr uint32_t kDefaultEntryAddress = 0x8000403Cu;
 
+// 16 MiB MEM2 slot reserved below the REL homes (0x96000000) for oversized player .drs
+// archives (e.g. Leon Remake mods at 5.5-7.1 MB > Wii's fixed 1.27 MiB PL_DATA at 0x804F0000).
+inline constexpr uint32_t kBigPlayerAddr = 0x95000000u;
+inline constexpr uint32_t kBigPlayerSize = 0x01000000u;
+
 class SystemBridge {
 public:
     static void Initialize();
