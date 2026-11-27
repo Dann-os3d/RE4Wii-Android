@@ -302,12 +302,17 @@ u64 PartitionDataOffset(const u8* header) { return static_cast<u64>(Be32(header 
 
 class IsoImage final : public Image {
 public:
-    // `cached` block runs of kRunBlocks (256 KiB) each.
-    IsoImage(const ReadAt& read, size_t cached) : read_(read), runs_(cached) {}
+    // `cached` block runs of kRunBlocks (256 KiB) each. `hashed` / `encrypted`: disc header bytes
+    // 0x60 / 0x61 are 0 (a retail dump). Custom ISOs built by Wiimm's tools often clear both: the
+    // partition's data is then plain and contiguous, with no 0x400 hash area in front of each block.
+    IsoImage(const ReadAt& read, size_t cached, bool hashed, bool encrypted)
+        : read_(read), runs_(cached), hashed_(hashed), encrypted_(encrypted) {}
 
     void ReadRaw(u64 offset, u8* out, size_t size) override { ReadExact(read_, offset, out, size); }
 
     void SelectPartition(u64 partition, const u8* header) override {
+        dataStart_ = partition + PartitionDataOffset(header);
+        if (!encrypted_) return;
         // The ticket's title key, under the Wii's retail common key; the disc's ID check has already
         // ruled out everything that isn't this retail game.
         static constexpr u8 kCommonKey[16] = {0xEB, 0xE4, 0x2A, 0x22, 0x5E, 0x85, 0x93, 0xE4,
@@ -317,10 +322,13 @@ public:
         u8 titleKey[16];
         Aes128(kCommonKey).DecryptCbc(iv, header + 0x1BF, titleKey, 16);
         aes_ = std::make_unique<Aes128>(titleKey);
-        dataStart_ = partition + PartitionDataOffset(header);
     }
 
     void ReadData(u64 offset, u8* out, size_t size) override {
+        if (!hashed_) {
+            ReadExact(read_, dataStart_ + offset, out, size);
+            return;
+        }
         while (size != 0) {
             const u64 block = offset / kBlockData;
             const u8* run = LoadRun(block / kRunBlocks);
@@ -344,7 +352,7 @@ private:
         std::vector<u8>& run = runs_.Reuse();
         run.resize(kRunBlocks * kBlockTotal);
         ReadExact(read_, dataStart_ + index * kRunBlocks * kBlockTotal, run.data(), run.size());
-        for (u64 b = 0; b < kRunBlocks; ++b) {
+        for (u64 b = 0; encrypted_ && b < kRunBlocks; ++b) {
             u8* block = run.data() + b * kBlockTotal;
             // Each block's data is chained from an IV kept in its still-encrypted hash area.
             aes_->DecryptCbc(block + 0x3D0, block + kBlockHeader, block + kBlockHeader, kBlockData);
@@ -356,6 +364,8 @@ private:
     std::unique_ptr<Aes128> aes_;
     u64 dataStart_ = 0;
     PieceCache runs_;
+    bool hashed_;
+    bool encrypted_;
 };
 
 // The generator of the disc's padding, which RVZ stores as a seed instead of the data.
@@ -634,13 +644,15 @@ private:
 
 // `cacheBytes`: how much decoded data to keep (one piece at least).
 std::unique_ptr<Image> OpenImage(const ReadAt& read, u64 cacheBytes = 0) {
-    u8 start[0x20];
+    u8 start[0x62];
     ReadExact(read, 0, start, sizeof(start));
     if (std::memcmp(start, "RVZ\x01", 4) == 0) return std::make_unique<RvzImage>(read, cacheBytes);
     if (std::memcmp(start, "WIA\x01", 4) == 0 || std::memcmp(start, "WBFS", 4) == 0) {
         Fail("This app reads ISO and RVZ files. In Dolphin, convert the game to ISO or RVZ, then choose it again.");
     }
-    if (Be32(start + 0x18) == kWiiMagic) return std::make_unique<IsoImage>(read, static_cast<size_t>(cacheBytes >> 18));
+    if (Be32(start + 0x18) == kWiiMagic) {
+        return std::make_unique<IsoImage>(read, static_cast<size_t>(cacheBytes >> 18), start[0x60] == 0, start[0x61] == 0);
+    }
     if (Be32(start + 0x1C) == kGameCubeMagic) Fail("That disc image isn't a Wii game.");
     Fail("That file isn't a Wii disc image. Choose an ISO or RVZ of the game.");
 }
