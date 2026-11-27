@@ -162,7 +162,7 @@ final class CrashReport {
             }
             if (newest == null || newest.getTimestamp() <= seen) return null;
             prefs.edit().putLong(KEY_LAST, newest.getTimestamp()).apply();
-            if (!abnormal(newest.getReason())) return null;
+            if (!abnormal(newest.getReason()) || swipedAway(newest)) return null;
             if (newest.getReason() == ApplicationExitInfo.REASON_SIGNALED
                     && wasEndedOnPurpose(context, newest.getPid())) return null;
 
@@ -343,6 +343,18 @@ final class CrashReport {
             default:
                 return true;
         }
+    }
+
+    /**
+     * Some skins record a swipe from Recents as REASON_OTHER instead of USER_REQUESTED: Infinix XOS
+     * (Android 16) writes "[Swipe-up clean] manual_swipUpClean" (tester log, 2026-11-27).
+     */
+    private static boolean swipedAway(ApplicationExitInfo exit) {
+        if (exit.getReason() != ApplicationExitInfo.REASON_OTHER) return false;
+        final String d = exit.getDescription();
+        if (d == null) return false;
+        final String s = d.toLowerCase(java.util.Locale.ROOT);
+        return s.contains("swip") || s.contains("clean") || s.contains("remove task");
     }
 
     private static String reasonName(int reason) {
