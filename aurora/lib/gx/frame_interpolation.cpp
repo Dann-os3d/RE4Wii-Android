@@ -15,15 +15,19 @@
 #include <bit>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
 #include <vector>
 
 namespace aurora::gx {
@@ -181,6 +185,31 @@ struct FrameTransformEntry {
   // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
   Mat3x4<float> predictedPosition{};
   bool hasPrediction = false;
+  // OT owner tags (after CubeEvil4 patch 0137-ot-owner-tags.patch, GPL-3.0) and Step 1 diagnostics.
+  uint32_t ownerObj = 0;
+  uint32_t ownerFunc = 0;
+  uint32_t ownerTableKind = 0xFFu;
+  uint32_t ownerLife = 0xFFFFFFFFu;
+  uint32_t ownerOrdinal = 0;
+  uint64_t diagPosAddr = 0;
+  uint64_t diagVtxHash = 0;
+  uint8_t diagKind = 0;
+  // CPU-skinned vertex blending metadata (after CubeEvil4 gx_core.cpp BlendDraw, GPL-3.0).
+  uint32_t drawPassIndex = UINT32_MAX;
+  uint32_t drawCmdIndex = UINT32_MAX;
+  uint32_t vertArenaOffset = 0;
+  uint32_t vertArenaBytes = 0;
+  uint32_t vertStride = 0;
+  uint8_t posOffset = 0xFFu;
+  uint8_t nrmOffset = 0xFFu;
+  uint8_t nrmCount = 0;
+  bool vertMoved = false;
+  uint64_t vertSampleHash = 0;
+  // Vertex-pulling indexed array snapshots (g_vertexLoader == false: D3D12, Vulkan, Adreno/Mali).
+  uint32_t pullPosIdx = UINT32_MAX;
+  uint32_t pullNrmIdx = UINT32_MAX;
+  std::array<uint32_t, MaxInterpolatedFrames> blendedPosStorageOffset{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  std::array<uint32_t, MaxInterpolatedFrames> blendedNrmStorageOffset{UINT32_MAX, UINT32_MAX, UINT32_MAX};
 };
 
 struct Quaternion {
@@ -195,6 +224,7 @@ struct PendingUniformInterpolation {
   const uint8_t* sourceUniformData = nullptr;
   uint8_t* uniformData = nullptr;
   size_t uniformSize = 0;
+  size_t vaRangesOffset = 32;
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
@@ -231,6 +261,69 @@ TransformIndexMap s_previousTransformIndices;
 TransformIndexMap s_currentTransformIndices;
 TransformIndexMap s_previousStableTransformIndices;
 TransformIndexMap s_currentStableTransformIndices;
+// Owner-grouped indices (keyed by ownerObj/ownerFunc/table/viewport) for OT-tagged pairing.
+TransformIndexMap s_previousOwnerGroups;
+TransformIndexMap s_currentOwnerGroups;
+// Per-frame cached decoded vertex / indexed-array arenas for CPU-skinned vertex blending.
+struct PullArrayRecord {
+  uint32_t arenaOffset = 0;
+  uint32_t byteSize = 0;
+  uint8_t stride = 0;
+  uint8_t frac = 0;
+  GXCompType compType = GX_F32;
+  GXCompCnt compCnt = GX_POS_XYZ;
+  bool le = false;
+  bool isNormal = false;
+  uint64_t sampleHash = 0;
+};
+std::vector<uint8_t> s_previousVertArena;
+std::vector<uint8_t> s_currentVertArena;
+std::vector<PullArrayRecord> s_previousPullArrays;
+std::vector<PullArrayRecord> s_currentPullArrays;
+absl::flat_hash_map<uint64_t, uint32_t> s_currentPullArrayDedup;
+// Auto-detected (ownerObj, ownerFunc, ownerTable, ownerOrdinal) draws whose vertices changed across
+// frames (e.g. specific animated MapObj props/cutscene meshes, without pulling static stage chunks).
+absl::flat_hash_set<uint64_t> s_dynamicVertOwners;
+
+static uint64_t dynamic_vert_draw_key(const FrameTransformEntry& e) noexcept {
+  if (e.ownerObj == 0) return 0;
+  const uint64_t a = (static_cast<uint64_t>(e.ownerObj) << 32) | e.ownerFunc;
+  const uint64_t b = (static_cast<uint64_t>(e.ownerTableKind & 0xFFu) << 32) | e.ownerOrdinal;
+  return xxh3_hash(b, a);
+}
+
+bool owners_enabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("RE4_60FPS_OWNERS");
+    return v == nullptr || v[0] != '0';
+  }();
+  return on;
+}
+
+bool skin_blend_enabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("RE4_60FPS_SKIN_BLEND");
+    return v == nullptr || v[0] != '0';
+  }();
+  return on;
+}
+
+bool lite_fix_enabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("RE4_LITE_FIX");
+    return v == nullptr || v[0] != '0';
+  }();
+  return on;
+}
+
+HashType owner_group_key(uint32_t ownerObj, uint32_t ownerFunc, uint32_t ownerTableKind,
+                         HashType viewportIdentity) noexcept {
+  if (ownerObj == 0) return 0;
+  const uint64_t a = (static_cast<uint64_t>(ownerObj) << 32) | ownerFunc;
+  const uint64_t b = (static_cast<uint64_t>(ownerTableKind & 0xFFu) << 32) ^ static_cast<uint64_t>(viewportIdentity);
+  const HashType h = xxh3_hash(b, static_cast<HashType>(a));
+  return h != 0 ? h : 1u;
+}
 
 // Free list for the indexed-matrix snapshots; per-draw heap allocation was the
 // hottest cost in this path. Unused slots keep stale data, consumers mask first.
@@ -270,8 +363,13 @@ void retire_frame_transforms() noexcept {
                   });
   s_previousFrameTransforms.swap(s_currentFrameTransforms);
   s_previousBlendValues.swap(s_currentBlendValues);
+  s_previousVertArena.swap(s_currentVertArena);
+  s_previousPullArrays.swap(s_currentPullArrays);
   recycle_transform_entries(s_currentFrameTransforms);
   s_currentBlendValues.clear();
+  s_currentVertArena.clear();
+  s_currentPullArrays.clear();
+  s_currentPullArrayDedup.clear();
 }
 
 // clear() destroys every node, so empty the vectors in place and let a stable scene
@@ -345,7 +443,9 @@ constexpr float kMaximumTranslationPerFrame = 1500.0f;
 bool within_translation_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
   constexpr float kFarFraction = 0.25f;
   const float x = current.m0.w(), y = current.m1.w(), z = current.m2.w();
-  const float far = gfx::frame_gen_lite::enabled() ? 0.0f : (x * x + y * y + z * z) * (kFarFraction * kFarFraction);
+  const float far = (!lite_fix_enabled() && gfx::frame_gen_lite::enabled())
+                        ? 0.0f
+                        : (x * x + y * y + z * z) * (kFarFraction * kFarFraction);
   const float gate = std::max(kMaximumTranslationPerFrame * kMaximumTranslationPerFrame, far);
   const float dx = x - previous.m0.w(), dy = y - previous.m1.w(), dz = z - previous.m2.w();
   return dx * dx + dy * dy + dz * dz <= gate;
@@ -955,11 +1055,72 @@ static void blend_uniform_values(const FrameTransformEntry& current, const Frame
   }
 }
 
+bool frame_interpolation_diag_enabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("RE4_60FPS_DIAG");
+    return v != nullptr && v[0] == '1';
+  }();
+  return on;
+}
+
+namespace {
+constexpr size_t kDiagKinds = 7; // 0 Other, 1 Leon, 2 Enemy, 3 MapObj, 4 Effect, 5 Shadow, 6 HUD
+const char* kDiagKindNames[kDiagKinds] = {"Other", "Leon", "Enemy", "MapObj", "Effect", "Shadow", "HUD"};
+struct DiagKindFrame {
+  uint32_t persp = 0, ortho = 0, merged = 0, skipFx = 0;
+  uint32_t pairedOk = 0, pairedId = 0, failGate = 0, failQuat = 0, failDecomp = 0, failPal = 0;
+  uint32_t unpaired = 0, ownerCouldPair = 0, ownerTotal = 0, vtxChanged = 0, posAddrChanged = 0;
+  uint32_t skinBlended = 0;
+  uint32_t liteStill = 0, liteMoving = 0, liteUnpaired = 0, liteFixed = 0, liteOvlKept = 0;
+};
+DiagKindFrame s_diagFrame[kDiagKinds]{};
+DiagKindFrame s_diagWin[kDiagKinds]{};
+std::atomic<uint64_t> s_diagDroppedPipelines{0};
+uint64_t s_diagWinDroppedBase = 0;
+uint32_t s_diagWinFrames = 0;
+std::chrono::steady_clock::time_point s_diagWinStart{};
+std::chrono::steady_clock::time_point s_diagTopStart{};
+struct DiagHotKey {
+  uint8_t kind = 0, table = 0xFF, reason = 0; // 1=unpaired, 2=gate, 3=quat, 4=decomp, 5=pal, 6=vtxchg
+  uint32_t func = 0;
+  bool operator==(const DiagHotKey&) const = default;
+  template <typename H> friend H AbslHashValue(H h, const DiagHotKey& k) {
+    return H::combine(std::move(h), k.kind, k.table, k.reason, k.func);
+  }
+};
+absl::flat_hash_map<DiagHotKey, uint64_t> s_diagHot;
+uint64_t s_diagPendingPosAddr = 0;
+uint64_t s_diagPendingVtxHash = 0;
+} // namespace
+
+void diag_note_non_interp_draw(uint8_t kind, bool ortho, bool skippedEffect, bool merged) noexcept {
+  const uint8_t k = kind < kDiagKinds ? kind : 0u;
+  if (skippedEffect) ++s_diagFrame[k].skipFx;
+  else if (merged) ++s_diagFrame[k].merged;
+  else if (ortho) ++s_diagFrame[k].ortho;
+}
+
+void diag_note_dropped_pipeline() noexcept {
+  s_diagDroppedPipelines.fetch_add(1, std::memory_order_relaxed);
+}
+
+void diag_set_draw_vertex_info(uint64_t posArrayAddr, uint64_t vertexContentHash) noexcept {
+  s_diagPendingPosAddr = posArrayAddr;
+  s_diagPendingVtxHash = vertexContentHash;
+}
+
 void begin_frame_interpolation() noexcept {
+  g_gxState.drawOwner = {};
+  if (frame_interpolation_diag_enabled()) {
+    for (auto& k : s_diagFrame) k = {};
+  }
   const uint32_t targetFps = frame_interpolation_fps();
   if (targetFps != s_previousInterpolationFps) {
     recycle_transform_entries(s_previousFrameTransforms);
     s_previousBlendValues.clear();
+    s_previousVertArena.clear();
+    s_previousPullArrays.clear();
+    s_dynamicVertOwners.clear();
     s_previousInterpolationFps = targetFps;
   }
   // Latch the slot count for the frame starting here; see s_activeInterpolationSamples
@@ -972,17 +1133,29 @@ void begin_frame_interpolation() noexcept {
   // entries behind, whose matrix blocks go back to the pool here.
   recycle_transform_entries(s_currentFrameTransforms);
   s_currentBlendValues.clear();
+  s_currentVertArena.clear();
+  s_currentPullArrays.clear();
+  s_currentPullArrayDedup.clear();
   // Keep buckets, nodes and capacities across frames so a stable race scene does not
   // pay thousands of small allocations every frame.
   clear_index_map_keep_nodes(s_previousTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_previousStableTransformIndices, s_previousFrameTransforms.size());
+  clear_index_map_keep_nodes(s_previousOwnerGroups, s_previousFrameTransforms.size());
+  const bool useOwners = owners_enabled();
   for (size_t i = 0; i < s_previousFrameTransforms.size(); ++i) {
-    const auto& identity = s_previousFrameTransforms[i].identity;
+    const auto& entry = s_previousFrameTransforms[i];
+    const auto& identity = entry.identity;
     s_previousTransformIndices[identity.combined].push_back(i);
     s_previousStableTransformIndices[stable_identity(identity)].push_back(i);
+    if (useOwners && entry.ownerObj != 0) {
+      const HashType ok = owner_group_key(entry.ownerObj, entry.ownerFunc, entry.ownerTableKind,
+                                          entry.transform.viewportIdentity);
+      if (ok != 0) s_previousOwnerGroups[ok].push_back(i);
+    }
   }
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
+  clear_index_map_keep_nodes(s_currentOwnerGroups, s_previousFrameTransforms.size());
   s_pendingUniformInterpolations.clear();
   s_perspectiveCandidates = 0;
   s_perspectiveMatchable = 0;
@@ -1347,6 +1520,76 @@ void finalize_frame_interpolation() noexcept {
       }
     }
   };
+  // Pass 0: OT owner-tagged pairing (after CubeEvil4 patch 0137-ot-owner-tags.patch & gx_core.cpp, GPL-3.0).
+  // Pairs draws belonging to the same game object + callback + OT table across frames even when
+  // animated textures (m_Ptn_no) or CPU-skinned vertices change every frame.
+  if (owners_enabled() && !s_currentOwnerGroups.empty()) {
+    const auto ownerPairValid = [](const FrameTransformEntry& prevE, const FrameTransformEntry& curE) noexcept {
+      // cEsp slot recycle guard: same m_Id and non-decreasing m_Life_time.
+      if (curE.ownerLife != 0xFFFFFFFFu && prevE.ownerLife != 0xFFFFFFFFu) {
+        if ((curE.ownerLife >> 16) != (prevE.ownerLife >> 16) ||
+            (curE.ownerLife & 0xFFFFu) < (prevE.ownerLife & 0xFFFFu)) {
+          return false;
+        }
+      }
+      const bool prevIdx = static_cast<bool>(prevE.transform.indexedMatrices);
+      const bool curIdx = static_cast<bool>(curE.transform.indexedMatrices);
+      if (prevIdx != curIdx) return false;
+      if (!curIdx && !within_translation_gate(prevE.transform.position, curE.transform.position)) {
+        return false;
+      }
+      return true;
+    };
+    for (const auto& [ogKey, curList] : s_currentOwnerGroups) {
+      if (curList.empty()) continue;
+      const auto prevIt = s_previousOwnerGroups.find(ogKey);
+      if (prevIt == s_previousOwnerGroups.end() || prevIt->second.empty()) continue;
+      const auto& prevList = prevIt->second;
+      if (curList.size() == prevList.size()) {
+        for (size_t i = 0; i < curList.size(); ++i) {
+          const size_t ci = curList[i];
+          const size_t pi = prevList[i];
+          if (currentMatched[ci] || previousMatched[pi]) continue;
+          if (!ownerPairValid(s_previousFrameTransforms[pi], s_currentFrameTransforms[ci])) continue;
+          currentToPrevious[ci] = pi;
+          currentMatched[ci] = 1;
+          previousMatched[pi] = 1;
+        }
+      } else {
+        // Draw count changed (culling / weapon swap / LOD): match within this owner only,
+        // preferring exact combined identity, then stable material identity, then nearest within gate.
+        for (int pass = 0; pass < 3; ++pass) {
+          for (const size_t ci : curList) {
+            if (currentMatched[ci]) continue;
+            const auto& curE = s_currentFrameTransforms[ci];
+            const HashType curStable = pass == 1 ? stable_identity(curE.identity) : 0;
+            size_t bestPi = SIZE_MAX;
+            float bestDist = std::numeric_limits<float>::infinity();
+            for (const size_t pi : prevList) {
+              if (previousMatched[pi]) continue;
+              const auto& prevE = s_previousFrameTransforms[pi];
+              if (!ownerPairValid(prevE, curE)) continue;
+              if (pass == 0 && prevE.identity.combined != curE.identity.combined) continue;
+              if (pass == 1 && stable_identity(prevE.identity) != curStable) continue;
+              const float dist = curE.transform.indexedMatrices
+                                     ? std::fabs(static_cast<float>(curE.ownerOrdinal) - static_cast<float>(prevE.ownerOrdinal))
+                                     : snapshot_match_distance_squared(prevE, curE.transform);
+              if (std::isfinite(dist) && dist < bestDist) {
+                bestDist = dist;
+                bestPi = pi;
+              }
+            }
+            if (bestPi != SIZE_MAX) {
+              currentToPrevious[ci] = bestPi;
+              currentMatched[ci] = 1;
+              previousMatched[bestPi] = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
   matchGroups(s_currentTransformIndices, s_previousTransformIndices, false);
   matchGroups(s_currentStableTransformIndices, s_previousStableTransformIndices, true);
 
@@ -1401,6 +1644,440 @@ void finalize_frame_interpolation() noexcept {
       currentEntry.predictedPosition = extrapolate_transform(previousEntry.transform.position,
                                                              currentEntry.transform.position);
       currentEntry.hasPrediction = true;
+    }
+  }
+
+  // CPU-skinned vertex blending (after CubeEvil4 gx_core.cpp BlendDraw, GPL-3.0).
+  // RE4 skins Leon, Ashley, enemies, weapons, and animated cutscene/map props on the CPU every
+  // frame and submits them under rigid camera/bone matrices. Handles both vertex-input decoded
+  // vertices (PowerVR/GLES) and vertex-pulling indexed arrays in g_storage (D3D12/Vulkan/Adreno/Mali).
+  {
+    const bool doSkinBlend = skin_blend_enabled() && eligible && frame_interpolation_replay_safe();
+    const auto skinT0 = frame_interpolation_diag_enabled() ? std::chrono::steady_clock::now()
+                                                           : std::chrono::steady_clock::time_point{};
+    uint32_t diagPullPosUnique = 0, diagPullNrmUnique = 0;
+    uint64_t diagPullPosBytes = 0, diagPullNrmBytes = 0;
+    const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
+    constexpr float kMaxVertexDeltaSq = 1500.0f * 1500.0f;
+    static std::vector<uint8_t> s_blendVertScratch;
+    static absl::flat_hash_map<uint64_t, uint32_t> s_pullBlendCache;
+    s_pullBlendCache.clear();
+
+    const auto readComp = [](const uint8_t* p, GXCompType type, bool le) noexcept -> float {
+      switch (type) {
+      case GX_U8:
+        return static_cast<float>(p[0]);
+      case GX_S8:
+        return static_cast<float>(static_cast<int8_t>(p[0]));
+      case GX_U16: {
+        const uint16_t v = le ? static_cast<uint16_t>(p[0] | (p[1] << 8))
+                              : static_cast<uint16_t>((p[0] << 8) | p[1]);
+        return static_cast<float>(v);
+      }
+      case GX_S16: {
+        const uint16_t v = le ? static_cast<uint16_t>(p[0] | (p[1] << 8))
+                              : static_cast<uint16_t>((p[0] << 8) | p[1]);
+        return static_cast<float>(static_cast<int16_t>(v));
+      }
+      default: {
+        const uint32_t v = le ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24))
+                              : ((static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                                 (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]));
+        float f;
+        std::memcpy(&f, &v, 4);
+        return f;
+      }
+      }
+    };
+    const auto writeComp = [](uint8_t* p, GXCompType type, bool le, float val) noexcept {
+      switch (type) {
+      case GX_U8:
+        p[0] = static_cast<uint8_t>(std::clamp<long>(std::lround(val), 0l, 255l));
+        break;
+      case GX_S8:
+        p[0] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp<long>(std::lround(val), -128l, 127l)));
+        break;
+      case GX_U16: {
+        const uint16_t v = static_cast<uint16_t>(std::clamp<long>(std::lround(val), 0l, 65535l));
+        if (le) { p[0] = v & 0xFFu; p[1] = v >> 8; } else { p[0] = v >> 8; p[1] = v & 0xFFu; }
+        break;
+      }
+      case GX_S16: {
+        const uint16_t v = static_cast<uint16_t>(static_cast<int16_t>(std::clamp<long>(std::lround(val), -32768l, 32767l)));
+        if (le) { p[0] = v & 0xFFu; p[1] = v >> 8; } else { p[0] = v >> 8; p[1] = v & 0xFFu; }
+        break;
+      }
+      default: {
+        uint32_t v;
+        std::memcpy(&v, &val, 4);
+        if (le) {
+          p[0] = v & 0xFFu; p[1] = (v >> 8) & 0xFFu; p[2] = (v >> 16) & 0xFFu; p[3] = (v >> 24) & 0xFFu;
+        } else {
+          p[0] = (v >> 24) & 0xFFu; p[1] = (v >> 16) & 0xFFu; p[2] = (v >> 8) & 0xFFu; p[3] = v & 0xFFu;
+        }
+        break;
+      }
+      }
+    };
+    const auto compSizeOf = [](GXCompType type) noexcept -> uint32_t {
+      return (type == GX_U8 || type == GX_S8) ? 1u : (type == GX_U16 || type == GX_S16) ? 2u : 4u;
+    };
+    // Blends one indexed GX_VA_POS or GX_VA_NRM array and uploads to g_storage, memoized per
+    // (prevArrIdx, curArrIdx, sample) so draws sharing the same skeleton array blend only once.
+    constexpr uint32_t kPullCacheSkip = UINT32_MAX - 1u;
+    const auto blendPullArray = [&](uint32_t prevArrIdx, uint32_t curArrIdx, uint32_t sample,
+                                    float weight) -> uint32_t {
+      if (prevArrIdx >= s_previousPullArrays.size() || curArrIdx >= s_currentPullArrays.size()) {
+        return UINT32_MAX;
+      }
+      const uint64_t cacheKey = (static_cast<uint64_t>(prevArrIdx) << 32) |
+                                (static_cast<uint64_t>(curArrIdx) << 2) | (sample & 3u);
+      if (const auto it = s_pullBlendCache.find(cacheKey); it != s_pullBlendCache.end()) {
+        return it->second == kPullCacheSkip ? UINT32_MAX : it->second;
+      }
+      const auto& pr = s_previousPullArrays[prevArrIdx];
+      const auto& cr = s_currentPullArrays[curArrIdx];
+      if (pr.byteSize == 0 || cr.byteSize == 0 || pr.stride == 0 || pr.stride != cr.stride ||
+          pr.compType != cr.compType || pr.compCnt != cr.compCnt || pr.frac != cr.frac ||
+          pr.le != cr.le || pr.isNormal != cr.isNormal ||
+          static_cast<size_t>(pr.arenaOffset) + pr.byteSize > s_previousVertArena.size() ||
+          static_cast<size_t>(cr.arenaOffset) + cr.byteSize > s_currentVertArena.size()) {
+        s_pullBlendCache.emplace(cacheKey, kPullCacheSkip);
+        return UINT32_MAX;
+      }
+      const uint8_t* prevBase = s_previousVertArena.data() + pr.arenaOffset;
+      const uint8_t* curBase = s_currentVertArena.data() + cr.arenaOffset;
+      const uint32_t uploadBytes = cr.byteSize;
+      const uint32_t blendBytes = std::min(pr.byteSize, cr.byteSize);
+      if (pr.byteSize == cr.byteSize && pr.sampleHash == cr.sampleHash &&
+          std::memcmp(prevBase, curBase, blendBytes) == 0) {
+        s_pullBlendCache.emplace(cacheKey, kPullCacheSkip);
+        return UINT32_MAX;
+      }
+      const uint32_t cs = compSizeOf(cr.compType);
+      const uint32_t stride = cr.stride;
+      const uint32_t elemCount = blendBytes / stride;
+      if (elemCount == 0) {
+        s_pullBlendCache.emplace(cacheKey, kPullCacheSkip);
+        return UINT32_MAX;
+      }
+      if (s_blendVertScratch.size() < uploadBytes) {
+        s_blendVertScratch.resize(uploadBytes);
+      }
+      std::memcpy(s_blendVertScratch.data(), curBase, uploadBytes);
+      bool ok = true;
+      bool moved = false;
+      if (!cr.isNormal) {
+        const uint32_t n = cr.compCnt == GX_POS_XY ? 2u : 3u;
+        if (n * cs > stride) {
+          s_pullBlendCache.emplace(cacheKey, kPullCacheSkip);
+          return UINT32_MAX;
+        }
+        const float scale = cr.compType == GX_F32 ? 1.0f : std::ldexp(1.0f, -static_cast<int>(cr.frac));
+        if (cr.compType == GX_S16 && !cr.le && n == 3u && weight == 0.5f) {
+          // Hot path for RE4 Wii big-endian S16 positions at 60 FPS (weight 0.5): pure integer math.
+          const double maxUnits = scale > 0.0f ? (1500.0 / static_cast<double>(scale)) : 1e9;
+          const int64_t maxD2 = maxUnits >= 65536.0 ? (int64_t{1} << 40)
+                                                    : static_cast<int64_t>(maxUnits * maxUnits);
+          uint8_t* outBase = s_blendVertScratch.data();
+          for (uint32_t e = 0; e < elemCount; ++e) {
+            const size_t eo = static_cast<size_t>(e) * stride;
+            const uint8_t* p0p = prevBase + eo;
+            const uint8_t* p1p = curBase + eo;
+            const int32_t x0 = static_cast<int16_t>((p0p[0] << 8) | p0p[1]);
+            const int32_t y0 = static_cast<int16_t>((p0p[2] << 8) | p0p[3]);
+            const int32_t z0 = static_cast<int16_t>((p0p[4] << 8) | p0p[5]);
+            const int32_t x1 = static_cast<int16_t>((p1p[0] << 8) | p1p[1]);
+            const int32_t y1 = static_cast<int16_t>((p1p[2] << 8) | p1p[3]);
+            const int32_t z1 = static_cast<int16_t>((p1p[4] << 8) | p1p[5]);
+            const int32_t dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+            if ((dx | dy | dz) == 0) continue;
+            const int64_t d2 = static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy +
+                               static_cast<int64_t>(dz) * dz;
+            if (d2 > maxD2) {
+              ok = false;
+              break;
+            }
+            moved = true;
+            const uint16_t mx = static_cast<uint16_t>(static_cast<int16_t>((x0 + x1) >> 1));
+            const uint16_t my = static_cast<uint16_t>(static_cast<int16_t>((y0 + y1) >> 1));
+            const uint16_t mz = static_cast<uint16_t>(static_cast<int16_t>((z0 + z1) >> 1));
+            uint8_t* op = outBase + eo;
+            op[0] = mx >> 8; op[1] = mx & 0xFFu;
+            op[2] = my >> 8; op[3] = my & 0xFFu;
+            op[4] = mz >> 8; op[5] = mz & 0xFFu;
+          }
+        } else if (cr.compType == GX_F32 && !cr.le && n == 3u) {
+          // Hot path for RE4 Wii big-endian F32 CPU-skinned positions (commonScreenMatSub).
+          uint8_t* outBase = s_blendVertScratch.data();
+          for (uint32_t e = 0; e < elemCount; ++e) {
+            const size_t eo = static_cast<size_t>(e) * stride;
+            const uint8_t* p0p = prevBase + eo;
+            const uint8_t* p1p = curBase + eo;
+            uint32_t u0[3], u1[3];
+            std::memcpy(u0, p0p, 12);
+            std::memcpy(u1, p1p, 12);
+            if (u0[0] == u1[0] && u0[1] == u1[1] && u0[2] == u1[2]) continue;
+            for (int c = 0; c < 3; ++c) {
+              u0[c] = __builtin_bswap32(u0[c]);
+              u1[c] = __builtin_bswap32(u1[c]);
+            }
+            float p0[3], p1[3];
+            std::memcpy(p0, u0, 12);
+            std::memcpy(p1, u1, 12);
+            const float dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(d2) || d2 > kMaxVertexDeltaSq) {
+              ok = false;
+              break;
+            }
+            if (d2 > 1.0e-4f) moved = true;
+            const float outF[3] = {p0[0] + dx * weight, p0[1] + dy * weight, p0[2] + dz * weight};
+            uint32_t outU[3];
+            std::memcpy(outU, outF, 12);
+            for (int c = 0; c < 3; ++c) outU[c] = __builtin_bswap32(outU[c]);
+            std::memcpy(outBase + eo, outU, 12);
+          }
+        } else {
+          for (uint32_t e = 0; e < elemCount; ++e) {
+            const size_t eo = static_cast<size_t>(e) * stride;
+            float p0[3]{}, p1[3]{};
+            for (uint32_t c = 0; c < n; ++c) {
+              p0[c] = readComp(prevBase + eo + c * cs, cr.compType, cr.le);
+              p1[c] = readComp(curBase + eo + c * cs, cr.compType, cr.le);
+            }
+            const float dx = p1[0] - p0[0];
+            const float dy = p1[1] - p0[1];
+            const float dz = n == 3u ? (p1[2] - p0[2]) : 0.0f;
+            const float sdx = dx * scale, sdy = dy * scale, sdz = dz * scale;
+            const float d2 = sdx * sdx + sdy * sdy + sdz * sdz;
+            if (!std::isfinite(d2) || d2 > kMaxVertexDeltaSq) {
+              ok = false;
+              break;
+            }
+            if (d2 > 1.0e-4f) moved = true;
+            writeComp(s_blendVertScratch.data() + eo, cr.compType, cr.le, p0[0] + dx * weight);
+            writeComp(s_blendVertScratch.data() + eo + cs, cr.compType, cr.le, p0[1] + dy * weight);
+            if (n == 3u) {
+              writeComp(s_blendVertScratch.data() + eo + 2u * cs, cr.compType, cr.le, p0[2] + dz * weight);
+            }
+          }
+        }
+      } else {
+        const uint32_t groups = cr.compCnt == GX_NRM_XYZ ? 1u : 3u;
+        if (groups * 3u * cs > stride) {
+          s_pullBlendCache.emplace(cacheKey, kPullCacheSkip);
+          return UINT32_MAX;
+        }
+        if (cr.compType == GX_S8 && groups == 1u && weight == 0.5f) {
+          uint8_t* outBase = s_blendVertScratch.data();
+          for (uint32_t e = 0; e < elemCount; ++e) {
+            const size_t eo = static_cast<size_t>(e) * stride;
+            const int8_t x0 = static_cast<int8_t>(prevBase[eo]), y0 = static_cast<int8_t>(prevBase[eo + 1]),
+                         z0 = static_cast<int8_t>(prevBase[eo + 2]);
+            const int8_t x1 = static_cast<int8_t>(curBase[eo]), y1 = static_cast<int8_t>(curBase[eo + 1]),
+                         z1 = static_cast<int8_t>(curBase[eo + 2]);
+            if (x0 == x1 && y0 == y1 && z0 == z1) continue;
+            moved = true;
+            outBase[eo] = static_cast<uint8_t>(static_cast<int8_t>((int32_t(x0) + int32_t(x1)) >> 1));
+            outBase[eo + 1] = static_cast<uint8_t>(static_cast<int8_t>((int32_t(y0) + int32_t(y1)) >> 1));
+            outBase[eo + 2] = static_cast<uint8_t>(static_cast<int8_t>((int32_t(z0) + int32_t(z1)) >> 1));
+          }
+        } else if (cr.compType == GX_F32 && !cr.le && groups == 1u) {
+          uint8_t* outBase = s_blendVertScratch.data();
+          for (uint32_t e = 0; e < elemCount; ++e) {
+            const size_t eo = static_cast<size_t>(e) * stride;
+            uint32_t u0[3], u1[3];
+            std::memcpy(u0, prevBase + eo, 12);
+            std::memcpy(u1, curBase + eo, 12);
+            if (u0[0] == u1[0] && u0[1] == u1[1] && u0[2] == u1[2]) continue;
+            moved = true;
+            for (int c = 0; c < 3; ++c) {
+              u0[c] = __builtin_bswap32(u0[c]);
+              u1[c] = __builtin_bswap32(u1[c]);
+            }
+            float n0[3], n1[3];
+            std::memcpy(n0, u0, 12);
+            std::memcpy(n1, u1, 12);
+            float ox = n0[0] + (n1[0] - n0[0]) * weight;
+            float oy = n0[1] + (n1[1] - n0[1]) * weight;
+            float oz = n0[2] + (n1[2] - n0[2]) * weight;
+            const float l2 = ox * ox + oy * oy + oz * oz;
+            if (std::isfinite(l2) && l2 > 1.0e-10f) {
+              const float invL = 1.0f / std::sqrt(l2);
+              ox *= invL; oy *= invL; oz *= invL;
+            }
+            const float outF[3] = {ox, oy, oz};
+            uint32_t outU[3];
+            std::memcpy(outU, outF, 12);
+            for (int c = 0; c < 3; ++c) outU[c] = __builtin_bswap32(outU[c]);
+            std::memcpy(outBase + eo, outU, 12);
+          }
+        } else {
+          for (uint32_t e = 0; e < elemCount; ++e) {
+            const size_t eo = static_cast<size_t>(e) * stride;
+            for (uint32_t g = 0; g < groups; ++g) {
+              const size_t go = eo + g * 3u * cs;
+              const float x0 = readComp(prevBase + go, cr.compType, cr.le);
+              const float y0 = readComp(prevBase + go + cs, cr.compType, cr.le);
+              const float z0 = readComp(prevBase + go + 2u * cs, cr.compType, cr.le);
+              const float x1 = readComp(curBase + go, cr.compType, cr.le);
+              const float y1 = readComp(curBase + go + cs, cr.compType, cr.le);
+              const float z1 = readComp(curBase + go + 2u * cs, cr.compType, cr.le);
+              if (x0 == x1 && y0 == y1 && z0 == z1) continue;
+              moved = true;
+              float ox = x0 + (x1 - x0) * weight;
+              float oy = y0 + (y1 - y0) * weight;
+              float oz = z0 + (z1 - z0) * weight;
+              const float l2 = ox * ox + oy * oy + oz * oz;
+              const float t2 = x1 * x1 + y1 * y1 + z1 * z1;
+              if (std::isfinite(l2) && l2 > 1.0e-10f && std::isfinite(t2) && t2 > 1.0e-10f) {
+                const float s = std::sqrt(t2 / l2);
+                ox *= s; oy *= s; oz *= s;
+              }
+              writeComp(s_blendVertScratch.data() + go, cr.compType, cr.le, ox);
+              writeComp(s_blendVertScratch.data() + go + cs, cr.compType, cr.le, oy);
+              writeComp(s_blendVertScratch.data() + go + 2u * cs, cr.compType, cr.le, oz);
+            }
+          }
+        }
+      }
+      if (!ok || !moved || !gfx::staging_has_space({0, 0, 0, gfx::staging_storage_bytes(uploadBytes)})) {
+        s_pullBlendCache.emplace(cacheKey, kPullCacheSkip);
+        return UINT32_MAX;
+      }
+      const gfx::Range uploaded = gfx::push_storage(s_blendVertScratch.data(), uploadBytes);
+      if (frame_interpolation_diag_enabled()) {
+        if (cr.isNormal) { ++diagPullNrmUnique; diagPullNrmBytes += uploadBytes; }
+        else { ++diagPullPosUnique; diagPullPosBytes += uploadBytes; }
+      }
+      s_pullBlendCache.emplace(cacheKey, uploaded.offset);
+      return uploaded.offset;
+    };
+
+    for (size_t ci = 0; ci < currentToPrevious.size(); ++ci) {
+      const size_t pi = currentToPrevious[ci];
+      if (pi >= s_previousFrameTransforms.size()) continue;
+      auto& curE = s_currentFrameTransforms[ci];
+      const auto& prevE = s_previousFrameTransforms[pi];
+      const bool sampleChanged =
+          curE.vertSampleHash != 0 && prevE.vertSampleHash != 0 && curE.vertSampleHash != prevE.vertSampleHash;
+      if (sampleChanged) {
+        curE.vertMoved = true;
+        if (const uint64_t dk = dynamic_vert_draw_key(curE); dk != 0 && s_dynamicVertOwners.size() < 4096) {
+          s_dynamicVertOwners.insert(dk);
+        }
+      }
+      if (!doSkinBlend || sampleCount == 0) continue;
+      // Path A: Vertex pulling indexed arrays in g_storage (D3D12, Windows/Android Vulkan).
+      if (curE.pullPosIdx != UINT32_MAX && prevE.pullPosIdx != UINT32_MAX) {
+        for (uint32_t sample = 0; sample < sampleCount && sample < MaxInterpolatedFrames; ++sample) {
+          const float weight = static_cast<float>(sample + 1u) / static_cast<float>(sampleCount + 1u);
+          const uint32_t posOff = blendPullArray(prevE.pullPosIdx, curE.pullPosIdx, sample, weight);
+          if (posOff == UINT32_MAX) break;
+          curE.vertMoved = true;
+          curE.blendedPosStorageOffset[sample] = posOff;
+          if (curE.pullNrmIdx != UINT32_MAX && prevE.pullNrmIdx != UINT32_MAX) {
+            curE.blendedNrmStorageOffset[sample] = blendPullArray(prevE.pullNrmIdx, curE.pullNrmIdx, sample, weight);
+          }
+          if (sample == 0 && frame_interpolation_diag_enabled()) {
+            const uint8_t k = curE.diagKind < kDiagKinds ? curE.diagKind : 0u;
+            ++s_diagFrame[k].skinBlended;
+          }
+        }
+        continue;
+      }
+      // Path B: CPU-decoded vertex-input draws (PowerVR Rogue / GLES).
+      if (curE.vertArenaBytes == 0 ||
+          curE.vertArenaBytes != prevE.vertArenaBytes || curE.vertStride == 0 ||
+          curE.vertStride != prevE.vertStride || curE.posOffset == 0xFFu ||
+          curE.posOffset != prevE.posOffset || curE.nrmOffset != prevE.nrmOffset ||
+          curE.nrmCount != prevE.nrmCount || curE.drawPassIndex == UINT32_MAX) {
+        continue;
+      }
+      if (static_cast<size_t>(curE.vertArenaOffset) + curE.vertArenaBytes > s_currentVertArena.size() ||
+          static_cast<size_t>(prevE.vertArenaOffset) + prevE.vertArenaBytes > s_previousVertArena.size()) {
+        continue;
+      }
+      const uint8_t* prevBase = s_previousVertArena.data() + prevE.vertArenaOffset;
+      const uint8_t* curBase = s_currentVertArena.data() + curE.vertArenaOffset;
+      const size_t bytes = curE.vertArenaBytes;
+      if (!sampleChanged && std::memcmp(prevBase, curBase, bytes) == 0) {
+        continue;
+      }
+      const uint32_t stride = curE.vertStride;
+      const uint32_t vtxCount = curE.vertArenaBytes / stride;
+      if (vtxCount == 0) continue;
+      if (s_blendVertScratch.size() < bytes) {
+        s_blendVertScratch.resize(bytes);
+      }
+      const uint8_t posOff = curE.posOffset;
+      const uint8_t nrmOff = curE.nrmOffset;
+      const uint8_t nrmCnt = curE.nrmCount;
+      for (uint32_t sample = 0; sample < sampleCount; ++sample) {
+        const float weight = static_cast<float>(sample + 1u) / static_cast<float>(sampleCount + 1u);
+        std::memcpy(s_blendVertScratch.data(), curBase, bytes);
+        bool ok = true;
+        bool moved = false;
+        for (uint32_t v = 0; v < vtxCount; ++v) {
+          const size_t vo = static_cast<size_t>(v) * stride;
+          float p0[3], p1[3];
+          std::memcpy(p0, prevBase + vo + posOff, 12);
+          std::memcpy(p1, curBase + vo + posOff, 12);
+          const float dx = p1[0] - p0[0];
+          const float dy = p1[1] - p0[1];
+          const float dz = p1[2] - p0[2];
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          if (!std::isfinite(d2) || d2 > kMaxVertexDeltaSq) {
+            ok = false;
+            break;
+          }
+          if (d2 > 1.0e-4f) moved = true;
+          const float outP[3] = {p0[0] + dx * weight, p0[1] + dy * weight, p0[2] + dz * weight};
+          std::memcpy(s_blendVertScratch.data() + vo + posOff, outP, 12);
+          if (nrmOff != 0xFFu) {
+            for (uint8_t g = 0; g < nrmCnt; ++g) {
+              const size_t no = vo + nrmOff + static_cast<size_t>(g) * 12u;
+              float n0[3], n1[3];
+              std::memcpy(n0, prevBase + no, 12);
+              std::memcpy(n1, curBase + no, 12);
+              float ox = n0[0] + (n1[0] - n0[0]) * weight;
+              float oy = n0[1] + (n1[1] - n0[1]) * weight;
+              float oz = n0[2] + (n1[2] - n0[2]) * weight;
+              const float l2 = ox * ox + oy * oy + oz * oz;
+              if (std::isfinite(l2) && l2 > 1.0e-10f) {
+                const float invL = 1.0f / std::sqrt(l2);
+                ox *= invL;
+                oy *= invL;
+                oz *= invL;
+                const float outN[3] = {ox, oy, oz};
+                std::memcpy(s_blendVertScratch.data() + no, outN, 12);
+              }
+            }
+          }
+        }
+        if (!ok || !moved) break;
+        curE.vertMoved = true;
+        if (!gfx::staging_has_space({bytes + stride, 0, 0, 0})) break;
+        gfx::Range blendedRange{};
+        uint8_t* dst = gfx::map_verts_strided(bytes, stride, blendedRange);
+        std::memcpy(dst, s_blendVertScratch.data(), bytes);
+        gfx::set_gx_draw_interpolated_vert_range(curE.drawPassIndex, curE.drawCmdIndex, sample, blendedRange);
+        if (sample == 0 && frame_interpolation_diag_enabled()) {
+          const uint8_t k = curE.diagKind < kDiagKinds ? curE.diagKind : 0u;
+          ++s_diagFrame[k].skinBlended;
+        }
+      }
+    }
+    if (frame_interpolation_diag_enabled() && (diagPullPosUnique != 0 || diagPullNrmUnique != 0)) {
+      static uint32_t s_skinDiagTick = 0;
+      if (++s_skinDiagTick % 30 == 0) {
+        const double skinMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - skinT0).count();
+        Log.info("[60diag-skin] pull pos={}({} KiB) nrm={}({} KiB) arena={} KiB totalArrs={} blend={:.2f}ms",
+                 diagPullPosUnique, diagPullPosBytes >> 10, diagPullNrmUnique, diagPullNrmBytes >> 10,
+                 s_currentVertArena.size() >> 10, s_currentPullArrays.size(), skinMs);
+      }
     }
   }
 
@@ -1545,6 +2222,7 @@ void finalize_frame_interpolation() noexcept {
       const Mat3x4<float>* prev;
       const Mat3x4<float>* cur;
       size_t owner;  // transform index of a skinned draw, SIZE_MAX for a plain one
+      bool staticWorld;
     };
     std::vector<LitePair> litePairs;
     // A world-still matrix satisfies prev = delta * cur, delta = V_prev * V_cur^-1.
@@ -1573,12 +2251,28 @@ void finalize_frame_interpolation() noexcept {
       }
       return true;
     };
+    const bool liteFix = lite_fix_enabled();
     const auto classifyLite = [&](const PendingUniformInterpolation& task,
                                   const PreparedTransformInterpolation& prepared) {
       if (!liteClassify || s_liteTaskMoving.empty()) {
         return;
       }
       const size_t index = static_cast<size_t>(&task - s_pendingUniformInterpolations.data());
+      const auto& curEntry = s_currentFrameTransforms[task.currentTransformIndex];
+      if (liteFix) {
+        // HUD draws stay screen-fixed even when the camera is stationary.
+        if (curEntry.diagKind == 6u) {
+          s_liteTaskMoving[index] = kLiteFixed;
+          return;
+        }
+        // CPU-skinned characters/enemies and any draw whose vertices moved MUST be classified
+        // moving so hair/body/enemies are masked and redrawn together rather than split between
+        // warped background and half-way redraw.
+        if (curEntry.vertMoved || curEntry.diagKind == 1u || curEntry.diagKind == 2u) {
+          s_liteTaskMoving[index] = kLiteMoving;
+          return;
+        }
+      }
       if (task.indexedMatrices) {
         // Unpaired: the copy keeps the frame's own pose, redrawn there rather than moved.
         // Fixed: the HUD's 3D parts (RE4's life ring: palette draws in the scene's projection).
@@ -1630,7 +2324,11 @@ void finalize_frame_interpolation() noexcept {
             break;
           }
           if (liteClassify) {
-            litePairs.push_back({resolved.position, &current.indexedMatrices->position[slot], task.currentTransformIndex});
+            const auto& curE = s_currentFrameTransforms[task.currentTransformIndex];
+            const bool isStatic = curE.diagKind != 1u && curE.diagKind != 2u && curE.diagKind != 4u &&
+                                  curE.diagKind != 6u && !curE.vertMoved;
+            litePairs.push_back({resolved.position, &current.indexedMatrices->position[slot],
+                                 task.currentTransformIndex, isStatic});
           }
           const size_t pairOffset =
               appendPreparedPair(*resolved.position, current.indexedMatrices->position[slot],
@@ -1652,14 +2350,35 @@ void finalize_frame_interpolation() noexcept {
         prepared.nonIndexedPairOffset = appendPreparedPair(
             previous.position, current.position, previous.normal, current.normal, false);
         if (liteClassify) {
-          litePairs.push_back({&previous.position, &current.position, SIZE_MAX});
+          const auto& curE = s_currentFrameTransforms[task.currentTransformIndex];
+          const bool isStatic = curE.diagKind != 1u && curE.diagKind != 2u && curE.diagKind != 4u &&
+                                curE.diagKind != 6u && !curE.vertMoved;
+          litePairs.push_back({&previous.position, &current.position, SIZE_MAX, isStatic});
         }
       }
     }
 
     if (liteClassify) {
-      liteClassify = vote_camera_delta(litePairs.size(), [&](size_t i) { return std::pair{litePairs[i].prev, litePairs[i].cur}; },
-                                       cameraDelta);
+      std::vector<size_t> staticPairIndices;
+      if (liteFix) {
+        staticPairIndices.reserve(litePairs.size());
+        for (size_t i = 0; i < litePairs.size(); ++i) {
+          if (litePairs[i].staticWorld) staticPairIndices.push_back(i);
+        }
+      }
+      if (liteFix && staticPairIndices.size() >= 4u) {
+        liteClassify = vote_camera_delta(
+            staticPairIndices.size(),
+            [&](size_t i) {
+              const auto& p = litePairs[staticPairIndices[i]];
+              return std::pair{p.prev, p.cur};
+            },
+            cameraDelta);
+      } else {
+        liteClassify = vote_camera_delta(
+            litePairs.size(), [&](size_t i) { return std::pair{litePairs[i].prev, litePairs[i].cur}; },
+            cameraDelta);
+      }
       gfx::frame_gen_lite::set_frame_delta(liteClassify ? cameraDelta.data() : nullptr);
       if (liteClassify) {
         for (const auto& pair : litePairs) {
@@ -1707,6 +2426,16 @@ void finalize_frame_interpolation() noexcept {
                   sizeof(interpolatedProjection));
       blend_uniform_values(s_currentFrameTransforms[task.currentTransformIndex],
                            s_previousFrameTransforms[previousTransformIndex], weight, task.uniformData);
+      const uint32_t sampleIdx = task.numerator > 0 ? task.numerator - 1u : 0u;
+      if (sampleIdx < MaxInterpolatedFrames && task.vaRangesOffset + 8u <= task.uniformSize) {
+        const auto& curE = s_currentFrameTransforms[task.currentTransformIndex];
+        if (curE.blendedPosStorageOffset[sampleIdx] != UINT32_MAX) {
+          std::memcpy(task.uniformData + task.vaRangesOffset, &curE.blendedPosStorageOffset[sampleIdx], 4);
+        }
+        if (curE.blendedNrmStorageOffset[sampleIdx] != UINT32_MAX) {
+          std::memcpy(task.uniformData + task.vaRangesOffset + 4u, &curE.blendedNrmStorageOffset[sampleIdx], 4);
+        }
+      }
 
       const auto interpolateMatrixSlot = [&](size_t currentIndex, size_t pairOffset) {
         if (pairOffset == kNoPreparedPair) {
@@ -1782,9 +2511,16 @@ void finalize_frame_interpolation() noexcept {
   // Except a blended layer of a self-moving object: left behind while its solid pass was redrawn
   // half-way, it showed every character, gun and opening door double.
   std::vector<uint64_t> liteSolidKeys;
+  absl::flat_hash_set<uint32_t> liteMovingOwners;
+  const bool liteFixOvl = lite_fix_enabled();
   for (size_t i = 0; i < liteTail; ++i) {
     if (s_liteTaskMoving[i] != kLiteStill && !s_pendingUniformInterpolations[i].overlay) {
-      liteSolidKeys.push_back(matrixKey(s_pendingUniformInterpolations[i]));
+      const auto& task = s_pendingUniformInterpolations[i];
+      liteSolidKeys.push_back(matrixKey(task));
+      if (liteFixOvl && task.currentTransformIndex < s_currentFrameTransforms.size()) {
+        const uint32_t obj = s_currentFrameTransforms[task.currentTransformIndex].ownerObj;
+        if (obj != 0) liteMovingOwners.insert(obj);
+      }
     }
   }
   std::sort(liteSolidKeys.begin(), liteSolidKeys.end());
@@ -1800,7 +2536,19 @@ void finalize_frame_interpolation() noexcept {
       continue;
     }
     if (s_liteTaskMoving[i] == kLiteStill) continue;
-    if (task.overlay && !std::binary_search(liteSolidKeys.begin(), liteSolidKeys.end(), matrixKey(task))) continue;
+    if (task.overlay) {
+      bool keepOverlay = std::binary_search(liteSolidKeys.begin(), liteSolidKeys.end(), matrixKey(task));
+      if (!keepOverlay && liteFixOvl && task.currentTransformIndex < s_currentFrameTransforms.size()) {
+        const auto& ce = s_currentFrameTransforms[task.currentTransformIndex];
+        // Keep blended passes belonging to a moving solid object (characters, enemies, moving props)
+        // and non-fog moving cutscene/world effects (not cEsp08 fog sheets 0x800C9744).
+        if (ce.diagKind == 1u || ce.diagKind == 2u ||
+            (ce.ownerObj != 0 && liteMovingOwners.contains(ce.ownerObj))) {
+          keepOverlay = true;
+        }
+      }
+      if (!keepOverlay) continue;
+    }
     s_liteMovingRanges.push_back(task.rangeOffset);
   }
   static const bool s_liteTrace = [] {
@@ -1826,6 +2574,205 @@ void finalize_frame_interpolation() noexcept {
              s_liteTaskMoving.size(), s_liteMovingRanges.size(), liteTasks - liteTail, skinned[0], skinned[1],
              skinned[2], skinned[3], overlays[0], overlays[1], overlays[2], overlays[3], st.warped, st.repeated,
              classes);
+  }
+  if (frame_interpolation_diag_enabled() && eligible) {
+    // Build previous-frame owner map (obj, func, table, ordinal) -> prev entry index
+    absl::flat_hash_map<uint64_t, size_t> prevOwnerMap;
+    prevOwnerMap.reserve(s_previousFrameTransforms.size());
+    const auto ownerKeyOf = [](const FrameTransformEntry& e) -> uint64_t {
+      if (e.ownerObj == 0) return 0;
+      uint64_t h = (static_cast<uint64_t>(e.ownerObj) << 32) | e.ownerFunc;
+      h ^= (static_cast<uint64_t>(e.ownerTableKind & 0xFFu) << 48) | (static_cast<uint64_t>(e.ownerOrdinal) * 0x9E3779B97F4A7C15ull);
+      return h ? h : 1ull;
+    };
+    for (size_t i = 0; i < s_previousFrameTransforms.size(); ++i) {
+      const uint64_t ok = ownerKeyOf(s_previousFrameTransforms[i]);
+      if (ok != 0) prevOwnerMap.emplace(ok, i);
+    }
+    const auto classifyPairFail = [](const Mat3x4<float>& prev, const Mat3x4<float>& cur, bool indexed) -> uint8_t {
+      if (indexed) {
+        if (!within_translation_gate(prev, cur)) return 2; // gate
+        return 4; // decomp/NaN
+      }
+      std::array<std::array<float, 3>, 3> r0{}, r1{};
+      std::array<float, 3> s0{}, s1{}, t0{}, t1{};
+      Quaternion q0{}, q1{};
+      if (!decompose_affine(prev, r0, s0, t0, q0) || !decompose_affine(cur, r1, s1, t1, q1)) return 4; // decomp
+      if (!within_translation_gate(prev, cur)) return 2; // gate
+      const float dot = std::fabs(q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w);
+      if (!std::isfinite(dot) || dot < kMinimumQuaternionDot) return 3; // quat
+      return 4;
+    };
+    std::vector<uint8_t> entryHasTask(s_currentFrameTransforms.size(), 0);
+    for (size_t ti = 0; ti < s_pendingUniformInterpolations.size(); ++ti) {
+      const auto& task = s_pendingUniformInterpolations[ti];
+      if (task.currentTransformIndex >= s_currentFrameTransforms.size() || task.numerator != 1) continue;
+      entryHasTask[task.currentTransformIndex] = 1;
+      const auto& curE = s_currentFrameTransforms[task.currentTransformIndex];
+      const uint8_t k = curE.diagKind < kDiagKinds ? curE.diagKind : 0u;
+      auto& fk = s_diagFrame[k];
+      if (ti < s_liteTaskMoving.size()) {
+        const uint8_t cls = s_liteTaskMoving[ti];
+        if (cls == kLiteStill) ++fk.liteStill;
+        else if (cls == kLiteMoving) ++fk.liteMoving;
+        else if (cls == kLiteUnpaired) ++fk.liteUnpaired;
+        else if (cls == kLiteFixed) ++fk.liteFixed;
+        if (cls != kLiteStill && task.overlay &&
+            !std::binary_search(liteSolidKeys.begin(), liteSolidKeys.end(), matrixKey(task))) {
+          ++fk.liteOvlKept;
+        }
+      }
+    }
+    for (size_t i = 0; i < s_currentFrameTransforms.size(); ++i) {
+      const auto& curE = s_currentFrameTransforms[i];
+      const uint8_t k = curE.diagKind < kDiagKinds ? curE.diagKind : 0u;
+      const uint8_t tbl = static_cast<uint8_t>(curE.ownerTableKind & 0xFFu);
+      auto& fk = s_diagFrame[k];
+      const uint64_t ok = ownerKeyOf(curE);
+      const auto prevOwnerIt = ok != 0 ? prevOwnerMap.find(ok) : prevOwnerMap.end();
+      const bool ownerValid = prevOwnerIt != prevOwnerMap.end() &&
+          (curE.ownerLife == 0xFFFFFFFFu || s_previousFrameTransforms[prevOwnerIt->second].ownerLife == 0xFFFFFFFFu ||
+           ((curE.ownerLife >> 16) == (s_previousFrameTransforms[prevOwnerIt->second].ownerLife >> 16) &&
+            (curE.ownerLife & 0xFFFFu) >= (s_previousFrameTransforms[prevOwnerIt->second].ownerLife & 0xFFFFu)));
+      if (ownerValid) {
+        ++fk.ownerTotal;
+        const auto& pe = s_previousFrameTransforms[prevOwnerIt->second];
+        if (curE.diagPosAddr != 0 && curE.diagPosAddr != pe.diagPosAddr) ++fk.posAddrChanged;
+        if (curE.diagVtxHash != pe.diagVtxHash) {
+          ++fk.vtxChanged;
+          ++s_diagHot[{k, tbl, 6, curE.ownerFunc}];
+        }
+      }
+      const size_t prevIdx = currentToPrevious[i];
+      if (prevIdx >= s_previousFrameTransforms.size()) {
+        ++fk.unpaired;
+        if (ownerValid) ++fk.ownerCouldPair;
+        ++s_diagHot[{k, tbl, 1, curE.ownerFunc}];
+      } else if (!entryHasTask[i]) {
+        // Matched at seal, but was not staged at record time (no partner existed at record time).
+        ++fk.unpaired;
+        if (ownerValid) ++fk.ownerCouldPair;
+        ++s_diagHot[{k, tbl, 1, curE.ownerFunc}];
+      } else {
+        const auto& curT = curE.transform;
+        const auto& prevT = s_previousFrameTransforms[prevIdx].transform;
+        if (curT.indexedMatrices) {
+          if (!prevT.indexedMatrices || prevT.usedMatrixMask != curT.usedMatrixMask) {
+            ++fk.failPal;
+            if (ownerValid) ++fk.ownerCouldPair;
+            ++s_diagHot[{k, tbl, 5, curE.ownerFunc}];
+          } else {
+            bool allOk = true, allId = true;
+            uint8_t failR = 0;
+            for (size_t sl = 0; sl < MaxPnMtx; ++sl) {
+              if ((curT.usedMatrixMask & (1u << sl)) == 0) continue;
+              const auto p = prepare_indexed_pair(prevT.indexedMatrices->position[sl], curT.indexedMatrices->position[sl]);
+              if (!p.valid) {
+                allOk = false;
+                failR = classifyPairFail(prevT.indexedMatrices->position[sl], curT.indexedMatrices->position[sl], true);
+                break;
+              }
+              if (!p.identical) allId = false;
+            }
+            if (allOk) {
+              ++fk.pairedOk;
+              if (allId) ++fk.pairedId;
+            } else {
+              if (failR == 2) ++fk.failGate; else ++fk.failDecomp;
+              ++s_diagHot[{k, tbl, failR, curE.ownerFunc}];
+            }
+          }
+        } else {
+          const auto p = prepare_affine_pair(prevT.position, curT.position);
+          if (p.valid) {
+            ++fk.pairedOk;
+            if (p.identical) ++fk.pairedId;
+          } else {
+            const uint8_t r = classifyPairFail(prevT.position, curT.position, false);
+            if (r == 2) ++fk.failGate; else if (r == 3) ++fk.failQuat; else ++fk.failDecomp;
+            if (ownerValid) ++fk.ownerCouldPair;
+            ++s_diagHot[{k, tbl, r, curE.ownerFunc}];
+          }
+        }
+      }
+    }
+    ++s_diagWinFrames;
+    for (size_t k = 0; k < kDiagKinds; ++k) {
+      auto& w = s_diagWin[k];
+      const auto& f = s_diagFrame[k];
+      w.persp += f.persp; w.ortho += f.ortho; w.merged += f.merged; w.skipFx += f.skipFx;
+      w.pairedOk += f.pairedOk; w.pairedId += f.pairedId;
+      w.failGate += f.failGate; w.failQuat += f.failQuat; w.failDecomp += f.failDecomp; w.failPal += f.failPal;
+      w.unpaired += f.unpaired; w.ownerCouldPair += f.ownerCouldPair; w.ownerTotal += f.ownerTotal;
+      w.vtxChanged += f.vtxChanged; w.posAddrChanged += f.posAddrChanged; w.skinBlended += f.skinBlended;
+      w.liteStill += f.liteStill; w.liteMoving += f.liteMoving; w.liteUnpaired += f.liteUnpaired;
+      w.liteFixed += f.liteFixed; w.liteOvlKept += f.liteOvlKept;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (s_diagWinStart == std::chrono::steady_clock::time_point{}) {
+      s_diagWinStart = now;
+      s_diagTopStart = now;
+    }
+    const double span = std::chrono::duration<double>(now - s_diagWinStart).count();
+    if (span >= 1.0 && s_diagWinFrames > 0) {
+      const double inv = 1.0 / static_cast<double>(s_diagWinFrames);
+      const uint64_t dropNow = s_diagDroppedPipelines.load(std::memory_order_relaxed);
+      const uint64_t dropDelta = dropNow - s_diagWinDroppedBase;
+      s_diagWinDroppedBase = dropNow;
+      std::string summary;
+      for (size_t k = 0; k < kDiagKinds; ++k) {
+        const auto& w = s_diagWin[k];
+        if (w.persp == 0 && w.ortho == 0 && w.skipFx == 0) continue;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      " %s[p=%.0f o=%.0f m=%.0f ok=%.0f(id=%.0f) unp=%.0f(own=%.0f) fail=%u/%u/%u/%u vtxChg=%.0f(addr=%.0f) skin=%.0f fxDrop=%.0f]",
+                      kDiagKindNames[k], w.persp * inv, w.ortho * inv, w.merged * inv,
+                      w.pairedOk * inv, w.pairedId * inv, w.unpaired * inv, w.ownerCouldPair * inv,
+                      static_cast<unsigned>(std::lround(w.failGate * inv)),
+                      static_cast<unsigned>(std::lround(w.failQuat * inv)),
+                      static_cast<unsigned>(std::lround(w.failDecomp * inv)),
+                      static_cast<unsigned>(std::lround(w.failPal * inv)),
+                      w.vtxChanged * inv, w.posAddrChanged * inv, w.skinBlended * inv, w.skipFx * inv);
+        summary += buf;
+      }
+      Log.info("[60diag-draws] frames={} ({:.1f}/s) pipeDrop={}{}", s_diagWinFrames, s_diagWinFrames / span, dropDelta, summary);
+      if (gfx::frame_gen_lite::enabled()) {
+        std::string liteStr;
+        for (size_t k = 0; k < kDiagKinds; ++k) {
+          const auto& w = s_diagWin[k];
+          if (w.liteStill + w.liteMoving + w.liteUnpaired + w.liteFixed == 0) continue;
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), " %s[s=%.0f m=%.0f u=%.0f f=%.0f ovl=%.0f]",
+                        kDiagKindNames[k], w.liteStill * inv, w.liteMoving * inv, w.liteUnpaired * inv,
+                        w.liteFixed * inv, w.liteOvlKept * inv);
+          liteStr += buf;
+        }
+        const auto st = gfx::frame_gen_lite::stats();
+        Log.info("[60diag-lite] warped={} rep={} cuts={} settled={}{}", st.warped, st.repeated, st.cuts,
+                 gfx::frame_gen_lite::settled() ? 1 : 0, liteStr);
+      }
+      for (auto& w : s_diagWin) w = {};
+      s_diagWinFrames = 0;
+      s_diagWinStart = now;
+    }
+    if (std::chrono::duration<double>(now - s_diagTopStart).count() >= 5.0 && !s_diagHot.empty()) {
+      std::vector<std::pair<DiagHotKey, uint64_t>> rows(s_diagHot.begin(), s_diagHot.end());
+      std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+      static const char* kReasonNames[] = {"?", "unp", "gate", "quat", "decomp", "pal", "vtxChg"};
+      std::string top;
+      for (size_t i = 0; i < rows.size() && i < 10; ++i) {
+        const auto& rk = rows[i].first;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), " %s/ot%u/0x%08X/%s:%llu",
+                      kDiagKindNames[rk.kind < kDiagKinds ? rk.kind : 0], rk.table, rk.func,
+                      kReasonNames[rk.reason < 7 ? rk.reason : 0],
+                      static_cast<unsigned long long>(rows[i].second));
+        top += buf;
+      }
+      Log.info("[60diag-hot] top 5s:{}", top);
+      s_diagHot.clear();
+      s_diagTopStart = now;
+    }
   }
   s_liteTaskMoving.clear();
   std::sort(s_liteMovingRanges.begin(), s_liteMovingRanges.end());
@@ -1919,6 +2866,165 @@ void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept {
   snapshot.usedMatrixMask |= addedSlots;
 }
 
+static uint64_t sample_decoded_positions_hash(const uint8_t* data, uint32_t bytes, uint32_t stride,
+                                              uint8_t posOffset) noexcept {
+  if (data == nullptr || stride == 0 || bytes < stride || posOffset + 12u > stride) return 0;
+  const uint32_t count = bytes / stride;
+  uint64_t h = 0xCBF29CE484222325ull ^ bytes;
+  const auto mixPos = [&](uint32_t idx) {
+    const uint8_t* p = data + static_cast<size_t>(idx) * stride + posOffset;
+    uint32_t v[3];
+    std::memcpy(v, p, 12);
+    for (int i = 0; i < 3; ++i) h = (h ^ v[i]) * 0x100000001B3ull;
+  };
+  mixPos(0);
+  if (count > 2) mixPos(count / 2);
+  if (count > 1) mixPos(count - 1);
+  return h != 0 ? h : 1ull;
+}
+
+void attach_interpolation_draw_vertices(uint32_t passIndex, uint32_t commandIndex, uint32_t stride,
+                                        uint8_t posOffset, uint8_t nrmOffset, uint8_t nrmCount,
+                                        const uint8_t* decodedData, uint32_t decodedBytes,
+                                        bool posDirect) noexcept {
+  if (s_currentFrameTransforms.empty() || decodedData == nullptr || decodedBytes == 0 || stride == 0 ||
+      posOffset == 0xFFu) {
+    return;
+  }
+  auto& entry = s_currentFrameTransforms.back();
+  entry.drawPassIndex = passIndex;
+  entry.drawCmdIndex = commandIndex;
+  entry.vertStride = stride;
+  entry.posOffset = posOffset;
+  entry.nrmOffset = nrmOffset;
+  entry.nrmCount = nrmCount;
+  entry.vertSampleHash = sample_decoded_positions_hash(decodedData, decodedBytes, stride, posOffset);
+  if (!skin_blend_enabled() || !frame_interpolation_replay_safe()) {
+    return;
+  }
+  constexpr size_t kMaxVertArenaBytes = 2u << 20;
+  const uint64_t dk = dynamic_vert_draw_key(entry);
+  const bool capture =
+      entry.diagKind == 1u || entry.diagKind == 2u ||
+      (posDirect && decodedBytes <= 65536u) ||
+      (dk != 0 && s_dynamicVertOwners.contains(dk));
+  if (capture && s_currentVertArena.size() + decodedBytes <= kMaxVertArenaBytes) {
+    entry.vertArenaOffset = static_cast<uint32_t>(s_currentVertArena.size());
+    entry.vertArenaBytes = decodedBytes;
+    s_currentVertArena.insert(s_currentVertArena.end(), decodedData, decodedData + decodedBytes);
+  }
+}
+
+void extend_interpolation_draw_vertices(const uint8_t* decodedData, uint32_t decodedBytes) noexcept {
+  if (s_currentFrameTransforms.empty() || decodedData == nullptr || decodedBytes == 0) {
+    return;
+  }
+  auto& entry = s_currentFrameTransforms.back();
+  if (entry.vertStride == 0 || entry.posOffset == 0xFFu) return;
+  const uint64_t sh = sample_decoded_positions_hash(decodedData, decodedBytes, entry.vertStride, entry.posOffset);
+  entry.vertSampleHash = (entry.vertSampleHash ^ sh) * 0x100000001B3ull;
+  if (entry.vertArenaBytes > 0) {
+    constexpr size_t kMaxVertArenaBytes = 2u << 20;
+    if (s_currentVertArena.size() + decodedBytes <= kMaxVertArenaBytes &&
+        entry.vertArenaOffset + entry.vertArenaBytes == s_currentVertArena.size()) {
+      s_currentVertArena.insert(s_currentVertArena.end(), decodedData, decodedData + decodedBytes);
+      entry.vertArenaBytes += decodedBytes;
+    } else {
+      entry.vertArenaBytes = 0; // abort capture if arena cap exceeded
+    }
+  }
+}
+
+static uint64_t sample_raw_array_hash(const uint8_t* data, uint32_t bytes, uint8_t stride) noexcept {
+  if (data == nullptr || stride == 0 || bytes < stride) return 0;
+  const uint32_t count = bytes / stride;
+  uint64_t h = 0xCBF29CE484222325ull ^ bytes;
+  const auto mixElem = [&](uint32_t idx) {
+    const uint8_t* p = data + static_cast<size_t>(idx) * stride;
+    const uint32_t n = std::min<uint32_t>(stride, 12u);
+    for (uint32_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+  };
+  mixElem(0);
+  if (count > 2) mixElem(count / 2);
+  if (count > 1) mixElem(count - 1);
+  return h != 0 ? h : 1ull;
+}
+
+void attach_interpolation_pull_arrays(const void* posData, uint32_t posSize, uint8_t posStride,
+                                      GXCompType posType, GXCompCnt posCnt, uint8_t posFrac, bool posLe,
+                                      const void* nrmData, uint32_t nrmSize, uint8_t nrmStride,
+                                      GXCompType nrmType, GXCompCnt nrmCnt, uint8_t nrmFrac, bool nrmLe) noexcept {
+  if (s_currentFrameTransforms.empty() || posData == nullptr || posSize == 0 || posStride == 0) {
+    return;
+  }
+  auto& entry = s_currentFrameTransforms.back();
+  const auto* posBytes = static_cast<const uint8_t*>(posData);
+  const uint64_t posHash = sample_raw_array_hash(posBytes, posSize, posStride);
+  entry.vertSampleHash = posHash;
+  if (!skin_blend_enabled() || !frame_interpolation_replay_safe()) {
+    return;
+  }
+  const uint64_t dk = dynamic_vert_draw_key(entry);
+  const bool capture =
+      entry.diagKind == 1u || entry.diagKind == 2u ||
+      (dk != 0 && posSize <= 65536u && s_dynamicVertOwners.contains(dk));
+  if (!capture) return;
+  constexpr size_t kMaxVertArenaBytes = 4u << 20;
+  const auto snapshotOne = [&](const uint8_t* data, uint32_t size, uint8_t stride, GXCompType type,
+                               GXCompCnt cnt, uint8_t frac, bool le, bool isNormal, uint64_t sh) -> uint32_t {
+    if (data == nullptr || size < stride || stride == 0 || size > (1u << 20)) return UINT32_MAX;
+    // Key by base pointer + format + first element (ignoring prefix span size): a single CPU-skinned
+    // character (e.g. Leon's 72 display lists) submits one shared array with different maxIdx spans.
+    // Coalescing to the largest span per base pointer cuts g_storage uploads and seal CPU by ~10x.
+    const uint64_t ptr = reinterpret_cast<uintptr_t>(data);
+    const uint64_t headHash = xxh3_hash_s(data, stride);
+    const uint64_t meta = static_cast<uint64_t>(stride) |
+                          (static_cast<uint64_t>(type) << 8) | (static_cast<uint64_t>(cnt) << 12) |
+                          (static_cast<uint64_t>(frac) << 16) | (static_cast<uint64_t>(le ? 1 : 0) << 24) |
+                          (static_cast<uint64_t>(isNormal ? 1 : 0) << 25);
+    const uint64_t dedupKey = xxh3_hash(headHash, xxh3_hash(meta, ptr));
+    if (const auto it = s_currentPullArrayDedup.find(dedupKey); it != s_currentPullArrayDedup.end()) {
+      auto& rec = s_currentPullArrays[it->second];
+      if (size > rec.byteSize) {
+        if (static_cast<size_t>(rec.arenaOffset) + rec.byteSize == s_currentVertArena.size() &&
+            s_currentVertArena.size() + (size - rec.byteSize) <= kMaxVertArenaBytes) {
+          s_currentVertArena.insert(s_currentVertArena.end(), data + rec.byteSize, data + size);
+          rec.byteSize = size;
+          rec.sampleHash = sh;
+        } else if (s_currentVertArena.size() + size <= kMaxVertArenaBytes) {
+          rec.arenaOffset = static_cast<uint32_t>(s_currentVertArena.size());
+          rec.byteSize = size;
+          rec.sampleHash = sh;
+          s_currentVertArena.insert(s_currentVertArena.end(), data, data + size);
+        }
+      }
+      return it->second;
+    }
+    if (s_currentVertArena.size() + size > kMaxVertArenaBytes) return UINT32_MAX;
+    const uint32_t idx = static_cast<uint32_t>(s_currentPullArrays.size());
+    s_currentPullArrays.push_back(PullArrayRecord{
+        .arenaOffset = static_cast<uint32_t>(s_currentVertArena.size()),
+        .byteSize = size,
+        .stride = stride,
+        .frac = frac,
+        .compType = type,
+        .compCnt = cnt,
+        .le = le,
+        .isNormal = isNormal,
+        .sampleHash = sh,
+    });
+    s_currentVertArena.insert(s_currentVertArena.end(), data, data + size);
+    s_currentPullArrayDedup.emplace(dedupKey, idx);
+    return idx;
+  };
+  entry.pullPosIdx = snapshotOne(posBytes, posSize, posStride, posType, posCnt, posFrac, posLe, false, posHash);
+  if (entry.pullPosIdx != UINT32_MAX && nrmData != nullptr && nrmSize > 0 && nrmStride > 0) {
+    const auto* nrmBytes = static_cast<const uint8_t*>(nrmData);
+    const uint64_t nrmHash = sample_raw_array_hash(nrmBytes, nrmSize, nrmStride);
+    entry.pullNrmIdx = snapshotOne(nrmBytes, nrmSize, nrmStride, nrmType, nrmCnt, nrmFrac, nrmLe, true, nrmHash);
+  }
+}
+
 std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     const FrameInterpolationDrawIdentity& drawIdentity, const Mat4x4<float>& projection,
     uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept {
@@ -1958,10 +3064,30 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   }
 
   const size_t currentTransformIndex = s_currentFrameTransforms.size();
-  s_currentFrameTransforms.emplace_back(FrameTransformEntry{
+  FrameTransformEntry newEntry{
       .identity = identity,
       .transform = std::move(snapshot),
-  });
+  };
+  const bool trackOwners = owners_enabled() || frame_interpolation_diag_enabled();
+  if (trackOwners) {
+    newEntry.ownerObj = g_gxState.drawOwner.obj;
+    newEntry.ownerFunc = g_gxState.drawOwner.func;
+    newEntry.ownerTableKind = g_gxState.drawOwner.tableKind;
+    newEntry.ownerLife = g_gxState.drawOwner.life;
+    newEntry.ownerOrdinal = g_gxState.drawOwner.drawOrdinal;
+    const uint8_t k = static_cast<uint8_t>((g_gxState.drawOwner.tableKind >> 8) & 0xFu);
+    newEntry.diagKind = k < kDiagKinds ? k : 0u;
+  }
+  if (frame_interpolation_diag_enabled()) UNLIKELY {
+    newEntry.diagPosAddr = s_diagPendingPosAddr;
+    newEntry.diagVtxHash = s_diagPendingVtxHash;
+    ++s_diagFrame[newEntry.diagKind].persp;
+  }
+  const HashType ownerGroupKey =
+      owners_enabled() && newEntry.ownerObj != 0
+          ? owner_group_key(newEntry.ownerObj, newEntry.ownerFunc, newEntry.ownerTableKind, viewportIdentity)
+          : 0;
+  s_currentFrameTransforms.emplace_back(std::move(newEntry));
   if (const InterpolationBlendCapture* blend = uniformLayout.blend) {
     auto& entry = s_currentFrameTransforms.back();
     entry.blendRanges = blend->ranges;
@@ -1978,14 +3104,20 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   s_currentTransformIndices[identity.combined].push_back(currentTransformIndex);
   const HashType stableIdentity = stable_identity(identity);
   s_currentStableTransformIndices[stableIdentity].push_back(currentTransformIndex);
+  if (ownerGroupKey != 0) {
+    s_currentOwnerGroups[ownerGroupKey].push_back(currentTransformIndex);
+  }
 
   std::array<gfx::Range, MaxInterpolatedFrames> interpolatedRanges{};
   ++s_perspectiveCandidates;
   const auto exactPrevious = s_previousTransformIndices.find(identity.combined);
   const auto stablePrevious = s_previousStableTransformIndices.find(stableIdentity);
+  const auto ownerPrevious = ownerGroupKey != 0 ? s_previousOwnerGroups.find(ownerGroupKey)
+                                                : s_previousOwnerGroups.end();
   const bool hasPreviousPartner =
       (exactPrevious != s_previousTransformIndices.end() && !exactPrevious->second.empty()) ||
-      (stablePrevious != s_previousStableTransformIndices.end() && !stablePrevious->second.empty());
+      (stablePrevious != s_previousStableTransformIndices.end() && !stablePrevious->second.empty()) ||
+      (ownerPrevious != s_previousOwnerGroups.end() && !ownerPrevious->second.empty());
   if (hasPreviousPartner) {
     ++s_perspectiveMatchable;
   }
@@ -2005,6 +3137,7 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
           .sourceUniformData = uniformLayout.sourceUniformData,
           .uniformData = interpolatedBuffer.data(),
           .uniformSize = uniformLayout.uniformSize,
+          .vaRangesOffset = uniformLayout.vaRangesOffset,
           .projectionOffset = uniformLayout.projectionOffset,
           .positionOffset = uniformLayout.positionOffset,
           .normalOffset = uniformLayout.normalOffset,

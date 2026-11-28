@@ -2269,7 +2269,8 @@ struct CachedPipelineState;
 static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPrimitive prim, GXVtxFmt fmt,
                                  u16 vtxCount, gfx::Range vertRange, uint16_t usedPnMtxMask,
                                  HashType matrixTopologySignature,
-                                 HashType geometrySignature, bool interpolationIdentityActive);
+                                 HashType geometrySignature, bool interpolationIdentityActive,
+                                 const uint8_t* decodedVerts, uint32_t decodedVertBytes);
 
 // The per-draw geometry signature, matrix-usage mask and draw-identity hashes exist purely to feed frame interpolation (build_uniform consumes them only after its `frame_interpolation_fps() == 0` early-out).
 static inline bool frame_interpolation_identity_needed() noexcept {
@@ -2507,9 +2508,12 @@ static uint32_t vertex_demand(const CachedPipelineState& state, u16 vtxCount, ui
 
 // Pushes a draw's vertices: decoded for vertex-input pipelines, raw for vertex pulling.
 static gfx::Range push_draw_vertices(const CachedPipelineState& state, const uint8_t* vertices, u16 vtxCount,
-                                     uint32_t rawBytes) {
+                                     uint32_t rawBytes, const uint8_t** outDecoded = nullptr,
+                                     uint32_t* outDecodedBytes = nullptr) {
   const u32 stride = state.decoder.nativeStride;
   if (stride == 0) {
+    if (outDecoded) *outDecoded = nullptr;
+    if (outDecodedBytes) *outDecodedBytes = 0;
     return gfx::push_verts(vertices, rawBytes);
   }
   // The decoder writes one attribute column at a time; staging is write-combine memory that wants
@@ -2523,6 +2527,8 @@ static gfx::Range push_draw_vertices(const CachedPipelineState& state, const uin
   gfx::Range range;
   u8* dst = gfx::map_verts_strided(bytes, stride, range);
   std::memcpy(dst, scratch.data(), bytes);
+  if (outDecoded) *outDecoded = scratch.data();
+  if (outDecodedBytes) *outDecodedBytes = static_cast<uint32_t>(bytes);
   return range;
 }
 
@@ -2603,7 +2609,10 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
     if (!admit_draw(*state, prim, vtxCount, vertexBytes))
       throw gfx::StagingCapacityError("Raw draw does not fit after capacity submission");
   }
-  const gfx::Range vertRange = push_draw_vertices(*state, vertices, vtxCount, vertexBytes);
+  const uint8_t* decodedVerts = nullptr;
+  uint32_t decodedVertBytes = 0;
+  const gfx::Range vertRange = push_draw_vertices(*state, vertices, vtxCount, vertexBytes,
+                                                  &decodedVerts, &decodedVertBytes);
   const bool interpolationIdentityActive = frame_interpolation_identity_needed();
   const PnMtxUsage matrixUsage = interpolationIdentityActive
                                      ? pn_mtx_usage(vertices, vtxCount, vtxSize)
@@ -2611,7 +2620,7 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
   handle_draw_unmerged(*state, prim, fmt, vtxCount, vertRange,
                        matrixUsage.mask, matrixUsage.topologySignature,
                        interpolationIdentityActive ? draw_geometry_signature(fmt, vertices, vtxCount, vtxSize) : 0,
-                       interpolationIdentityActive);
+                       interpolationIdentityActive, decodedVerts, decodedVertBytes);
   return true;
 }
 
@@ -2895,6 +2904,12 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
 
 
   if (!has_complete_primitive(prim, vtxCount) || skip_effect_draw(vtxCount)) {
+    if (frame_interpolation_diag_enabled() && has_complete_primitive(prim, vtxCount)) UNLIKELY {
+      const uint8_t kind = g_gxState.projType == GX_ORTHOGRAPHIC
+                               ? 6u
+                               : static_cast<uint8_t>((g_gxState.drawOwner.tableKind >> 8) & 0xFu);
+      diag_note_non_interp_draw(kind, g_gxState.projType == GX_ORTHOGRAPHIC, true, false);
+    }
     pos += totalVtxBytes;
     return true;
   }
@@ -2983,7 +2998,10 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   }
   if (!admit_draw(pipelineState, prim, vtxCount, totalVtxBytes, mergeTarget != nullptr)) throw gfx::StagingBatchFull{};
   const uint8_t* vertices = data + pos;
-  gfx::Range vertRange = push_draw_vertices(pipelineState, vertices, vtxCount, totalVtxBytes);
+  const uint8_t* decodedVerts = nullptr;
+  uint32_t decodedVertBytes = 0;
+  gfx::Range vertRange = push_draw_vertices(pipelineState, vertices, vtxCount, totalVtxBytes,
+                                            &decodedVerts, &decodedVertBytes);
   pos += totalVtxBytes;
   if (auto* lastDraw = mergeTarget) {
       const auto& indexTemplate = cached_index_template(prim, vtxCount);
@@ -3004,6 +3022,15 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
       // This primitive now renders through the draw we merged into, so its palette slots belong to that draw's interpolation snapshot as well.
       if (s_lastDrawRecordedInterpolation) UNLIKELY {
         extend_interpolation_draw(pn_mtx_mask(vertices, vtxCount, vtxSize));
+        if (decodedVerts != nullptr && decodedVertBytes > 0) {
+          extend_interpolation_draw_vertices(decodedVerts, decodedVertBytes);
+        }
+      }
+      if (frame_interpolation_diag_enabled()) UNLIKELY {
+        const uint8_t kind = g_gxState.projType == GX_ORTHOGRAPHIC
+                                 ? 6u
+                                 : static_cast<uint8_t>((g_gxState.drawOwner.tableKind >> 8) & 0xFu);
+        diag_note_non_interp_draw(kind, g_gxState.projType == GX_ORTHOGRAPHIC, false, true);
       }
       return true;
   }
@@ -3015,7 +3042,7 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   handle_draw_unmerged(pipelineState, prim, fmt, vtxCount, vertRange,
                        matrixUsage.mask, matrixUsage.topologySignature,
                        interpolationIdentityActive ? draw_geometry_signature(fmt, vertices, vtxCount, vtxSize) : 0,
-                       interpolationIdentityActive);
+                       interpolationIdentityActive, decodedVerts, decodedVertBytes);
   return true;
 }
 
@@ -3023,7 +3050,8 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
                                  u16 vtxCount,
                                  gfx::Range vertRange, uint16_t usedPnMtxMask,
                                  HashType matrixTopologySignature,
-                                 HashType geometrySignature, bool interpolationIdentityActive) {
+                                 HashType geometrySignature, bool interpolationIdentityActive,
+                                 const uint8_t* decodedVerts, uint32_t decodedVertBytes) {
   ZoneScoped;
   // GX_CULL_ALL rasterizes nothing on hardware - no color, no depth.
   if (g_gxState.cullMode == GX_CULL_ALL && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS)
@@ -3085,10 +3113,31 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
         .matrixTopology = matrixTopologySignature,
     };
   }
+  if (frame_interpolation_diag_enabled()) UNLIKELY {
+    if (!interpolationIdentityActive) {
+      const uint8_t kind = g_gxState.projType == GX_ORTHOGRAPHIC
+                               ? 6u
+                               : static_cast<uint8_t>((g_gxState.drawOwner.tableKind >> 8) & 0xFu);
+      diag_note_non_interp_draw(kind, g_gxState.projType == GX_ORTHOGRAPHIC, false, false);
+    } else {
+      uint64_t posAddr = 0;
+      uint64_t vtxHash = geometrySignature;
+      if (g_gxState.vtxDesc[GX_VA_POS] == GX_INDEX8 || g_gxState.vtxDesc[GX_VA_POS] == GX_INDEX16) {
+        const auto& arr = g_gxState.arrays[GX_VA_POS];
+        posAddr = reinterpret_cast<uintptr_t>(arr.data);
+        if (arr.data != nullptr && arr.size > 0) {
+          const size_t n = std::min<size_t>(arr.size, 4096u);
+          vtxHash = xxh3_hash_s(arr.data, n);
+        }
+      }
+      diag_set_draw_vertex_info(posAddr, vtxHash);
+    }
+  }
   const auto uniformRanges =
       build_uniform(info, vertRange.offset, ranges, drawIdentity, interpolationIdentityActive,
                     usedPnMtxMask);
   s_lastDrawRecordedInterpolation = interpolationIdentityActive;
+  ++g_gxState.drawOwner.drawOrdinal;
 
   uint32_t instanceCount = 1;
   if (prim == GX_LINES) {
@@ -3112,6 +3161,32 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
       .dstAlpha = pipelineState.dstAlpha,
       .vtxStride = nativeStride,
   });
+  if (interpolationIdentityActive && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS) UNLIKELY {
+    if (decodedVerts != nullptr && decodedVertBytes > 0 &&
+        pipelineState.decoder.posOffset != NativeVertexLayout::None) {
+      uint32_t passIdx = UINT32_MAX, cmdIdx = UINT32_MAX;
+      if (gfx::get_last_gx_draw_location(passIdx, cmdIdx)) {
+        attach_interpolation_draw_vertices(passIdx, cmdIdx, nativeStride, pipelineState.decoder.posOffset,
+                                           pipelineState.decoder.nrmOffset, pipelineState.decoder.nrmCount,
+                                           decodedVerts, decodedVertBytes,
+                                           g_gxState.vtxDesc[GX_VA_POS] == GX_DIRECT);
+      }
+    } else if (nativeStride == 0) {
+      const auto posDesc = g_gxState.vtxDesc[GX_VA_POS];
+      if (posDesc == GX_INDEX8 || posDesc == GX_INDEX16) {
+        const auto& posArr = g_gxState.arrays[GX_VA_POS];
+        const auto& posAttr = g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
+        const auto nrmDesc = g_gxState.vtxDesc[GX_VA_NRM];
+        const bool hasNrm = (nrmDesc == GX_INDEX8 || nrmDesc == GX_INDEX16);
+        const auto& nrmArr = g_gxState.arrays[GX_VA_NRM];
+        const auto& nrmAttr = g_gxState.vtxFmts[fmt].attrs[GX_VA_NRM];
+        attach_interpolation_pull_arrays(
+            posArr.data, posArr.size, posArr.stride, posAttr.type, posAttr.cnt, posAttr.frac, posArr.le,
+            hasNrm ? nrmArr.data : nullptr, hasNrm ? nrmArr.size : 0u, hasNrm ? nrmArr.stride : 0u,
+            nrmAttr.type, nrmAttr.cnt, nrmAttr.frac, nrmArr.le);
+      }
+    }
+  }
   if (g_gxState.projType != GX_ORTHOGRAPHIC && gfx::frame_gen_lite::enabled()) UNLIKELY {
     // 60 FPS Lite: the projection as the vertex shader applies it (shader_info.cpp
     // effective_projection), so the reprojection undoes exactly what drew the depth.
@@ -3283,6 +3358,14 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
   } else if (subCmd == GX_LOAD_AURORA_DEBUG_MARKER_INSERT) {
     auto label = read_string(data, pos, size, bigEndian);
     gfx::insert_debug_marker(std::move(label));
+  } else if (subCmd == GX_LOAD_AURORA_DRAW_OWNER) {
+    CHECK(pos + 16 <= size, "GX_LOAD_AURORA_DRAW_OWNER read overrun");
+    g_gxState.drawOwner.obj = read_u32(data + pos, bigEndian);
+    g_gxState.drawOwner.func = read_u32(data + pos + 4, bigEndian);
+    g_gxState.drawOwner.tableKind = read_u32(data + pos + 8, bigEndian);
+    g_gxState.drawOwner.life = read_u32(data + pos + 12, bigEndian);
+    g_gxState.drawOwner.drawOrdinal = 0;
+    pos += 16;
   }
 
   else {

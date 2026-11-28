@@ -457,6 +457,16 @@ struct GXState {
   void invalidateXfReg(u32 reg) { xfRegCacheValid[reg >> 6] &= ~(u64{1} << (reg & 63)); }
 
   void clearVtxSizeCache() { lastVtxFmt = GX_MAX_VTXFMT; }
+
+  // Game-level draw owner tag (GXSetDrawOwner, after CubeEvil4 patch 0137).
+  struct DrawOwner {
+    u32 obj = 0;
+    u32 func = 0;
+    u32 tableKind = 0xFFu;
+    u32 life = 0xFFFFFFFFu;
+    u32 drawOrdinal = 0;
+  };
+  DrawOwner drawOwner{};
 };
 extern GXState g_gxState;
 struct ShaderInfo;

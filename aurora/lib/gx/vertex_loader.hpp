@@ -63,6 +63,9 @@ struct VertexDecoder {
   u32 rawStride = 0;
   u32 nativeStride = 0;
   u32 stepCount = 0;
+  u8 posOffset = NativeVertexLayout::None;
+  u8 nrmOffset = NativeVertexLayout::None;
+  u8 nrmCount = 0;
   std::array<VertexDecodeStep, 24> steps{};
 };
 

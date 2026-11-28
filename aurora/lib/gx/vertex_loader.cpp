@@ -343,10 +343,13 @@ void build_vertex_decoder(VertexDecoder& out, const ShaderConfig& config, const 
   }
 
   if (layout.posLocation != NativeVertexLayout::None) {
+    out.posOffset = layout.locations[layout.posLocation].offset;
     const auto& pos = config.attrs[GX_VA_POS];
     vec_step(GX_VA_POS, pos.cnt, 3, pos.offset, 0, layout.posLocation);
   }
   if (layout.nrmLocation != NativeVertexLayout::None) {
+    out.nrmOffset = layout.locations[layout.nrmLocation].offset;
+    out.nrmCount = layout.nrmCount;
     const auto& nrm = config.attrs[GX_VA_NRM];
     const u32 groupBytes = 3 * vec_comp_size(nrm.compType);
     const Src src = source_of(nrm);

@@ -1679,6 +1679,42 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         s_lastPresentAnchorNanos = anchorNanos;
         aurora_set_present_drain(drained);
         aurora_set_present_schedule(anchorNanos, periodNanos);
+        static const bool s_sixtyDiagVi = [] {
+            const char* v = std::getenv("RE4_60FPS_DIAG");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (s_sixtyDiagVi) {
+            static Clock::time_point s_dStart{};
+            static uint32_t s_dFrames = 0, s_dLate = 0, s_dRetraces = 0, s_dDrained = 0;
+            static uint64_t s_dLastLateSeal = 0, s_dLastUnsafe = 0, s_dLastSkip = 0;
+            const auto dNow = Clock::now();
+            if (s_dStart == Clock::time_point{}) s_dStart = dNow;
+            ++s_dFrames;
+            if (retracesElapsed > frameRetraces) ++s_dLate;
+            s_dRetraces += retracesElapsed;
+            if (drained) ++s_dDrained;
+            const double span = std::chrono::duration<double>(dNow - s_dStart).count();
+            if (span >= 1.0) {
+                AuroraFrameInterpolationDiagnostics d{};
+                aurora_get_frame_interpolation_diagnostics(&d);
+                const uint64_t skipTot = aurora_skipped_frames_total();
+                RT_LOGF(RT_TAG_VI,
+                        "[60diag-vi] span=%.2fs game=%.1ffps late=%u/%u retrAvg=%.2f lateSeal=%llu unsafe=%llu "
+                        "fskip=%llu drainProd=%u held(menu/rifle/adapt)=%d/%d/%d slots=%u/%u\n",
+                        span, s_dFrames / span, s_dLate, s_dFrames,
+                        s_dFrames ? static_cast<double>(s_dRetraces) / s_dFrames : 0.0,
+                        static_cast<unsigned long long>(d.lateSealDrops >= s_dLastLateSeal ? d.lateSealDrops - s_dLastLateSeal : d.lateSealDrops),
+                        static_cast<unsigned long long>(d.framesReplayUnsafe >= s_dLastUnsafe ? d.framesReplayUnsafe - s_dLastUnsafe : d.framesReplayUnsafe),
+                        static_cast<unsigned long long>(skipTot - s_dLastSkip), s_dDrained,
+                        GameTweaks::MenuScreen() ? 1 : 0, GameTweaks::RifleHold() ? 1 : 0,
+                        DisplaySettings::SixtyHeldForPerformance() ? 1 : 0, d.activeSamples, d.targetSamples);
+                s_dStart = dNow;
+                s_dFrames = s_dLate = s_dRetraces = s_dDrained = 0;
+                s_dLastLateSeal = d.lateSealDrops;
+                s_dLastUnsafe = d.framesReplayUnsafe;
+                s_dLastSkip = skipTot;
+            }
+        }
         {
             static Clock::time_point s_anchorLogStart{};
             static uint32_t s_anchorFrames = 0, s_anchorPushed = 0, s_anchorDrained = 0;

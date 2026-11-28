@@ -40,6 +40,14 @@ void GXInsertDebugMarker(const char* label) {
   GXWriteString(label);
 }
 
+void GXSetDrawOwner(u32 obj, u32 func, u32 tableKind, u32 life) {
+  GX_WRITE_AURORA(GX_LOAD_AURORA_DRAW_OWNER);
+  GX_WRITE_U32(obj);
+  GX_WRITE_U32(func);
+  GX_WRITE_U32(tableKind);
+  GX_WRITE_U32(life);
+}
+
 void AuroraSetViewportPolicy(AuroraViewportPolicy policy) {
   AURORA_GX_SYNC(Settings);
   const bool changed = g_gxState.viewportPolicy != policy;

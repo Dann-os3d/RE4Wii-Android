@@ -63,6 +63,8 @@ extern "C" {
 
 #define GX_LOAD_AURORA_INVALIDATE_TEX_ALL 0x0035
 
+#define GX_LOAD_AURORA_DRAW_OWNER 0x0036
+
 
 /*
  * Debug marker stuff
@@ -83,6 +85,9 @@ void GXPopDebugGroup();
  * Sends a debug marker to the backend graphics API. These may show in debugging tools such as RenderDoc.
  */
 void GXInsertDebugMarker(const char* label);
+
+/** Tags subsequent GX draws with their game-level owner (obj, func, table|kind<<8, life). */
+void GXSetDrawOwner(u32 obj, u32 func, u32 tableKind, u32 life);
 
 typedef enum _AuroraViewportPolicy {
   AURORA_VIEWPORT_FIT = 0,     // Preserve logical aspect in the content framebuffer

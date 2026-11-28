@@ -681,6 +681,14 @@ void AdaptiveSixtyTick() {
     // A longer window spans a pause or a load: no verdict.
     const double rate = span > 1.5 ? 60.0 : (timing.totalNewMotionCount - s_motionBase) / span;
     restartWindow();
+    static const bool s_diagAdapt = [] {
+        const char* v = std::getenv("RE4_60FPS_DIAG");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (s_diagAdapt) {
+        RT_LOGF(RT_TAG_VI, "[60diag-adapt] rate=%.1f/s min=%.1f badWin=%d held=%d holdSec=%d\n",
+                rate, s_minRate, s_badWindows, g_sixtyHeld.load(std::memory_order_relaxed) ? 1 : 0, s_holdSeconds);
+    }
     if (rate >= s_minRate) {
         s_badWindows = 0;
         if (s_goodSince == SteadyClock::time_point{}) s_goodSince = now;

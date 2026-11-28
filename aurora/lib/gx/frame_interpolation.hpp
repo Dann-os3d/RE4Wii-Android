@@ -78,6 +78,7 @@ struct InterpolationBlendCapture {
 struct InterpolatedUniformLayout {
   const uint8_t* sourceUniformData = nullptr;
   size_t uniformSize = 0;
+  size_t vaRangesOffset = 32;
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
@@ -118,6 +119,11 @@ void begin_frame_interpolation() noexcept;
 void finalize_frame_interpolation() noexcept;
 // Fills the observability snapshot behind aurora_get_frame_interpolation_diagnostics.
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept;
+// Step 1 diagnostics (RE4_60FPS_DIAG=1, off by default).
+bool frame_interpolation_diag_enabled() noexcept;
+void diag_note_non_interp_draw(uint8_t kind, bool ortho, bool skippedEffect, bool merged) noexcept;
+void diag_note_dropped_pipeline() noexcept;
+void diag_set_draw_vertex_info(uint64_t posArrayAddr, uint64_t vertexContentHash) noexcept;
 bool has_interpolated_frame() noexcept;
 uint32_t interpolated_frame_count() noexcept;
 void mark_frame_interpolation_replay_unsafe() noexcept;
@@ -139,6 +145,21 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.
 void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept;
+
+// Attaches decoded CPU vertex data for the draw just recorded (for CPU-skinned vertex blending,
+// after CubeEvil4 BlendDraw, GPL-3.0) and appends vertices of merged strips.
+void attach_interpolation_draw_vertices(uint32_t passIndex, uint32_t commandIndex, uint32_t stride,
+                                        uint8_t posOffset, uint8_t nrmOffset, uint8_t nrmCount,
+                                        const uint8_t* decodedData, uint32_t decodedBytes,
+                                        bool posDirect) noexcept;
+void extend_interpolation_draw_vertices(const uint8_t* decodedData, uint32_t decodedBytes) noexcept;
+// Vertex-pulling counterpart: snapshots indexed GX_VA_POS / GX_VA_NRM guest arrays (deduped per
+// unique array per frame) so finalize_frame_interpolation() blends CPU-skinned arrays in g_storage
+// and patches vaRanges[0..1] in the interpolated uniform blocks.
+void attach_interpolation_pull_arrays(const void* posData, uint32_t posSize, uint8_t posStride,
+                                      GXCompType posType, GXCompCnt posCnt, uint8_t posFrac, bool posLe,
+                                      const void* nrmData, uint32_t nrmSize, uint8_t nrmStride,
+                                      GXCompType nrmType, GXCompCnt nrmCnt, uint8_t nrmFrac, bool nrmLe) noexcept;
 
 bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                            float weight, Mat3x4<float>& output) noexcept;

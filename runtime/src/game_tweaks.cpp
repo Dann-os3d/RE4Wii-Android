@@ -3,6 +3,7 @@
 #include "hle_stubs.h"
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
+#include <dolphin/gx/GXAurora.h>
 #include "det_clock.h"
 #include "display_settings.h"
 #include "memory.h"
@@ -658,13 +659,17 @@ void UpdateMenuScreen() {
     // Adaptive 60 FPS (DisplaySettings): a steady 30 while this phone cannot hold 60 here.
     const bool sixtyHeld = DisplaySettings::SixtyHeldForPerformance();
     aurora_set_frame_gen_lite_held(menu || framed || now < s_liteFree || sixtyHeld);
-    // 60 FPS Full also holds a steady 30 while Leon holds the bolt-action Rifle (weapon_no 9) or the
-    // infrared scope shows (STA_THERMO_GRAPH 37): on Mali phones the in-between pictures doubled his hand
-    // and the rifle through the bolt and reload, and smeared the thermal picture (1.1 reports, Mali-G57
-    // and Mali-G720 screen recording); 30 FPS was clean on both. Not reproduced on Windows.
+    // With OT owner tags + CPU-skinned vertex blending (RE4_RIFLE_60FPS=1 default), weapon 9
+    // (bolt-action rifle) no longer doubles Leon's hand/rifle during bolt & reload; keep the 30 FPS
+    // hold only for the infrared thermal scope (STA_THERMO_GRAPH 37). RE4_RIFLE_60FPS=0 restores
+    // the old weapon-9 hold.
+    static const bool s_rifle60 = [] {
+        const char* v = std::getenv("RE4_RIFLE_60FPS");
+        return v == nullptr || v[0] != '0';
+    }();
     uint32_t wepWord = 0;
-    const bool rifleHold = game && ((Memory::TryRead32(pg + 0x4FC0u, wepWord) && (wepWord >> 24) == 0x09u) ||
-                                    StatusBit(pg, 37));
+    const bool wep9Hold = !s_rifle60 && Memory::TryRead32(pg + 0x4FC0u, wepWord) && (wepWord >> 24) == 0x09u;
+    const bool rifleHold = game && (wep9Hold || StatusBit(pg, 37));
     g_rifleHold.store(rifleHold, std::memory_order_relaxed);
     static int s_rifleHold = -1;
     if (static_cast<int>(rifleHold) != s_rifleHold) {
@@ -2791,4 +2796,119 @@ extern "C" void FilterTrans_800FB8AC(CpuContext* ctx) {
     ctx->gpr[1] = sp;
 }
 PPC_NATIVE_OVERRIDE_VOID(800FB8AC, FilterTrans_800FB8AC, (CpuContext* ctx), (ctx));
+
+// ExecOt (Wii 0x8016AC88): owner classification of ordering-table entries (object, callback,
+// table+kind, effect life) for the GX FIFO owner tags, following CubeEvil4's patch 0137 (GPL-3.0).
+namespace {
+constexpr uint32_t kOtWorkAddr = 0x803527C8u;      // g_OtWork[23], 8 bytes each
+constexpr uint32_t kEmMgrArrayPtr = 0x8032E274u;   // EmMgr.pArray (60 x 0xE04)
+constexpr uint32_t kEmMgrCount = 60u;
+constexpr uint32_t kEmMgrStride = 0xE04u;
+constexpr uint32_t kPPLGlobal = 0x8043DEA0u;       // pPL
+constexpr uint32_t kPSUBGlobal = 0x8043DEA4u;      // pSUB (Ashley)
+constexpr uint32_t kEspSysGlobal = 0x8043DE90u;    // g_pEspSys
+
+uint8_t ClassifyOtOwner(uint32_t data, uint32_t fn, uint32_t table, uint32_t& outLife) {
+    outLife = 0xFFFFFFFFu;
+    (void)fn;
+    uint32_t pl = 0, sub = 0;
+    if ((Memory::TryRead32(kPPLGlobal, pl) && pl != 0 && data == pl) ||
+        (Memory::TryRead32(kPSUBGlobal, sub) && sub != 0 && data == sub)) {
+        return 1u; // Leon / Ashley
+    }
+    uint32_t espSys = 0, espArr = 0, espN = 0;
+    if (Memory::TryRead32(kEspSysGlobal, espSys) && espSys >= 0x80000000u && espSys < 0x98000000u &&
+        Memory::TryRead32(espSys + 0xC5E0u, espArr) && espArr >= 0x80000000u && espArr < 0x98000000u &&
+        Memory::TryRead32(espSys + 0xC5E8u, espN) && espN <= 4096u) {
+        if (data >= espArr && data < espArr + espN * 0x150u && ((data - espArr) % 0x150u) == 0u) {
+            uint32_t idWord = 0;
+            uint32_t lifeWord = 0;
+            if (Memory::TryRead32(data + 0x10u, idWord) && Memory::TryRead32(data + 0xB4u, lifeWord)) {
+                const uint32_t id = (idWord >> 16) & 0xFFu;
+                const uint32_t life = lifeWord & 0xFFFFu; // m_Life_time at +0xB6
+                outLife = (id << 16) | life;
+            }
+            return 4u; // Effect / particle
+        }
+    }
+    uint32_t emArr = 0;
+    if (Memory::TryRead32(kEmMgrArrayPtr, emArr) && emArr >= 0x80000000u && emArr < 0x98000000u) {
+        if (data >= emArr && data < emArr + kEmMgrCount * kEmMgrStride) {
+            const uint32_t base = emArr + ((data - emArr) / kEmMgrStride) * kEmMgrStride;
+            uint32_t idWord = 0;
+            if (Memory::TryRead32(base + 0x100u, idWord)) {
+                const uint8_t emId = static_cast<uint8_t>(idWord >> 24);
+                return emId < 0x40u ? 2u : 3u; // Enemy vs MapObj prop
+            }
+            return 2u;
+        }
+    }
+    if (table == 2u || table == 7u || table == 8u) {
+        return 5u; // Shadow
+    }
+    if (table >= 18u || table == 3u || table == 5u || table == 12u) {
+        return 6u; // HUD / screen / subscreen
+    }
+    return 3u; // MapObj / world / scroll
+}
+} // namespace
+
+// OT owner tagging for 60 FPS interpolation (after CubeEvil4 patch 0137-ot-owner-tags.patch, GPL-3.0).
+// This replaces the translated ExecOt (PPC_NATIVE_OVERRIDE_VOID makes func_8016AC88 call this function),
+// so it always walks the table itself, like the game's ExecOt; it only adds the owner tags while 60 FPS
+// is active (or RE4_60FPS_DIAG=1). RE4_60FPS_OWNERS=0 disables owner tagging.
+extern "C" void ExecOt_HLE_8016AC88(CpuContext* ctx) {
+    static const bool s_diag = [] {
+        const char* v = std::getenv("RE4_60FPS_DIAG");
+        return v != nullptr && v[0] == '1';
+    }();
+    static const bool s_owners = [] {
+        const char* v = std::getenv("RE4_60FPS_OWNERS");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool active = s_diag || (s_owners && aurora_frame_generation_active());
+    const uint32_t type = ctx->gpr[3];
+    const uint32_t w = kOtWorkAddr + (type << 3);
+    const uint32_t r13 = ctx->gpr[13];
+    Memory::Write32(r13 - 26136u, type);
+    const uint16_t max = Memory::Read16(w + 4u);
+    const uint32_t list = Memory::Read32(w);
+    Memory::Write16(w + 6u, 0u);
+    uint32_t p = list + (static_cast<uint32_t>(max - 1u) << 4);
+    uint32_t count = 0;
+    const uint32_t sp = ctx->gpr[1];
+    Memory::Write32(sp - 32u, sp);
+    ctx->gpr[1] = sp - 32u;
+    while (p != 0u) {
+        const uint32_t data = Memory::Read32(p);
+        if (data != 0u) {
+            const uint32_t fn = Memory::Read32(p + 4u);
+            if (active) {
+                uint32_t life = 0xFFFFFFFFu;
+                const uint8_t kind = ClassifyOtOwner(data, fn, type, life);
+                GXSetDrawOwner(data, fn, (type & 0xFFu) | (static_cast<uint32_t>(kind) << 8), life);
+            }
+            ctx->gpr[3] = data;
+            ctx->ctr = fn;
+            InvokeIndirectCpu(fn, ctx);
+            const uint16_t prevKind = Memory::Read16(p + 12u);
+            Memory::Write16(w + 6u, prevKind);
+            ++count;
+        }
+        p = Memory::Read32(p + 8u);
+    }
+    if (active) {
+        GXSetDrawOwner(0u, 0u, 0xFFu, 0xFFFFFFFFu);
+    }
+    ctx->gpr[3] = 7u;
+    ctx->gpr[4] = 0u;
+    ctx->gpr[5] = 1u;
+    ctx->gpr[6] = 7u;
+    ctx->gpr[7] = 0u;
+    InvokeDirectCpu<0x801A5764u>(ctx);
+    Memory::Write32(r13 - 26136u, 23u);
+    ctx->gpr[1] = sp;
+    ctx->gpr[3] = count;
+}
+PPC_NATIVE_OVERRIDE_VOID(8016AC88, ExecOt_HLE_8016AC88, (CpuContext* ctx), (ctx));
 

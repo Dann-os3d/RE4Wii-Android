@@ -420,6 +420,11 @@ template <typename DrawData>
 void push_draw_command(DrawData data);
 template <typename DrawData>
 DrawData* get_last_draw_command();
+// Stable (pass, command) handle for the last GX draw in the current frame, and writer for its
+// CPU-blended vertex range during finalize_frame_interpolation().
+bool get_last_gx_draw_location(uint32_t& passIndex, uint32_t& commandIndex) noexcept;
+void set_gx_draw_interpolated_vert_range(uint32_t passIndex, uint32_t commandIndex, uint32_t sample,
+                                         Range range) noexcept;
 
 template <typename PipelineConfig>
 PipelineRef pipeline_ref(const PipelineConfig& config);

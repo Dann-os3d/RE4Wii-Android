@@ -167,13 +167,18 @@ void clear_shader_module_cache() {
 }
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, DrawEncodeState& state,
-            bool requireReadyPipeline, const gfx::Range* uniformRangeOverride) {
+            bool requireReadyPipeline, const gfx::Range* uniformRangeOverride,
+            const gfx::Range* vertRangeOverride) {
   if (!gfx::bind_pipeline(data.pipeline, pass, state.currentPipeline, requireReadyPipeline)) {
+    if (frame_interpolation_diag_enabled()) UNLIKELY {
+      diag_note_dropped_pipeline();
+    }
     return;
   }
 
   // An interpolated presentation slot re-encodes the identical draw with only this range replaced; overriding here avoids copying the whole DrawData per draw per slot.
   const gfx::Range& uniformRange = uniformRangeOverride != nullptr ? *uniformRangeOverride : data.uniformRange;
+  const gfx::Range& vertRange = vertRangeOverride != nullptr ? *vertRangeOverride : data.vertRange;
   // Draws that reuse the previous draw's uniform block (gx/shader_info.cpp build_uniform) keep the binding.
   if (uniformRange.offset != state.uniformOffset) {
     const std::array offsets{uniformRange.offset};
@@ -204,8 +209,8 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, DrawEncod
       pass.SetIndexBuffer(gfx::g_indexBuffer, wgpu::IndexFormat::Uint16, 0, wgpu::kWholeSize);
       state.indexBufferBound = true;
     }
-    pass.SetVertexBuffer(0, gfx::g_vertexBuffer, data.vertRange.offset, wgpu::kWholeSize);
-    pass.SetVertexBuffer(1, gfx::g_vertexBuffer, data.vertRange.offset + data.vtxStride, wgpu::kWholeSize);
+    pass.SetVertexBuffer(0, gfx::g_vertexBuffer, vertRange.offset, wgpu::kWholeSize);
+    pass.SetVertexBuffer(1, gfx::g_vertexBuffer, vertRange.offset + data.vtxStride, wgpu::kWholeSize);
     state.vertexBufferBound = false;
     pass.DrawIndexed(data.indexCount, data.instanceCount,
                      static_cast<uint32_t>(data.idxRange.offset / sizeof(uint16_t)));
@@ -224,7 +229,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, DrawEncod
     }
     pass.DrawIndexed(data.indexCount, data.instanceCount,
                      static_cast<uint32_t>(data.idxRange.offset / sizeof(uint16_t)),
-                     static_cast<int32_t>(data.vertRange.offset / data.vtxStride));
+                     static_cast<int32_t>(vertRange.offset / data.vtxStride));
     return;
   }
   if (!state.indexBufferBound) {

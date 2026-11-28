@@ -1268,6 +1268,91 @@ struct PresentationJob {
 
 // aurora_note_input_sample: the game's latest controller read, and the input age of each present.
 std::atomic<int64_t> g_inputSampleNanos{0};
+std::atomic<uint64_t> g_diagDroppedBacklog{0};
+std::atomic<uint64_t> g_diagDrainProducer{0};
+std::atomic<uint64_t> g_diagDrainEncode{0};
+std::atomic<uint64_t> g_diagSkipDraw{0};
+bool sixty_diag_enabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("RE4_60FPS_DIAG");
+    return v != nullptr && v[0] == '1';
+  }();
+  return on;
+}
+void record_sixty_diag_present(const PresentationJob& job) noexcept {
+  if (!sixty_diag_enabled()) return;
+  static PresentClock::time_point s_winStart{};
+  static PresentClock::time_point s_lastNew{};
+  static std::vector<double> s_dtMs;
+  static uint32_t s_new = 0, s_dup = 0, s_tot = 0, s_slid = 0;
+  static uint32_t s_lastSlidFrame = UINT32_MAX;
+  static double s_natAgeSum = 0.0, s_natAgeMax = 0.0;
+  static double s_intAgeSum = 0.0, s_intAgeMax = 0.0;
+  static uint32_t s_natAgeN = 0, s_intAgeN = 0;
+  static uint64_t s_baseBacklog = 0, s_baseDrainP = 0, s_baseDrainE = 0, s_baseSkip = 0;
+  const auto now = PresentClock::now();
+  if (s_winStart == PresentClock::time_point{}) s_winStart = now;
+  ++s_tot;
+  if (job.duplicated) {
+    ++s_dup;
+  } else {
+    ++s_new;
+    if (s_lastNew != PresentClock::time_point{}) {
+      const double dt = std::chrono::duration<double, std::milli>(now - s_lastNew).count();
+      if (dt > 0.0 && dt < 2000.0) s_dtMs.push_back(dt);
+    }
+    s_lastNew = now;
+  }
+  if (job.slidPeriods != 0 && job.logicalFrame != s_lastSlidFrame) {
+    s_lastSlidFrame = job.logicalFrame;
+    ++s_slid;
+  }
+  if (job.inputSampleAt != PresentClock::time_point{}) {
+    const double age = std::chrono::duration<double, std::milli>(now - job.inputSampleAt).count();
+    if (age >= 0.0 && age < 1000.0) {
+      if (job.interpolated) {
+        s_intAgeSum += age;
+        s_intAgeMax = (std::max)(s_intAgeMax, age);
+        ++s_intAgeN;
+      } else {
+        s_natAgeSum += age;
+        s_natAgeMax = (std::max)(s_natAgeMax, age);
+        ++s_natAgeN;
+      }
+    }
+  }
+  const double span = std::chrono::duration<double>(now - s_winStart).count();
+  if (span >= 1.0) {
+    double dtMin = 0.0, dtP50 = 0.0, dtP95 = 0.0, dtMax = 0.0;
+    if (!s_dtMs.empty()) {
+      std::sort(s_dtMs.begin(), s_dtMs.end());
+      dtMin = s_dtMs.front();
+      dtP50 = s_dtMs[s_dtMs.size() / 2];
+      dtP95 = s_dtMs[static_cast<size_t>((s_dtMs.size() - 1) * 0.95)];
+      dtMax = s_dtMs.back();
+    }
+    const uint64_t b = g_diagDroppedBacklog.load(std::memory_order_relaxed);
+    const uint64_t dp = g_diagDrainProducer.load(std::memory_order_relaxed);
+    const uint64_t de = g_diagDrainEncode.load(std::memory_order_relaxed);
+    const uint64_t fs = g_diagSkipDraw.load(std::memory_order_relaxed);
+    Log.info("[60diag-present] span={:.2f}s new={:.1f}/s ({}) dup={} tot={} drop(b/dp/de/fs)={}/{}/{}/{} "
+             "dt_ms(min/p50/p95/max)={:.1f}/{:.1f}/{:.1f}/{:.1f} | in_age nat={:.1f}/{:.1f} int={:.1f}/{:.1f} slid={}",
+             span, s_new / span, s_new, s_dup, s_tot,
+             b - s_baseBacklog, dp - s_baseDrainP, de - s_baseDrainE, fs - s_baseSkip,
+             dtMin, dtP50, dtP95, dtMax,
+             s_natAgeN ? s_natAgeSum / s_natAgeN : 0.0, s_natAgeMax,
+             s_intAgeN ? s_intAgeSum / s_intAgeN : 0.0, s_intAgeMax, s_slid);
+    s_winStart = now;
+    s_dtMs.clear();
+    s_new = s_dup = s_tot = s_slid = 0;
+    s_natAgeSum = s_natAgeMax = s_intAgeSum = s_intAgeMax = 0.0;
+    s_natAgeN = s_intAgeN = 0;
+    s_baseBacklog = b;
+    s_baseDrainP = dp;
+    s_baseDrainE = de;
+    s_baseSkip = fs;
+  }
+}
 void record_input_age(const PresentationJob& job) noexcept {
   if (job.inputSampleAt == PresentClock::time_point{}) return;
   static PresentClock::time_point s_windowStart{};
@@ -1533,6 +1618,7 @@ bool present_presentation_job(const PresentationJob& job) {
             presented = true;
             picture_rhythm_shown(shownVsync);
             record_input_age(job);
+            record_sixty_diag_present(job);
             record_successful_present(
                 job.interpolated, job.logicalFrame, acquireDuration, encodeDuration,
                 finishDuration, submitDuration, presentDuration,
@@ -1666,6 +1752,7 @@ void presenter_main() noexcept {
                               std::chrono::duration_cast<std::chrono::nanoseconds>(kBacklog).count();
         const bool lateWithNewer = !g_presenter.jobs.empty() && PresentClock::now() - job.presentAt > kBacklog;
         if (backedUp || lateWithNewer) {
+          g_diagDroppedBacklog.fetch_add(1, std::memory_order_relaxed);
           lock.unlock();
           g_presenter.cv.notify_all();  // wait_for_presenter_idle may be waiting for the queue to empty
           continue;
@@ -2175,6 +2262,7 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx) {
   if (ctx.drainSlot) {
     // Producer-side drain: render only the native frame on this vsync so the schedule reclaims
     // one display refresh without burst-presenting.
+    g_diagDrainProducer.fetch_add(1, std::memory_order_relaxed);
     ctx.interpolatedFrameCount = 0;
     ctx.replayInterpolatedFrames = false;
     ctx.lite = false;
@@ -2222,6 +2310,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   ZoneScopedN("Encode sealed frame");
   auto encoder = std::move(ctx.encoder);
   if (ctx.skipDraw) {
+    g_diagSkipDraw.fetch_add(1, std::memory_order_relaxed);
     // Frameskip: the staging copies already in the encoder and the cached texture bakes still go to
     // the GPU; the passes and the presentation do not, so the screen keeps the last picture.
     gfx::render_texture_bakes(sealedFrame, encoder);
@@ -2289,7 +2378,17 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
          ++interpolatedFrame) {
       gfx::render(sealedFrame, encoder, static_cast<int32_t>(interpolatedFrame), false);
       if (s_captureSlot != 0 && interpolatedFrame == 0) {
-        pendingFrameCapture = encode_frame_capture(encoder, ctx.presentSource);
+        if (s_captureSlot == 3) {
+          if (auto slotCap = encode_frame_capture(encoder, ctx.presentSource); slotCap.has_value()) {
+            const std::string basePath = slotCap->path;
+            slotCap->path = basePath + ".slot.bmp";
+            extraFrameCapture = std::move(slotCap);
+            // Re-arm for the native frame in this exact same group so both real + inserted save.
+            aurora_request_frame_capture(0, basePath.c_str());
+          }
+        } else {
+          pendingFrameCapture = encode_frame_capture(encoder, ctx.presentSource);
+        }
       }
       auto image =
           acquire_presentation_image(interpolatedFrame, ctx.snapshotWidth, ctx.snapshotHeight);
@@ -2407,7 +2506,15 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
     const auto rawAnchor = presentationJobs.front().presentAt;
     auto anchor = rawAnchor;
     const auto now = PresentClock::now();
+    // RE4_PRESENT_DRAIN_SLIDE=0 disables draining a latched +1 slot slide when encoding has
+    // already caught up (now <= rawAnchor) and disables adaptive presentLead pacing.
+    static const bool s_drainSlide = [] {
+      const char* v = std::getenv("RE4_PRESENT_DRAIN_SLIDE");
+      return v == nullptr || v[0] != '0';
+    }();
     if (present_drain_enabled()) {
+      static uint32_t s_caughtUpSlidStreak = 0;
+      const bool encodeCaughtUp = now <= rawAnchor;
       if (now > anchor) {
         const auto behind = std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor);
         const uint64_t steps = static_cast<uint64_t>(behind.count()) / spacingNanos + 1u;
@@ -2417,12 +2524,21 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
         anchor = s_lastGroupEnd;
       }
       const auto shift = std::chrono::duration_cast<std::chrono::nanoseconds>(anchor - rawAnchor);
-      // A group one slot late (the usual case on a GPU near its limit, e.g. Adreno 618 at 60 FPS Full)
-      // only slides by that slot and keeps both pictures; dropping there threw away nearly every
-      // in-between picture (2026-11-26 Redmi room 101: 30.8 new pictures/s, 123 of ~150 groups slid).
-      // Only a backlog of more than one slot drops an in-between slot.
-      if (shift > spacing + spacing / 2 && presentationJobs.size() > 1) {
+      if (shift.count() > 0 && encodeCaughtUp) {
+        ++s_caughtUpSlidStreak;
+      } else {
+        s_caughtUpSlidStreak = 0;
+      }
+      // A group one slot late because the GPU genuinely overran (now > rawAnchor, e.g. Adreno 618)
+      // keeps both pictures so it does not collapse to 30 fps. When encoding is caught up
+      // (now <= rawAnchor) for 2 consecutive frames yet s_lastGroupEnd keeps every group latched
+      // +1 slot (+16.7 ms input lag) behind from an earlier load spike, drop one in-between slot
+      // once to reclaim the grid and drop input age back to normal.
+      const bool drainLatchedSlide = s_drainSlide && encodeCaughtUp && s_caughtUpSlidStreak >= 2u;
+      if ((shift > spacing + spacing / 2 || drainLatchedSlide) && presentationJobs.size() > 1) {
         // Drop one in-between slot so this group takes one fewer vsync and drains the lead.
+        g_diagDrainEncode.fetch_add(1, std::memory_order_relaxed);
+        s_caughtUpSlidStreak = 0;
         presentationJobs.erase(presentationJobs.begin());
         for (size_t i = 0; i < presentationJobs.size(); ++i) {
           presentationJobs[i].presentAt = anchor + spacing * static_cast<int64_t>(i);
@@ -2477,7 +2593,28 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
     }();
     if (s_presentLead) {
       const uint64_t offset = (std::min)(kNativePresentOffsetNanos, spacingNanos / 2);
-      const std::chrono::nanoseconds lead{static_cast<int64_t>(spacingNanos - offset)};
+      const int64_t nominalLeadNs = static_cast<int64_t>(spacingNanos - offset);
+      int64_t leadNs = nominalLeadNs;
+      if (s_drainSlide) {
+        // Keep Slot 0's effective deadline (anchor - lead) at or after encode completion (now)
+        // so heavy scenes where encoding finishes past retrace + 6.5 ms do not present Slot 0
+        // late and Native on time (12 ms / 21 ms alternating judder). Smooth recovery avoids
+        // frame-to-frame deadline wiggle while keeping input latency minimal.
+        static int64_t s_adaptiveLeadNs = -1;
+        if (s_adaptiveLeadNs < 0 || s_adaptiveLeadNs > nominalLeadNs) {
+          s_adaptiveLeadNs = nominalLeadNs;
+        }
+        const int64_t roomNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(anchor - now).count();
+        const int64_t feasibleLeadNs = std::clamp<int64_t>(roomNs - 1'000'000, 0, nominalLeadNs);
+        if (feasibleLeadNs < s_adaptiveLeadNs) {
+          s_adaptiveLeadNs = feasibleLeadNs;
+        } else {
+          s_adaptiveLeadNs = (std::min)(nominalLeadNs, s_adaptiveLeadNs + 250'000);
+        }
+        leadNs = s_adaptiveLeadNs;
+      }
+      const std::chrono::nanoseconds lead{leadNs};
       for (auto& job : presentationJobs) {
         job.presentLead = lead;
       }

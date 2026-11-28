@@ -22,7 +22,15 @@ std::atomic_bool g_enabled{false};
 std::atomic_bool g_held{false};  // menus: the full interpolation instead
 std::atomic_bool g_olderStale{false};  // held since the last snapshot: the one before is another screen
 // Render thread only: snapshots left before the warp is used.
-int g_settle = 30;
+// RE4_LITE_FIX=0 restores the 30-frame (1 s) settle repeat after loads/holds.
+static int lite_settle_frames() noexcept {
+  static const int n = [] {
+    const char* v = std::getenv("RE4_LITE_FIX");
+    return (v != nullptr && v[0] == '0') ? 30 : 4;
+  }();
+  return n;
+}
+int g_settle = 4;
 
 std::mutex g_viewMutex;
 std::array<float, 12> g_view{};
@@ -827,7 +835,7 @@ void encode_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& c
   // after a held screen (5 s at that speed, 1 s at full). Not timed: the render thread's gaps
   // jitter past any threshold, and each repeat costs a full redraw.
   if (stale) {
-    g_settle = 30;
+    g_settle = lite_settle_frames();
   } else if (g_settle > 0) {
     --g_settle;
   }

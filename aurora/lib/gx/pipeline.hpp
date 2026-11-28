@@ -7,6 +7,7 @@ namespace aurora::gx {
 struct DrawData {
   gfx::PipelineRef pipeline;
   gfx::Range vertRange;
+  std::array<gfx::Range, MaxInterpolatedFrames> interpolatedVertRanges{};
   gfx::Range idxRange;
   gfx::Range uniformRange;
   std::array<gfx::Range, MaxInterpolatedFrames> interpolatedUniformRanges;
@@ -80,7 +81,8 @@ struct DrawEncodeState {
 };
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, DrawEncodeState& state,
-            bool requireReadyPipeline, const gfx::Range* uniformRangeOverride = nullptr);
+            bool requireReadyPipeline, const gfx::Range* uniformRangeOverride = nullptr,
+            const gfx::Range* vertRangeOverride = nullptr);
 
 void queue_surface(const u8* dlStart, uint32_t dlSize, bool bigEndian) noexcept;
 } // namespace aurora::gx

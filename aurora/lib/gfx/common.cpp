@@ -342,6 +342,9 @@ struct SealedFrameData {
   // The camera delta measured from the draws (preferred over the two views).
   std::array<float, 12> liteDelta{};
   bool liteDeltaSet = false;
+  // Ensures passInfo.paletteConvs run once on the first slot that renders (slot 0 in Full/Adaptive,
+  // or native otherwise), instead of after slot 0 has already sampled unbaked palette textures.
+  bool paletteConvsBaked = false;
 };
 
 // 60 FPS Lite replay of only the self-moving draws: with the frame's own uniforms (the mask) or
@@ -676,6 +679,31 @@ gx::DrawData* get_last_draw_command() {
     return nullptr;
   }
   return &last.data.draw.gx;
+}
+
+bool get_last_gx_draw_location(uint32_t& passIndex, uint32_t& commandIndex) noexcept {
+  if (g_currentRenderPass >= g_renderPasses.size() || g_renderPasses[g_currentRenderPass].commands.empty()) {
+    return false;
+  }
+  const auto& last = g_renderPasses[g_currentRenderPass].commands.back();
+  if (last.type != CommandType::Draw || last.data.draw.type != ShaderType::GX) {
+    return false;
+  }
+  passIndex = g_currentRenderPass;
+  commandIndex = static_cast<uint32_t>(g_renderPasses[g_currentRenderPass].commands.size() - 1);
+  return true;
+}
+
+void set_gx_draw_interpolated_vert_range(uint32_t passIndex, uint32_t commandIndex, uint32_t sample,
+                                         Range range) noexcept {
+  if (passIndex >= g_renderPasses.size() || commandIndex >= g_renderPasses[passIndex].commands.size()) {
+    return;
+  }
+  auto& cmd = g_renderPasses[passIndex].commands[commandIndex];
+  if (cmd.type == CommandType::Draw && cmd.data.draw.type == ShaderType::GX &&
+      sample < cmd.data.draw.gx.interpolatedVertRanges.size()) {
+    cmd.data.draw.gx.interpolatedVertRanges[sample] = range;
+  }
 }
 
 static void push_draw_command(ShaderDrawCommand data) {
@@ -1859,14 +1887,27 @@ static void encode_resolve(wgpu::CommandEncoder& cmd, const RenderPass& passInfo
 
 static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame,
                         bool finalize, DebugFrameData& debugFrame, const depth_peek::FrameMapping& depthMapping,
-                        const frame_gen_lite::SceneSplit* capture = nullptr, bool recycle = true) {
+                        const frame_gen_lite::SceneSplit* capture = nullptr, bool recycle = true,
+                        bool* paletteConvsBaked = nullptr) {
   ZoneScoped;
-  // Palette conversions, MSAA resolves and EFB copies depend on sealed frame state, not on the
-  // interpolation weight, so encode them on the native render and let replay slots sample them.
-  const bool encodeTextureBakes = interpolatedFrame < 0;
+  // RE4_60FPS_SLOT_BAKES=0 restores the old order where palette conversions and resolve-only EFB
+  // copies only ran on native (interpolatedFrame < 0), after slot 0 had already rendered.
+  static const bool s_slotBakesFix = [] {
+    const char* v = std::getenv("RE4_60FPS_SLOT_BAKES");
+    return v == nullptr || v[0] != '0';
+  }();
+  // The game's own render (interpolatedFrame < 0) always runs them, exactly as before, so 30 FPS is
+  // unchanged (skipping them there broke menus on Android: stale EFB / palette textures). In 60 FPS,
+  // slot 0 renders before the game's own picture, so it also runs the palette conversions once and
+  // every in-between slot runs the resolve-only EFB copies (back-to-back color + depth / blur chains),
+  // so later passes in that slot sample the matching half-way EFB instead of stale data.
+  const bool slotBakes = s_slotBakesFix && interpolatedFrame >= 0;
+  const bool runPaletteConvs =
+      interpolatedFrame < 0 || (slotBakes && paletteConvsBaked != nullptr && !*paletteConvsBaked);
+  const bool encodeResolves = interpolatedFrame < 0 || slotBakes;
   const auto passRuns = [&](u32 j) {
     const auto& p = renderPasses[j];
-    return j == renderPasses.size() - 1 || (p.resolveTarget && encodeTextureBakes) || p.clearColor ||
+    return j == renderPasses.size() - 1 || (p.resolveTarget && encodeResolves) || p.clearColor ||
            p.clearDepth || !p.commands.empty();
   };
   // An attachment that the next pass to run clears, and nothing reads before that, need not be written
@@ -1878,7 +1919,7 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
   }();
   for (u32 i = 0; i < renderPasses.size(); ++i) {
     const auto& passInfo = renderPasses[i];
-    if (encodeTextureBakes) {
+    if (runPaletteConvs) {
       for (const auto& conv : passInfo.paletteConvs) {
         tex_palette_conv::run(cmd, conv);
       }
@@ -1886,9 +1927,10 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
     const bool hasRenderWork = passInfo.clearColor || passInfo.clearDepth || !passInfo.commands.empty();
     if (i == renderPasses.size() - 1) {
       ASSERT(!passInfo.resolveTarget, "Final render pass must not have resolve target");
-    } else if (!(passInfo.resolveTarget && encodeTextureBakes) && !hasRenderWork) {
+    } else if (!(passInfo.resolveTarget && encodeResolves) && !hasRenderWork) {
       // Skip only empty intermediate passes: offscreen and scratch passes with resolves still have to
-      // run for later samplers, and on a replay slot a resolve-only pass has nothing to encode.
+      // run for later samplers, and on a replay slot a resolve-only pass has nothing to encode when
+      // RE4_60FPS_SLOT_BAKES=0.
       continue;
     }
 
@@ -1918,7 +1960,7 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
       return v != nullptr && v[0] == '1';
     }();
     static uint32_t s_traceFrame = 0;
-    if (s_passTrace && encodeTextureBakes) {
+    if (s_passTrace && interpolatedFrame < 0) {
       if (i == 0) ++s_traceFrame;
       if (s_traceFrame % 300 == 0) {
         Log.info("pass trace f{} #{}/{}: {}x{} clear c{} d{}, {} draws, copy {}{}, store c{} d{}, color {} depth {}",
@@ -2007,6 +2049,9 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
     }
 
     encode_resolve(cmd, passInfo);
+  }
+  if (slotBakes && runPaletteConvs && paletteConvsBaked != nullptr) {
+    *paletteConvsBaked = true;
   }
   if (finalize && recycle) {
     recycle_render_passes(renderPasses);
@@ -2133,6 +2178,7 @@ void seal_frame(SealedFrame& out) noexcept {
   out.data().liteViewSet = frame_gen_lite::take_scene_view(out.data().liteView);
   gx::take_lite_moving_ranges(out.data().liteMoving, out.data().liteTail);
   out.data().liteDeltaSet = frame_gen_lite::take_frame_delta(out.data().liteDelta);
+  out.data().paletteConvsBaked = false;
 #ifdef AURORA_GFX_DEBUG_GROUPS
   // Marker indices and unmatched-group warnings belong to these detached passes.
   // The next producer frame must not modify strings still read by this encoder.
@@ -2146,7 +2192,8 @@ void seal_frame(SealedFrame& out) noexcept {
 }
 
 void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame, bool finalize) {
-  render_impl(frame.data().passes, cmd, interpolatedFrame, finalize, frame.data().debug, frame.data().depthMapping);
+  render_impl(frame.data().passes, cmd, interpolatedFrame, finalize, frame.data().debug, frame.data().depthMapping,
+              nullptr, true, &frame.data().paletteConvsBaked);
 }
 
 void render_capturing_scene(SealedFrame& frame, wgpu::CommandEncoder& cmd) {
@@ -2316,13 +2363,21 @@ bool render_lite_slot(SealedFrame& frame, wgpu::CommandEncoder& cmd) {
         if (useMask) frame_gen_lite::draw_restore(pass, webgpu::g_frameBuffer.format, gx::UseReversedZ);
         // The tail may sample EFB copies made before the split (RE4's screen filter blends one
         // back at the end). They hold the unwarped picture, so copy them again from this one.
+        // Start from firstLive (RE4_LITE_FIX=0 restores old 0): passes before firstLive are
+        // pre-clear shadow/light EFB bakes, and re-resolving them from the warped main scene
+        // overwrote shadow/light textures and caused 30 Hz luma/shadow blinking.
+        static const bool s_liteFix = [] {
+          const char* v = std::getenv("RE4_LITE_FIX");
+          return v == nullptr || v[0] != '0';
+        }();
+        const u32 recopyBegin = s_liteFix ? firstLive : 0u;
         bool recopy = false;
-        for (u32 j = 0; j < split.pass; ++j) {
+        for (u32 j = recopyBegin; j < split.pass; ++j) {
           recopy |= passes[j].resolveTarget && isEfb(j);
         }
         if (recopy) {
           pass.End();
-          for (u32 j = 0; j < split.pass; ++j) {
+          for (u32 j = recopyBegin; j < split.pass; ++j) {
             if (isEfb(j)) encode_resolve(cmd, passes[j]);
           }
           auto loadAttachments = attachments;
@@ -2480,19 +2535,30 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
       switch (draw.type) {
       case ShaderType::GX: {
         const gfx::Range* uniformOverride = nullptr;
+        const gfx::Range* vertOverride = nullptr;
         if (liteFilter != nullptr) {
           const auto& half = draw.gx.interpolatedUniformRanges[0];
           if (half.size == 0 ||
               !std::binary_search(liteFilter->moving->begin(), liteFilter->moving->end(), half.offset)) {
             break;
           }
-          if (liteFilter->halfWay) uniformOverride = &half;
-        } else if (interpolatedFrame >= 0 &&
-            static_cast<size_t>(interpolatedFrame) < draw.gx.interpolatedUniformRanges.size() &&
-            draw.gx.interpolatedUniformRanges[interpolatedFrame].size != 0) {
-          uniformOverride = &draw.gx.interpolatedUniformRanges[interpolatedFrame];
+          if (liteFilter->halfWay) {
+            uniformOverride = &half;
+            if (draw.gx.interpolatedVertRanges[0].size != 0) {
+              vertOverride = &draw.gx.interpolatedVertRanges[0];
+            }
+          }
+        } else if (interpolatedFrame >= 0) {
+          if (static_cast<size_t>(interpolatedFrame) < draw.gx.interpolatedUniformRanges.size() &&
+              draw.gx.interpolatedUniformRanges[interpolatedFrame].size != 0) {
+            uniformOverride = &draw.gx.interpolatedUniformRanges[interpolatedFrame];
+          }
+          if (static_cast<size_t>(interpolatedFrame) < draw.gx.interpolatedVertRanges.size() &&
+              draw.gx.interpolatedVertRanges[interpolatedFrame].size != 0) {
+            vertOverride = &draw.gx.interpolatedVertRanges[interpolatedFrame];
+          }
         }
-        gx::render(draw.gx, pass, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride);
+        gx::render(draw.gx, pass, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride, vertOverride);
       } break;
       case ShaderType::Clear:
         if (liteFilter != nullptr) break;

@@ -643,6 +643,7 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
   stage_f32(g_gxState.logicalViewport.height);
   std::memset(staged.data() + stagedSize, 0, 8); // pad
   stagedSize += 8;
+  const size_t vaRangesOffset = stagedSize;
   for (const auto& vaRange : ranges.vaRanges) {
     stage_u32(vaRange.offset);
   }
@@ -806,6 +807,7 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
       InterpolatedUniformLayout{
           .sourceUniformData = buf.data(),
           .uniformSize = range.size,
+          .vaRangesOffset = vaRangesOffset,
           .projectionOffset = projectionOffset,
           .positionOffset = positionOffset,
           .normalOffset = normalOffset,
