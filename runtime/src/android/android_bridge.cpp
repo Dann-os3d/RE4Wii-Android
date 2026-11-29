@@ -292,6 +292,12 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetRemakeFeature
     Remake::SetSetting(static_cast<int>(mode));
 }
 
+// GameActivity.nativeSetQuickSlots: Settings > Mods > Quick Slots (Off/On without mods; remake_gate.cpp).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetQuickSlots(JNIEnv*, jclass, jboolean on)
+{
+    Remake::SetQuickSlotsSetting(on == JNI_TRUE);
+}
+
 // GameActivity.nativeSetSpeedrunMode: Settings > Speedrun > Speedrun Mode (game_tweaks.cpp).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetSpeedrunMode(JNIEnv*, jclass, jboolean on)
 {

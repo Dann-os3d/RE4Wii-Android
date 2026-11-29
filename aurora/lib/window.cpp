@@ -22,6 +22,8 @@
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
+
+#include <cstdlib>
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -437,8 +439,20 @@ bool create_window(AuroraBackend backend) {
     height = 480;
   }
 
-  const Sint32 posX = g_config.hasWindowPosition ? g_config.windowPosX : SDL_WINDOWPOS_CENTERED;
-  const Sint32 posY = g_config.hasWindowPosition ? g_config.windowPosY : SDL_WINDOWPOS_CENTERED;
+  Sint32 posX = g_config.hasWindowPosition ? g_config.windowPosX : SDL_WINDOWPOS_CENTERED;
+  Sint32 posY = g_config.hasWindowPosition ? g_config.windowPosY : SDL_WINDOWPOS_CENTERED;
+#if !TARGET_OS_IOS && !TARGET_OS_TV && !defined(SDL_PLATFORM_ANDROID)
+  // AURORA_BACKGROUND_WINDOW=1 (automated tests on a desktop someone is using): the window opens far
+  // off-screen and never takes focus. A hidden or minimized window pauses the game (is_paused), an
+  // off-screen one keeps rendering; tests drive input through files, not the keyboard.
+  if (const char* bg = std::getenv("AURORA_BACKGROUND_WINDOW"); bg != nullptr && bg[0] == '1') {
+    flags |= SDL_WINDOW_NOT_FOCUSABLE;
+    posX = -20000;
+    posY = -20000;
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    Log.info("Background window: off-screen, no focus (AURORA_BACKGROUND_WINDOW=1)");
+  }
+#endif
 
   const auto props = SDL_CreateProperties();
   TRY(SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, g_config.appName), "Failed to set {}: {}",

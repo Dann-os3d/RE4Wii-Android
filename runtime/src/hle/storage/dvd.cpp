@@ -987,6 +987,10 @@ struct ModScanReport {
     std::vector<std::string> loadedLines;  // written to Mods/Loaded.txt for Android UI
 };
 
+// Snapshot of the unmodded disc files and the paths replaced by mods, populated once in DVDInit.
+static std::unordered_map<std::string, VanillaDiscInfo> g_vanillaDisc;
+static std::unordered_set<std::string> g_modReplacedPaths;
+
 // Wii MEM1 fixed archive buffers (proven from main.dol 0x80115BCC / ReadPlayerData 0x80141160 /
 // ReadWepData 0x80141590):
 //   PL_DATA_ADDR  = 0x804F0000 .. 0x80634000 -> 0x144000 (1,327,104 bytes)
@@ -1116,6 +1120,94 @@ static bool ValidateReactDatFile(const fs::path& hostPath, uint32_t size, std::s
     const uint32_t n = BigEndian::Read32(&tab[4]);
     if (n < 1u || n > 64u || 8u + n * 8u > at1 - at0) {
         reasonOut = "not a valid reactions archive";
+        return false;
+    }
+    return true;
+}
+
+static bool ValidateMeleeDatFile(const fs::path& hostPath, uint32_t size, std::string& reasonOut) {
+    if (size < 0x40u || size > kRemakeMeleeSize) {
+        reasonOut = "not a valid melee archive";
+        return false;
+    }
+    std::vector<uint8_t> head;
+    const uint32_t headLen = std::min<uint32_t>(size, 0x200u);
+    if (!ReadFilePrefix(hostPath, 0, headLen, head)) {
+        reasonOut = "not a valid melee archive";
+        return false;
+    }
+    const uint32_t count = BigEndian::Read32(&head[0]);
+    if (count < 2u || count > 40u || 0x10u + count * 8u > size || 0x10u + count * 4u > head.size()) {
+        reasonOut = "not a valid melee archive";
+        return false;
+    }
+    uint32_t prev = 0;
+    bool hasMove = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = BigEndian::Read32(&head[0x10u + i * 4u]);
+        if (at < 0x10u + count * 8u || at >= size || (at & 3u) != 0u || (i > 0 && at < prev)) {
+            reasonOut = "not a valid melee archive";
+            return false;
+        }
+        if (i > 0 && i - 1u < 16u && at > prev) {
+            hasMove = true;
+        }
+        prev = at;
+    }
+    if (!hasMove && count <= 16u && size > prev) {
+        hasMove = true;
+    }
+    if (!hasMove) {
+        reasonOut = "not a valid melee archive";
+        return false;
+    }
+    return true;
+}
+
+static bool ValidateFinishDatFile(const fs::path& hostPath, uint32_t size, std::string& reasonOut) {
+    if (size < 0x44u || size > kRemakeFinishSize) {
+        reasonOut = "not a valid finishers archive";
+        return false;
+    }
+    std::vector<uint8_t> head;
+    const uint32_t headLen = std::min<uint32_t>(size, 0x1020u);
+    if (!ReadFilePrefix(hostPath, 0, headLen, head)) {
+        reasonOut = "not a valid finishers archive";
+        return false;
+    }
+    const uint32_t count = BigEndian::Read32(&head[0]);
+    if (count < 2u || count > 0x400u || 0x10u + count * 8u > size ||
+        0x10u + count * 4u > head.size() || BigEndian::Read32(&head[4]) != 0u) {
+        reasonOut = "not a valid finishers archive";
+        return false;
+    }
+    uint32_t prev = 0;
+    uint32_t at0 = 0, at1 = size;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = BigEndian::Read32(&head[0x10u + i * 4u]);
+        if (at < 0x10u + count * 8u || at >= size || (at & 3u) != 0u || (i > 0 && at < prev)) {
+            reasonOut = "not a valid finishers archive";
+            return false;
+        }
+        if (i == 0) at0 = at;
+        if (i == 1) at1 = at;
+        prev = at;
+    }
+    if (at1 - at0 < 8u) {
+        reasonOut = "not a valid finishers archive";
+        return false;
+    }
+    std::vector<uint8_t> tab;
+    if (!ReadFilePrefix(hostPath, at0, 8u, tab)) {
+        reasonOut = "not a valid finishers archive";
+        return false;
+    }
+    const bool fin2 = std::memcmp(tab.data(), "FIN2", 4) == 0;
+    const bool fin1 = std::memcmp(tab.data(), "FIN1", 4) == 0;
+    const uint32_t rec = fin2 ? 72u : 60u;
+    const uint32_t n = (fin2 || fin1) ? BigEndian::Read32(&tab[4]) : 0u;
+    if ((!fin2 && !fin1) || n < 1u || n > 32u || 8u + n * rec > at1 - at0) {
+        reasonOut = "not a valid finishers archive";
         return false;
     }
     return true;
@@ -1775,16 +1867,41 @@ static void ScanModOverlayPack(const fs::path& overlayRoot, const std::string& p
                 }
                 continue;
             }
-            if (normPath == "/melee/finish.dat" || normPath == "/melee/melee.dat") {
+            if (normPath == "/melee/melee.dat") {
                 if (!Remake::SwitchAllowed()) {
                     reportRemakeOff();
                 } else {
-                    const Remake::FileKind kind =
-                        normPath == "/melee/finish.dat" ? Remake::FileKind::FinishDat : Remake::FileKind::MeleeDat;
-                    Remake::RecordFile(kind, hostPath, packName);
-                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: not used yet\n",
-                            packName.c_str(), relText.c_str());
-                    report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tnot used yet");
+                    std::string rejectReason;
+                    if (!ValidateMeleeDatFile(hostPath, extraSize, rejectReason)) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                                packName.c_str(), relText.c_str(), rejectReason.c_str());
+                        report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                    } else {
+                        Remake::RecordFile(Remake::FileKind::MeleeDat, hostPath, packName);
+                        report.usedExtraPaths.insert(normPath);
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (remake melee moves, %u bytes)\n",
+                                packName.c_str(), relText.c_str(), extraSize);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
+                    }
+                }
+                continue;
+            }
+            if (normPath == "/melee/finish.dat") {
+                if (!Remake::SwitchAllowed()) {
+                    reportRemakeOff();
+                } else {
+                    std::string rejectReason;
+                    if (!ValidateFinishDatFile(hostPath, extraSize, rejectReason)) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                                packName.c_str(), relText.c_str(), rejectReason.c_str());
+                        report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                    } else {
+                        Remake::RecordFile(Remake::FileKind::FinishDat, hostPath, packName);
+                        report.usedExtraPaths.insert(normPath);
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (remake finishers, %u bytes)\n",
+                                packName.c_str(), relText.c_str(), extraSize);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
+                    }
                 }
                 continue;
             }
@@ -1930,6 +2047,22 @@ bool DvdReadWholeFile(const std::string& dvdPath, std::vector<uint8_t>& out) {
     const DVDFileEntry& entry = g_fileEntries[it->second];
     DvdReadContract::HostReadFailure failure{};
     return entry.size != 0 && !entry.isDirectory && ReadHostFile(entry.hostPath, 0, entry.size, out, failure);
+}
+
+// Reads the unmodded disc copy of `dvdPath` (bypassing any mod replacement), for RE4 Remake
+// cutscenes that need the disc's original Leon archive. Works for both extracted folders and images.
+bool DvdReadVanillaWholeFile(const std::string& dvdPath, std::vector<uint8_t>& out) {
+    const auto it = g_vanillaDisc.find(NormalizePath(DvdFstContract::CanonicalizePath(dvdPath)));
+    if (it == g_vanillaDisc.end() || it->second.size == 0) {
+        return false;
+    }
+    DvdReadContract::HostReadFailure failure{};
+    return ReadHostFile(it->second.hostPath, 0, it->second.size, out, failure);
+}
+
+bool DvdIsPathModded(const std::string& dvdPath) {
+    const std::string norm = NormalizePath(DvdFstContract::CanonicalizePath(dvdPath));
+    return g_modReplacedPaths.find(norm) != g_modReplacedPaths.end();
 }
 
 // Returns part 0 size of a resolved .drs entry (0 when missing or not a 0x400-header .drs).
@@ -2248,6 +2381,8 @@ extern "C" void DVDInit_8015EA1C()
         ScanOverlayRoot(*overlay, vanillaDisc, validTopDirs, modReport);
     }
     const char* envMods = std::getenv("RE4_MODS");
+    g_vanillaDisc = std::move(vanillaDisc);
+    g_modReplacedPaths = modReport.replacedPaths;
     Remake::Finalize(envMods != nullptr && envMods[0] == '0');
     if (!overlays.empty() || !modReport.loadedLines.empty()) {
         RT_LOGF(RT_TAG_DVD, "DVD: disc: %zu file(s) from mods\n", modReport.replacedPaths.size());

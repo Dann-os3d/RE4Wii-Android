@@ -2026,7 +2026,7 @@ struct GameOptionDefault {
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
-    {"remake_features", 0},
+    {"remake_features", 0},   {"quick_slots", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
@@ -2056,6 +2056,7 @@ double GameOptionDefaultFor(std::string_view key) {
 bool g_cheatsFromConfig = false;
 int g_startTextureFilter = 0;
 int g_startRemakeFeatures = 0;
+int g_startQuickSlots = 0;
 
 #if defined(__ANDROID__)
 // Android: AppSettings (SharedPreferences) owns every option except keyboard / mouse (which F10 owns
@@ -2066,6 +2067,7 @@ std::unordered_map<std::string, double> g_appOptions;
 std::unordered_map<std::string, double> g_pendingAppOptions;
 bool g_startTextureFilterSet = false;
 bool g_startRemakeFeaturesSet = false;
+bool g_startQuickSlotsSet = false;
 int g_startSixtyFpsMode = 0;
 bool g_startSixtyFpsModeSet = false;
 std::atomic<bool> g_openPhoneSettings{false};
@@ -2128,6 +2130,9 @@ void ApplyGameOptions(std::string_view changed = {}) {
     }
     if (want("remake_features")) {
         Remake::SetSetting(std::clamp(OptI("remake_features"), Remake::kSettingAuto, Remake::kSettingOff));
+    }
+    if (want("quick_slots")) {
+        Remake::SetQuickSlotsSetting(OptB("quick_slots"));
     }
     if (want("speedrun")) {
         GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
@@ -3309,7 +3314,13 @@ void ModsRows() {
     static constexpr const char* kRemake[] = {"Auto", "Off"};
     OptSegments("RE4 Remake Features", "remake_features", kRemake, 2,
                 "Code features of the RE4 Remake mod pack: quick slots, its sound, remake movement, melee, "
-                "finishers, reactions. Auto = on when an enabled pack has them. Changes apply after a restart.",
+                "finishers, reactions. Auto = on when an enabled pack has them. Cutscenes use the original Leon. "
+                "Changes apply after a restart.",
+                kTagRestart);
+    static constexpr const char* kQuickSlots[] = {"Off", "On"};
+    OptSegments("Quick Slots", "quick_slots", kQuickSlots, 2,
+                "D-pad picks weapons from four quick slots. Always on with the RE4 Remake pack (Auto). "
+                "Works without mods too. Changes apply after a restart.",
                 kTagRestart);
 }
 
@@ -3386,6 +3397,9 @@ std::vector<std::pair<const char*, std::string>> PendingRestarts() {
     }
     if (OptI("remake_features") != g_startRemakeFeatures) {
         pending.emplace_back("RE4 Remake Features", OptI("remake_features") == 0 ? "Auto" : "Off");
+    }
+    if (OptI("quick_slots") != g_startQuickSlots) {
+        pending.emplace_back("Quick Slots", OptI("quick_slots") != 0 ? "On" : "Off");
     }
     return pending;
 }
@@ -3799,6 +3813,7 @@ void InitializeRuntimeSettings() noexcept {
     // The Android app's Settings rows, kept in Config.toml [game] here. Texture Detail is read at start.
     g_startTextureFilter = OptI("texture_filter");
     g_startRemakeFeatures = std::clamp(OptI("remake_features"), Remake::kSettingAuto, Remake::kSettingOff);
+    g_startQuickSlots = OptI("quick_slots") != 0 ? 1 : 0;
     aurora_set_texture_filter(g_startTextureFilter);
     for (const char* key : {"cheat_unlock_all", "cheat_infinite_health", "cheat_infinite_ammo", "cheat_play_as",
                             "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_qte",
@@ -4129,6 +4144,10 @@ void SetAppOptions(const std::string& entries) noexcept {
                     g_startRemakeFeatures = std::clamp(static_cast<int>(std::lround(value)), Remake::kSettingAuto,
                                                        Remake::kSettingOff);
                     g_startRemakeFeaturesSet = true;
+                }
+                if (!g_startQuickSlotsSet && key == "quick_slots") {
+                    g_startQuickSlots = std::lround(value) != 0 ? 1 : 0;
+                    g_startQuickSlotsSet = true;
                 }
                 if (!g_startSixtyFpsModeSet && key == "sixty_fps_mode") {
                     g_startSixtyFpsMode = static_cast<int>(std::lround(value));

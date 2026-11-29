@@ -23,6 +23,7 @@
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
+#include "remake_gate.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "runtime_product.h"
@@ -511,7 +512,10 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
         static_assert(kBigPlayerAddr + kBigPlayerSize <= kRemakeMoveAddr, "Big player slot overlaps remake move slot");
         static_assert(kRemakeMoveAddr + kRemakeMoveSize <= kRemakeMoveSeqAddr, "Remake move slot overlaps sequences");
         static_assert(kRemakeMoveSeqAddr + kRemakeMoveSeqSize <= kRelRegionBase, "Remake move slot overlaps REL homes");
-        const uint32_t mem2ArenaHi = std::min<uint32_t>({g_dvdFstReservedBase, kRelRegionBase, kRemakeReactAddr});
+        // Keep 80 MiB (0x95000000) when the RE4 Remake switch is off; OSInit reads 0x80003128 and carves
+        // 256 KiB below __OSMEM2ArenaHi before DVDInit runs the Mods scan and Remake::Finalize().
+        const uint32_t mem2HiCap = Remake::SwitchAllowed() ? kRemakeReactAddr : kBigPlayerAddr;
+        const uint32_t mem2ArenaHi = std::min<uint32_t>({g_dvdFstReservedBase, kRelRegionBase, mem2HiCap});
 
         entries.push_back({0x80003118u, mem2Size, "Physical MEM2 size", true});
         entries.push_back({0x8000311Cu, mem2Size, "Simulated MEM2 size", true});

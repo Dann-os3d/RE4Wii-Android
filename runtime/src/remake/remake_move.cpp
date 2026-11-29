@@ -456,6 +456,25 @@ extern "C" void RemakeMove_MotionSetCore_8011C310(CpuContext* ctx) {
         ctx->gpr[6] = m1;
         ctx->gpr[8] = flag;
     }
+    if (Remake::HasMeleeDat()) {
+        uint32_t m0 = static_cast<uint32_t>(ctx->gpr[5]);
+        uint32_t m1 = static_cast<uint32_t>(ctx->gpr[6]);
+        RemakeMelee::FilterPlayerMotionSet(static_cast<uint32_t>(ctx->gpr[3]), static_cast<uint32_t>(ctx->gpr[4]),
+                                           m0, m1, static_cast<uint32_t>(ctx->gpr[7]),
+                                           static_cast<uint32_t>(ctx->gpr[8]));
+        ctx->gpr[5] = m0;
+        ctx->gpr[6] = m1;
+    }
+    if (Remake::HasFinishDat()) {
+        uint32_t m0 = static_cast<uint32_t>(ctx->gpr[5]);
+        uint32_t m1 = static_cast<uint32_t>(ctx->gpr[6]);
+        uint32_t flag = static_cast<uint32_t>(ctx->gpr[8]);
+        RemakeFinish::FilterMotionSet(static_cast<uint32_t>(ctx->gpr[3]), static_cast<uint32_t>(ctx->gpr[4]),
+                                      m0, m1, static_cast<uint32_t>(ctx->gpr[7]), flag);
+        ctx->gpr[5] = m0;
+        ctx->gpr[6] = m1;
+        ctx->gpr[8] = flag;
+    }
     func_8011C310(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x8011C310, RemakeMove_MotionSetCore_8011C310, "RemakeMove_MotionSetCore_8011C310");
@@ -484,5 +503,8 @@ extern "C" void RemakeMove_MotionMove_8011CCD8(CpuContext* ctx) {
         }
     }
     func_8011CCD8(ctx);
+    if (Remake::HasFinishDat() && model >= Memory::kMem1CachedBase) {
+        RemakeFinish::OnEnemyMotionMove(ctx, model);
+    }
 }
 REGISTER_NATIVE_FUNCTION_AS(0x8011CCD8, RemakeMove_MotionMove_8011CCD8, "RemakeMove_MotionMove_8011CCD8");

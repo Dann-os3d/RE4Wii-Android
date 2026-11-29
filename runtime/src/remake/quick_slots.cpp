@@ -242,7 +242,7 @@ void Tick(CpuContext* ctx) {
 } // namespace QuickSlots
 
 extern "C" void QuickSlots_KeyConfig_80133848(CpuContext* ctx) {
-    if (!Remake::On()) {
+    if (!Remake::QuickSlotsOn()) {  // the pack (Remake::On()) or the Quick Slots setting alone
         func_80133848(ctx);
         return;
     }

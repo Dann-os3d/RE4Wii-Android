@@ -616,9 +616,14 @@ final class SettingsMenu {
         restart(null);
         choiceRow(Tr.t("RE4 Remake Features"),
                 Tr.t("Code features of the RE4 Remake mod pack: quick slots, its sound, remake movement, melee, "
-                        + "finishers, reactions. Auto = on when an enabled pack has them. Changes apply after a restart."),
+                        + "finishers, reactions. Auto = on when an enabled pack has them. "
+                        + "Cutscenes use the original Leon. Changes apply after a restart."),
                 new String[] {Tr.t("Auto"), Tr.t("Off")}, settings.remakeFeatures(), files && settings.modsEnabled(),
                 which -> settings.setRemakeFeatures(which));
+        toggleRow(Tr.t("Quick Slots"),
+                Tr.t("D-pad picks weapons from four quick slots. Always on with the RE4 Remake pack (Auto). "
+                        + "Works without mods too. Changes apply after a restart."),
+                settings.quickSlotsOn(), files, on -> settings.setQuickSlotsOn(on));
         note(Tr.t("⚠ Mods that change room or item data can make a save incompatible if turned off later. "
                 + "Back up your saves first."), Ui.WARNING);
         if (!files) {

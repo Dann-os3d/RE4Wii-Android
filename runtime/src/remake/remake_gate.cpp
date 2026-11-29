@@ -20,6 +20,9 @@ constexpr size_t kFileCount = static_cast<size_t>(FileKind::Count);
 std::atomic<bool> g_on{false};
 std::atomic<int> g_setting{kSettingAuto};
 std::atomic<bool> g_settingExplicit{false};
+std::atomic<bool> g_quickSlotsSetting{false};
+std::atomic<bool> g_quickSlotsSettingExplicit{false};
+std::atomic<bool> g_quickSlotsOn{false};
 
 std::mutex g_mutex;
 std::array<std::filesystem::path, kFileCount> g_paths;
@@ -48,7 +51,52 @@ int EffectiveSetting() {
     return g_setting.load(std::memory_order_relaxed);
 #endif
 }
+
+bool QuickSlotsSettingOn() {
+    if (g_quickSlotsSettingExplicit.load(std::memory_order_acquire)) {
+        return g_quickSlotsSetting.load(std::memory_order_relaxed);
+    }
+#if !defined(__ANDROID__)
+    // Desktop: read Config.toml [game] quick_slots directly (same as remake_features above).
+    return RuntimeConfigFile::GameValue("quick_slots", 0.0) > 0.5;
+#else
+    return false;
+#endif
+}
+
+// Boot decision for the quick slots: env forces, otherwise the pack (gate On) or the setting.
+// Called from Finalize so every boot prints one line (spec: `REMAKE: quick slots on (setting|pack)`).
+void DecideQuickSlots() {
+    const char* env = std::getenv("RE4_QUICK_SLOTS");
+    bool on = false;
+    const char* source = "setting";
+    if (env != nullptr && env[0] == '1') {
+        on = true;
+    } else if (env != nullptr && env[0] == '0') {
+        on = false;
+    } else if (On()) {
+        on = true;
+        source = "pack";
+    } else {
+        on = QuickSlotsSettingOn();
+    }
+    g_quickSlotsOn.store(on, std::memory_order_release);
+    if (on) {
+        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: quick slots on (%s)\n", source);
+    } else {
+        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: quick slots off\n");
+    }
+}
 } // namespace
+
+void SetQuickSlotsSetting(bool on) {
+    g_quickSlotsSetting.store(on, std::memory_order_relaxed);
+    g_quickSlotsSettingExplicit.store(true, std::memory_order_release);
+}
+
+bool QuickSlotsOn() {
+    return g_quickSlotsOn.load(std::memory_order_acquire);
+}
 
 void SetSetting(int mode) {
     g_setting.store(std::clamp(mode, kSettingAuto, kSettingOff), std::memory_order_relaxed);
@@ -84,16 +132,19 @@ void Finalize(bool modsDisabled) {
     if (modsDisabled || EnvModsDisabled()) {
         ResetScan();
         RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (RE4_MODS=0)\n");
+        DecideQuickSlots();
         return;
     }
     if (EnvRemakeDisabled()) {
         ResetScan();
         RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (RE4_REMAKE=0)\n");
+        DecideQuickSlots();
         return;
     }
     if (EffectiveSetting() != kSettingAuto) {
         ResetScan();
         RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (setting off)\n");
+        DecideQuickSlots();
         return;
     }
 
@@ -110,6 +161,7 @@ void Finalize(bool modsDisabled) {
     if (packs.empty()) {
         g_on.store(false, std::memory_order_release);
         RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (no Remake files)\n");
+        DecideQuickSlots();
         return;
     }
 
@@ -120,6 +172,7 @@ void Finalize(bool modsDisabled) {
         joined += packs[i];
     }
     RT_LOGF(RT_TAG_RUNTIME, "REMAKE: on (packs: %s)\n", joined.c_str());
+    DecideQuickSlots();
 }
 
 bool On() {

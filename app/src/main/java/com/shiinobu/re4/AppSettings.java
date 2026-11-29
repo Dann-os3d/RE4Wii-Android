@@ -346,6 +346,9 @@ final class AppSettings {
     /** Settings > Mods > RE4 Remake Features: 0 Auto (default), 1 Off (remake_gate.cpp). */
     int remakeFeatures() { return Math.max(0, Math.min(1, prefs.getInt("remake_features", 0))); }
     void setRemakeFeatures(int mode) { edit().putInt("remake_features", Math.max(0, Math.min(1, mode))).commit(); }
+    /** Quick Slots without mods (the old pref key's 1 = On; 0 Auto / 2 Off are Off). */
+    boolean quickSlotsOn() { return prefs.getInt("quick_slots", 0) == 1; }
+    void setQuickSlotsOn(boolean on) { edit().putInt("quick_slots", on ? 1 : 0).commit(); }
     /** Settings > Speedrun > Speedrun Mode: IGT / RTA timer and chapter splits; cheats off (game_tweaks.cpp). */
     boolean speedrunMode() { return prefs.getBoolean("speedrun_mode", false); }
     void setSpeedrunMode(boolean on) { edit().putBoolean("speedrun_mode", on).commit(); }

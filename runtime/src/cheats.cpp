@@ -8,6 +8,7 @@
 
 #include "memory.h"
 #include "netplay_session.h"
+#include "remake_gate.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
@@ -3266,6 +3267,20 @@ extern "C" void PlayAs_ExeBeginEvt_800F4F2C(CpuContext* ctx) {
     }
     EndOwnBodyScene();
     if (!swap) {
+        if (Remake::On() && Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+            Memory::TryRead32(pG + Cheats::kPlTypeOffset, word) && (word >> 24) == 0u) {
+            const uint8_t costume = static_cast<uint8_t>((word >> 16) & 0xFFu);
+            if (costume != 4u && Memory::TryRead32(pG + kPlayerArcOffset, arc) && Cheats::GuestPointer(arc)) {
+                if (const uint32_t vanillaArc = RemakeCutscene::VanillaLeonArchive(costume); vanillaArc != 0u) {
+                    Memory::TryWrite32(pG + kPlayerArcOffset, vanillaArc);
+                    func_800F4F2C(ctx);
+                    Memory::TryWrite32(pG + kPlayerArcOffset, arc);
+                    RT_LOGF(RT_TAG_RUNTIME, "remake cutscene: %s uses original disc Leon (costume %u)\n",
+                            eventName.c_str(), costume);
+                    return;
+                }
+            }
+        }
         func_800F4F2C(ctx);
         return;
     }
@@ -3449,7 +3464,24 @@ void RestoreRadioWeights() {
 
 extern "C" void PlayAs_RadioModel_96DA2768(CpuContext* ctx) {
     uint32_t pG = 0, arc = 0;
-    if (StandInPlaying() == 0 || !Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
+    if (StandInPlaying() == 0) {
+        uint32_t word = 0;
+        if (Remake::On() && Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+            Memory::TryRead32(pG + Cheats::kPlTypeOffset, word) && (word >> 24) == 0u &&
+            Memory::TryRead32(pG + kPlayerArcOffset, arc) && Cheats::GuestPointer(arc)) {
+            const uint8_t costume = static_cast<uint8_t>((word >> 16) & 0xFFu);
+            if (const uint32_t vanillaArc = RemakeCutscene::VanillaLeonArchive(costume); vanillaArc != 0u) {
+                Memory::TryWrite32(pG + kPlayerArcOffset, vanillaArc);
+                func_96DA2768(ctx);
+                Memory::TryWrite32(pG + kPlayerArcOffset, arc);
+                RT_LOGF(RT_TAG_RUNTIME, "remake cutscene: codec uses original disc Leon (costume %u)\n", costume);
+                return;
+            }
+        }
+        func_96DA2768(ctx);
+        return;
+    }
+    if (!Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
         !Memory::TryRead32(pG + kPlayerArcOffset, arc) || !LeonArchiveReady()) {
         func_96DA2768(ctx);
         return;
@@ -3860,7 +3892,12 @@ void StandInGanadoMoves(uint32_t em, int who, bool gameThread) {
 } // namespace
 
 extern "C" void PlayAs_ActBtnSet_8007DF3C(CpuContext* ctx) {
+    const uint32_t actId = ctx->gpr[4];
+    const uint32_t cb = ctx->gpr[6];
     const uint32_t em = ctx->gpr[7];
+    if (Remake::On() && Remake::HasFinishDat()) {
+        RemakeFinish::NotePrompt(actId, cb, em);
+    }
     func_8007DF3C(ctx);
     StandInGanadoMoves(em, StandInPlaying(), true);
 }

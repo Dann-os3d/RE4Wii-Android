@@ -60,6 +60,7 @@ final class F10Options {
 
         // Mods
         add("remake_features", AppSettings::remakeFeatures, (s, v) -> s.setRemakeFeatures(Math.max(0, Math.min(1, asInt(v)))));
+        add("quick_slots", s -> s.quickSlotsOn() ? 1 : 0, (s, v) -> s.setQuickSlotsOn(asBool(v)));
 
         // Speedrun
         add("speedrun_mode", s -> s.speedrunMode() ? 1 : 0, (s, v) -> s.setSpeedrunMode(asBool(v)));
