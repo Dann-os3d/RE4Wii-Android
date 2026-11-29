@@ -246,11 +246,6 @@ final class SettingsMenu {
                         + "2x and 3x cost more GPU (and some CPU); lower it if the game slows down."),
                 new String[] {Tr.t("Default"), "1x", "2x", "3x"}, settings.cameraDistance(), true,
                 which -> settings.setCameraDistance(which));
-        choiceRow(Tr.t("Quick Slots (D-pad)"), Tr.t("Tap the D-pad to switch weapons without opening the attache case "
-                        + "(up handguns, right shotguns and machine guns, down rifles, left grenades); hold any direction "
-                        + "to put the weapon away. Auto turns it on only when an enabled mod pack includes a quick-slot sound."),
-                new String[] {Tr.t("Auto"), Tr.t("On"), Tr.t("Off")}, settings.quickSlots(), true,
-                which -> settings.setQuickSlots(which));
 
         group(Tr.t("Minimap"));
         minimapRows();
@@ -618,6 +613,12 @@ final class SettingsMenu {
                 Tr.t("Replace disc files from folders in ") + folder
                         + Tr.t(". A zip's own top folder is fine. Changes apply after a restart."),
                 settings.modsEnabled(), files, on -> settings.setModsEnabled(on));
+        restart(null);
+        choiceRow(Tr.t("RE4 Remake Features"),
+                Tr.t("Code features of the RE4 Remake mod pack: quick slots, its sound, remake movement, melee, "
+                        + "finishers, reactions. Auto = on when an enabled pack has them. Changes apply after a restart."),
+                new String[] {Tr.t("Auto"), Tr.t("Off")}, settings.remakeFeatures(), files && settings.modsEnabled(),
+                which -> settings.setRemakeFeatures(which));
         note(Tr.t("⚠ Mods that change room or item data can make a save incompatible if turned off later. "
                 + "Back up your saves first."), Ui.WARNING);
         if (!files) {

@@ -1,0 +1,60 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+// Single gate and switch for every RE4 Remake mod-pack code feature.
+// Decided once at boot after the Mods folder scan in dvd.cpp, before any game hook runs:
+//   On() == true  iff  switch is Auto (RE4_REMAKE != 0, setting Auto), RE4_MODS != 0, and
+//                      at least one enabled mod pack provides a Remake file.
+// All Remake hooks check `if (!Remake::On())` first and take the original game path untouched.
+namespace Remake {
+constexpr int kSettingAuto = 0;
+constexpr int kSettingOff = 1;
+
+enum class FileKind : uint8_t {
+    MoveDat = 0,
+    FinishDat,
+    MeleeDat,
+    ReactDat,
+    QuickSlotWav,
+    Count,
+};
+
+void SetSetting(int mode);
+int Setting();
+bool SwitchAllowed();
+
+void ResetScan();
+void RecordFile(FileKind kind, const std::filesystem::path& path, const std::string& packName);
+void Finalize(bool modsDisabled);
+
+bool On();
+
+std::filesystem::path FilePath(FileKind kind);
+bool HasFile(FileKind kind);
+
+inline std::filesystem::path MoveDatPath() { return FilePath(FileKind::MoveDat); }
+inline std::filesystem::path FinishDatPath() { return FilePath(FileKind::FinishDat); }
+inline std::filesystem::path MeleeDatPath() { return FilePath(FileKind::MeleeDat); }
+inline std::filesystem::path ReactDatPath() { return FilePath(FileKind::ReactDat); }
+inline std::filesystem::path QuickSlotWavPath() { return FilePath(FileKind::QuickSlotWav); }
+
+inline bool HasMoveDat() { return HasFile(FileKind::MoveDat); }
+inline bool HasFinishDat() { return HasFile(FileKind::FinishDat); }
+inline bool HasMeleeDat() { return HasFile(FileKind::MeleeDat); }
+inline bool HasReactDat() { return HasFile(FileKind::ReactDat); }
+inline bool HasQuickSlotWav() { return HasFile(FileKind::QuickSlotWav); }
+} // namespace Remake
+
+namespace ModSound {
+void PlayQuickSlot();
+void Mix(int16_t* lr, size_t frames, uint32_t rate);
+} // namespace ModSound
+
+namespace RemakeReact {
+// Called from MotionSetCore (0x8011C310) when Remake::On() is true.
+void FilterMotionSet(uint32_t model, uint32_t motionPtr, uint32_t& m0, uint32_t& m1, uint32_t hokan, uint32_t& flag);
+} // namespace RemakeReact

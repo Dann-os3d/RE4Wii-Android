@@ -74,10 +74,29 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
 // flag to override it.
 inline constexpr uint32_t kDefaultEntryAddress = 0x8000403Cu;
 
-// 16 MiB MEM2 mod region below the REL homes (0x96000000):
-//   0x95000000..0x95E00000 (14 MiB): oversized player .drs archives (e.g. Leon Remake mods)
-//   0x95E00000..0x95F80000 (1.5 MiB): remake movement archive (melee/move.dat)
-//   0x95F80000..0x96000000 (512 KiB): generated remake movement sequences
+// 24 MiB MEM2 mod region below the REL homes (0x96000000), leaving 72 MiB (0x90000800..0x94800000)
+// for the guest MEM2 arena (real Wii has 64 MiB total):
+//   0x94800000..0x94900000 (1.00 MiB): remake reactions archive (melee/react.dat)
+//   0x94900000..0x94940000 ( 256 KiB): generated remake reaction sequences
+//   0x94940000..0x94AC0000 (1.50 MiB): remake melee archive (melee/melee.dat)
+//   0x94AC0000..0x94B00000 ( 256 KiB): copied Ganado axe motion for Leon
+//   0x94B00000..0x94D80000 (2.50 MiB): remake finishers archive (melee/finish.dat)
+//   0x94D80000..0x95000000 (2.50 MiB): vanilla disc Leon archive for Remake cutscenes
+//   0x95000000..0x95E00000 (14.0 MiB): oversized player .drs archives (e.g. Leon Remake mods)
+//   0x95E00000..0x95F80000 (1.50 MiB): remake movement archive (melee/move.dat)
+//   0x95F80000..0x96000000 ( 512 KiB): generated remake movement sequences
+inline constexpr uint32_t kRemakeReactAddr = 0x94800000u;
+inline constexpr uint32_t kRemakeReactSize = 0x00100000u;
+inline constexpr uint32_t kRemakeReactSeqAddr = 0x94900000u;
+inline constexpr uint32_t kRemakeReactSeqSize = 0x00040000u;
+inline constexpr uint32_t kRemakeMeleeAddr = 0x94940000u;
+inline constexpr uint32_t kRemakeMeleeSize = 0x00180000u;
+inline constexpr uint32_t kRemakeMeleeAxeAddr = 0x94AC0000u;
+inline constexpr uint32_t kRemakeMeleeAxeSize = 0x00040000u;
+inline constexpr uint32_t kRemakeFinishAddr = 0x94B00000u;
+inline constexpr uint32_t kRemakeFinishSize = 0x00280000u;
+inline constexpr uint32_t kRemakeVanillaLeonAddr = 0x94D80000u;
+inline constexpr uint32_t kRemakeVanillaLeonSize = 0x00280000u;
 inline constexpr uint32_t kBigPlayerAddr = 0x95000000u;
 inline constexpr uint32_t kBigPlayerSize = 0x00E00000u;
 inline constexpr uint32_t kRemakeMoveAddr = 0x95E00000u;

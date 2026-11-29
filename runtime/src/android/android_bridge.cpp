@@ -7,7 +7,7 @@
 #include "cheats.h"
 #include "custom_cheats.h"
 #include "game_tweaks.h"
-#include "mod_features.h"
+#include "remake_gate.h"
 #include "minimap.h"
 #include "crosshair.h"
 #include "cpu_boost.h"
@@ -286,10 +286,10 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetCameraDistanc
     GameTweaks::SetCameraDistance(static_cast<float>(distance));
 }
 
-// GameActivity.nativeSetQuickSlots: Settings > Display > Quick Slots (D-pad) (0 Auto, 1 On, 2 Off; quick_slots.cpp).
-JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetQuickSlots(JNIEnv*, jclass, jint mode)
+// GameActivity.nativeSetRemakeFeatures: Settings > Mods > RE4 Remake Features (0 Auto, 1 Off; remake_gate.cpp).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetRemakeFeatures(JNIEnv*, jclass, jint mode)
 {
-    QuickSlots::SetMode(static_cast<int>(mode));
+    Remake::SetSetting(static_cast<int>(mode));
 }
 
 // GameActivity.nativeSetSpeedrunMode: Settings > Speedrun > Speedrun Mode (game_tweaks.cpp).

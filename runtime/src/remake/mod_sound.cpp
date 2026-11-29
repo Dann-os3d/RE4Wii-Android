@@ -5,7 +5,7 @@
 // at most kMaxSeconds. It is read once at the first change, resampled (linear) to the output rate
 // and added to the game's audio (AudioBackend::PushWiiAiSamplesBE16, after the DSP mixed it).
 // Without the file nothing plays.
-#include "mod_features.h"
+#include "remake_gate.h"
 #include "runtime_log.h"
 
 #include <algorithm>
@@ -70,7 +70,7 @@ bool ReadWav(const std::filesystem::path& path) {
 void LoadOnce() {
     if (g_loaded) return;
     g_loaded = true;
-    const std::filesystem::path found = DvdModExtras::QuickSlotWavPath();
+    const std::filesystem::path found = Remake::QuickSlotWavPath();
     if (found.empty()) return;
     if (!ReadWav(found)) {
         RT_LOGF(RT_TAG_AUDIO, "mod sound: %s is not a 16-bit PCM WAV this reads\n", found.string().c_str());
@@ -101,6 +101,7 @@ void Resample(uint32_t rate) {
 } // namespace
 
 void PlayQuickSlot() {
+    if (!Remake::On()) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     LoadOnce();
     if (!g_source.empty()) {
@@ -113,6 +114,7 @@ void PlayQuickSlot() {
 
 // Adds the playing sound to `frames` stereo frames (left, right) at `rate` Hz.
 void Mix(int16_t* lr, size_t frames, uint32_t rate) {
+    if (!Remake::On()) return;
     if (g_pos.load(std::memory_order_relaxed) < 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_outRate != rate) Resample(rate);

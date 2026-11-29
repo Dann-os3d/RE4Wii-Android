@@ -19,7 +19,7 @@ void VI_HLE_ShiftClockAfterWait(uint64_t waitedNs);
 // layer's caches must be notified explicitly that these bytes changed.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "hle/storage/riivolution.h"
-#include "mod_features.h"
+#include "remake_gate.h"
 #include "../../../disc/disc_extract.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -1032,34 +1032,6 @@ static bool ModsBigPlayerDisabledByEnv() {
     return v != nullptr && v[0] == '0';
 }
 
-static bool ModsRemakeMoveDisabledByEnv() {
-    const char* v = std::getenv("RE4_REMAKE_MOVE");
-    return v != nullptr && v[0] == '0';
-}
-
-static std::mutex g_modExtrasMutex;
-static fs::path g_modMoveDatPath;
-static fs::path g_modQuickSlotWavPath;
-
-namespace DvdModExtras {
-fs::path MoveDatPath() {
-    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
-    return g_modMoveDatPath;
-}
-fs::path QuickSlotWavPath() {
-    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
-    return g_modQuickSlotWavPath;
-}
-bool HasMoveDat() {
-    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
-    return !g_modMoveDatPath.empty();
-}
-bool HasQuickSlotWav() {
-    std::lock_guard<std::mutex> lock(g_modExtrasMutex);
-    return !g_modQuickSlotWavPath.empty();
-}
-} // namespace DvdModExtras
-
 static bool ValidateMoveDatFile(const fs::path& hostPath, uint32_t size, std::string& reasonOut) {
     if (size < 0x40u || size > kRemakeMoveSize) {
         reasonOut = "not a valid movement archive";
@@ -1100,6 +1072,50 @@ static bool ValidateMoveDatFile(const fs::path& hostPath, uint32_t size, std::st
     const uint32_t n = BigEndian::Read32(&tab[4]);
     if (n < 1u || n > 32u || 8u + n * 12u > at1 - at0) {
         reasonOut = "not a valid movement archive";
+        return false;
+    }
+    return true;
+}
+
+static bool ValidateReactDatFile(const fs::path& hostPath, uint32_t size, std::string& reasonOut) {
+    if (size < 0x40u || size > kRemakeReactSize) {
+        reasonOut = "not a valid reactions archive";
+        return false;
+    }
+    std::vector<uint8_t> head;
+    const uint32_t headLen = std::min<uint32_t>(size, 0x300u);
+    if (!ReadFilePrefix(hostPath, 0, headLen, head)) {
+        reasonOut = "not a valid reactions archive";
+        return false;
+    }
+    const uint32_t count = BigEndian::Read32(&head[0]);
+    if (count < 2u || count > 128u || 0x10u + count * 8u > size || 0x10u + count * 4u > head.size()) {
+        reasonOut = "not a valid reactions archive";
+        return false;
+    }
+    uint32_t prev = 0, at0 = 0, at1 = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = BigEndian::Read32(&head[0x10u + i * 4u]);
+        if (at < 0x10u + count * 8u || at >= size || (at & 3u) != 0u || (i > 0 && at < prev)) {
+            reasonOut = "not a valid reactions archive";
+            return false;
+        }
+        if (i == 0) at0 = at;
+        if (i == 1) at1 = at;
+        prev = at;
+    }
+    if (at1 - at0 < 8u) {
+        reasonOut = "not a valid reactions archive";
+        return false;
+    }
+    std::vector<uint8_t> tab;
+    if (!ReadFilePrefix(hostPath, at0, 8u, tab) || std::memcmp(tab.data(), "RCT1", 4) != 0) {
+        reasonOut = "not a valid reactions archive";
+        return false;
+    }
+    const uint32_t n = BigEndian::Read32(&tab[4]);
+    if (n < 1u || n > 64u || 8u + n * 8u > at1 - at0) {
+        reasonOut = "not a valid reactions archive";
         return false;
     }
     return true;
@@ -1697,11 +1713,14 @@ static void ScanModOverlayPack(const fs::path& overlayRoot, const std::string& p
         const auto vit = vanillaDisc.find(normPath);
         if (vit == vanillaDisc.end()) {
             const uint32_t extraSize = static_cast<uint32_t>(size64);
+            const auto reportRemakeOff = [&] {
+                RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: RE4 Remake features off\n",
+                        packName.c_str(), relText.c_str());
+                report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tRE4 Remake features off");
+            };
             if (normPath == "/melee/move.dat") {
-                if (ModsRemakeMoveDisabledByEnv()) {
-                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: disabled (RE4_REMAKE_MOVE=0)\n",
-                            packName.c_str(), relText.c_str());
-                    report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tdisabled (RE4_REMAKE_MOVE=0)");
+                if (!Remake::SwitchAllowed()) {
+                    reportRemakeOff();
                 } else {
                     std::string rejectReason;
                     if (!ValidateMoveDatFile(hostPath, extraSize, rejectReason)) {
@@ -1709,10 +1728,7 @@ static void ScanModOverlayPack(const fs::path& overlayRoot, const std::string& p
                                 packName.c_str(), relText.c_str(), rejectReason.c_str());
                         report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
                     } else {
-                        {
-                            std::lock_guard<std::mutex> lock(g_modExtrasMutex);
-                            g_modMoveDatPath = hostPath;
-                        }
+                        Remake::RecordFile(Remake::FileKind::MoveDat, hostPath, packName);
                         report.usedExtraPaths.insert(normPath);
                         RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (remake movement, %u bytes)\n",
                                 packName.c_str(), relText.c_str(), extraSize);
@@ -1722,20 +1738,53 @@ static void ScanModOverlayPack(const fs::path& overlayRoot, const std::string& p
                 continue;
             }
             if (normPath == "/sound/quickslot.wav") {
-                std::string rejectReason;
-                if (!ValidateQuickSlotWavFile(hostPath, extraSize, rejectReason)) {
-                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
-                            packName.c_str(), relText.c_str(), rejectReason.c_str());
-                    report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                if (!Remake::SwitchAllowed()) {
+                    reportRemakeOff();
                 } else {
-                    {
-                        std::lock_guard<std::mutex> lock(g_modExtrasMutex);
-                        g_modQuickSlotWavPath = hostPath;
+                    std::string rejectReason;
+                    if (!ValidateQuickSlotWavFile(hostPath, extraSize, rejectReason)) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                                packName.c_str(), relText.c_str(), rejectReason.c_str());
+                        report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                    } else {
+                        Remake::RecordFile(Remake::FileKind::QuickSlotWav, hostPath, packName);
+                        report.usedExtraPaths.insert(normPath);
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (quick slot sound, %u bytes)\n",
+                                packName.c_str(), relText.c_str(), extraSize);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
                     }
-                    report.usedExtraPaths.insert(normPath);
-                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (quick slot sound, %u bytes)\n",
-                            packName.c_str(), relText.c_str(), extraSize);
-                    report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
+                }
+                continue;
+            }
+            if (normPath == "/melee/react.dat") {
+                if (!Remake::SwitchAllowed()) {
+                    reportRemakeOff();
+                } else {
+                    std::string rejectReason;
+                    if (!ValidateReactDatFile(hostPath, extraSize, rejectReason)) {
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: %s\n",
+                                packName.c_str(), relText.c_str(), rejectReason.c_str());
+                        report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\t" + rejectReason);
+                    } else {
+                        Remake::RecordFile(Remake::FileKind::ReactDat, hostPath, packName);
+                        report.usedExtraPaths.insert(normPath);
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (remake reactions, %u bytes)\n",
+                                packName.c_str(), relText.c_str(), extraSize);
+                        report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
+                    }
+                }
+                continue;
+            }
+            if (normPath == "/melee/finish.dat" || normPath == "/melee/melee.dat") {
+                if (!Remake::SwitchAllowed()) {
+                    reportRemakeOff();
+                } else {
+                    const Remake::FileKind kind =
+                        normPath == "/melee/finish.dat" ? Remake::FileKind::FinishDat : Remake::FileKind::MeleeDat;
+                    Remake::RecordFile(kind, hostPath, packName);
+                    RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s left out: not used yet\n",
+                            packName.c_str(), relText.c_str());
+                    report.loadedLines.push_back("skip\t" + packName + "\t" + relText + "\tnot used yet");
                 }
                 continue;
             }
@@ -2193,10 +2242,13 @@ extern "C" void DVDInit_8015EA1C()
     // RegisterFileEntry lets the last registration win, so apply the roots in
     // reverse discovery order: the highest-priority mod pack wins.
     const size_t vanillaEntryCount = g_fileEntries.size();
+    Remake::ResetScan();
     ModScanReport modReport;
     for (auto overlay = overlays.rbegin(); overlay != overlays.rend(); ++overlay) {
         ScanOverlayRoot(*overlay, vanillaDisc, validTopDirs, modReport);
     }
+    const char* envMods = std::getenv("RE4_MODS");
+    Remake::Finalize(envMods != nullptr && envMods[0] == '0');
     if (!overlays.empty() || !modReport.loadedLines.empty()) {
         RT_LOGF(RT_TAG_DVD, "DVD: disc: %zu file(s) from mods\n", modReport.replacedPaths.size());
         if (!modReport.usedExtraPaths.empty()) {

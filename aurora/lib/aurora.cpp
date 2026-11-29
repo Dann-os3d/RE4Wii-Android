@@ -3200,6 +3200,8 @@ extern "C" int AuroraPresenterTid() { return aurora::g_presenterTid.load(std::me
 // One line for the stall watchdog: the frame worker's and the presenter's steps and flags, and how far
 // the last display vsync is from now (the presenter's picture hold waits on it). try_lock: a thread
 // stuck while holding a mutex must not take the watchdog with it.
+extern "C" void AuroraVulkanDebugDump(char* out, size_t size) { aurora::webgpu::vulkan_debug_dump(out, size); }
+
 extern "C" void AuroraRenderDebugState(char* out, size_t size) {
   using namespace aurora;
   static const char* const kWorker[] = {"idle", "gpu lock", "seal", "encode", "publish",

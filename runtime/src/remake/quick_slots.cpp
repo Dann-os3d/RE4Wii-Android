@@ -1,9 +1,7 @@
 // Mods: D-pad quick slots, the 2023 remake's weapon change without opening the attache case.
 //
 // The idea and the slot lists follow CubeEvil4's mod fork (runtime/quick_slots.cpp, GPL-3.0); this is
-// written for the Wii binary. Controlled by the Quick Slots (D-pad) setting (Auto / On / Off): Auto
-// (default) turns it on only when an enabled mod pack provides sound/quickslot.wav; RE4_QUICK_SLOTS=0/1
-// overrides it for Windows tests.
+// written for the Wii binary. Gated by Remake::On() (Settings > Mods > RE4 Remake Features, RE4_REMAKE=0).
 //
 // In the field a tap of the D-pad equips the next weapon of its kind from the case (up handguns and
 // magnums, right shotguns and machine guns, down rifles and the bow, left grenades); a direction held
@@ -27,12 +25,10 @@
 //   +0x501C Status_flg[4] (bits from the MSB: 13 sub screen, 19 event, 21 binoculars, 25 scope, 42 boat).
 #include "abi_bridge.h"
 #include "memory.h"
-#include "mod_features.h"
 #include "ppc_runtime.h"
+#include "remake_gate.h"
 #include "runtime_log.h"
 
-#include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -78,24 +74,10 @@ constexpr Slot kSlots[4] = {
 };
 constexpr int kHolster = 15;  // frames (half a second at 30 fps)
 
-std::atomic<int> g_mode{kModeAuto};
 uint32_t g_dpadPrev = 0;
 int g_holdSlot = -1;
 int g_holdFrames = 0;
 bool g_holdUsed = false;
-
-bool Enabled() {
-    static const int s_env = [] {
-        const char* env = std::getenv("RE4_QUICK_SLOTS");
-        if (env == nullptr || *env == '\0') return -1;
-        return *env != '0' ? 1 : 0;
-    }();
-    if (s_env >= 0) return s_env != 0;
-    const int mode = g_mode.load(std::memory_order_relaxed);
-    if (mode == kModeOff) return false;
-    if (mode == kModeOn) return true;
-    return DvdModExtras::HasQuickSlotWav();
-}
 
 bool GuestPtr(uint32_t p) { return (p & 0xFE000000u) == 0x80000000u || (p & 0xF0000000u) == 0x90000000u; }
 
@@ -257,27 +239,16 @@ void Tick(CpuContext* ctx) {
     if (item != 0) Equip(ctx, pG, pl, item, kSlots[slot].name);
 }
 } // namespace
-
-void SetMode(int mode) {
-    g_mode.store(std::clamp(mode, kModeAuto, kModeOff), std::memory_order_relaxed);
-}
-
-int Mode() {
-    return g_mode.load(std::memory_order_relaxed);
-}
 } // namespace QuickSlots
 
 extern "C" void QuickSlots_KeyConfig_80133848(CpuContext* ctx) {
-    if (QuickSlots::Enabled()) {
-        const CpuContext saved = *ctx;
-        QuickSlots::Tick(ctx);
-        *ctx = saved;
-    } else {
-        QuickSlots::g_holdSlot = -1;
-        QuickSlots::g_holdFrames = 0;
-        QuickSlots::g_holdUsed = false;
-        QuickSlots::g_dpadPrev = 0;
+    if (!Remake::On()) {
+        func_80133848(ctx);
+        return;
     }
+    const CpuContext saved = *ctx;
+    QuickSlots::Tick(ctx);
+    *ctx = saved;
     func_80133848(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80133848, QuickSlots_KeyConfig_80133848, "QuickSlots_KeyConfig_80133848");

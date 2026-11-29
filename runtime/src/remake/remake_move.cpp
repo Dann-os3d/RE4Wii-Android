@@ -17,11 +17,11 @@
 // the GC's 0x424); hooked here, the remake's slots go in after it. move.dat is copied as it is (the
 // motion format is the Wii's own, big-endian) to kRemakeMoveAddr (0x95E00000), inside the MEM2 mod
 // region above the big-player archive slot (0x95000000..0x95E00000); the game turns a motion's offsets
-// into pointers the first time it plays it, so the data never moves. RE4_REMAKE_MOVE=0 turns it off.
+// into pointers the first time it plays it, so the data never moves. Gated by Remake::On() (RE4_REMAKE=0).
 #include "abi_bridge.h"
 #include "memory.h"
-#include "mod_features.h"
 #include "ppc_runtime.h"
+#include "remake_gate.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
 
@@ -99,14 +99,6 @@ int KeyBytes(int fmt) {
     return kBytes[fmt & 15];
 }
 
-bool Enabled() {
-    static const bool s_on = [] {
-        const char* env = std::getenv("RE4_REMAKE_MOVE");
-        return env == nullptr || *env == '\0' || *env != '0';
-    }();
-    return s_on;
-}
-
 // The root position's curve of motion `m` (its joint of kind 1), 0 without one. Offsets are relative to
 // the motion until the game first plays it, guest pointers after that.
 uint32_t RootCurve(uint32_t m, int* fmt) {
@@ -170,7 +162,7 @@ void ScaleRoot(Move& mv, float to) {
 void Load() {
     if (g_loaded) return;
     g_loaded = true;
-    const std::filesystem::path path = DvdModExtras::MoveDatPath();
+    const std::filesystem::path path = Remake::MoveDatPath();
     if (path.empty()) return;
     std::ifstream f(path, std::ios::binary);
     std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -254,7 +246,7 @@ void Load() {
     if (nReload != 0) RT_LOGF(RT_TAG_RUNTIME, "move: %s: the remake's shotgun reload, %d levels\n", name.c_str(), nReload);
 }
 
-bool Active() { return Enabled() && DvdModExtras::HasMoveDat(); }
+bool Active() { return Remake::On() && Remake::HasMoveDat(); }
 
 bool IsLeon() {
     uint32_t pG = 0, word = 0;
@@ -430,6 +422,10 @@ void Apply(uint32_t pl) {
 } // namespace RemakeMove
 
 extern "C" void RemakeMove_WeaponInit_80138F94(CpuContext* ctx) {
+    if (!Remake::On()) {
+        func_80138F94(ctx);
+        return;
+    }
     const uint32_t pl = static_cast<uint32_t>(ctx->gpr[3]);
     func_80138F94(ctx);
     if (RemakeMove::Active()) {
@@ -441,10 +437,24 @@ extern "C" void RemakeMove_WeaponInit_80138F94(CpuContext* ctx) {
 REGISTER_NATIVE_FUNCTION_AS(0x80138F94, RemakeMove_WeaponInit_80138F94, "RemakeMove_WeaponInit_80138F94");
 
 extern "C" void RemakeMove_MotionSetCore_8011C310(CpuContext* ctx) {
+    if (!Remake::On()) {
+        func_8011C310(ctx);
+        return;
+    }
     if (RemakeMove::Active()) {
         const uint32_t mot = static_cast<uint32_t>(ctx->gpr[5]);
         const uint32_t want = RemakeMove::Reload(static_cast<uint32_t>(ctx->gpr[3]), mot);
         if (want != mot) ctx->gpr[5] = want;
+    }
+    if (Remake::HasReactDat()) {
+        uint32_t m0 = static_cast<uint32_t>(ctx->gpr[5]);
+        uint32_t m1 = static_cast<uint32_t>(ctx->gpr[6]);
+        uint32_t flag = static_cast<uint32_t>(ctx->gpr[8]);
+        RemakeReact::FilterMotionSet(static_cast<uint32_t>(ctx->gpr[3]), static_cast<uint32_t>(ctx->gpr[4]),
+                                     m0, m1, static_cast<uint32_t>(ctx->gpr[7]), flag);
+        ctx->gpr[5] = m0;
+        ctx->gpr[6] = m1;
+        ctx->gpr[8] = flag;
     }
     func_8011C310(ctx);
 }
@@ -452,6 +462,10 @@ REGISTER_NATIVE_FUNCTION_AS(0x8011C310, RemakeMove_MotionSetCore_8011C310, "Rema
 
 // One of the remake's movements plays on Leon: no blend with a game's variant (the fork's watch()).
 extern "C" void RemakeMove_MotionMove_8011CCD8(CpuContext* ctx) {
+    if (!Remake::On()) {
+        func_8011CCD8(ctx);
+        return;
+    }
     const uint32_t model = static_cast<uint32_t>(ctx->gpr[3]);
     uint32_t pl = 0, mot = 0, blend = 0;
     if (RemakeMove::g_count != 0 && Memory::TryRead32(RemakeMove::kPPL, pl) && pl == model && RemakeMove::Active() &&

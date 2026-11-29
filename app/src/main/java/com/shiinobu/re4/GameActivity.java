@@ -65,8 +65,8 @@ public final class GameActivity extends SDLActivity
     static native int[] nativeShaderWait();
     /** Settings > Display > Camera Distance (1 = the game's view). */
     static native void nativeSetCameraDistance(float distance);
-    /** Settings > Display > Quick Slots (D-pad): 0 Auto, 1 On, 2 Off (quick_slots.cpp). */
-    static native void nativeSetQuickSlots(int mode);
+    /** Settings > Mods > RE4 Remake Features: 0 Auto, 1 Off (remake_gate.cpp). */
+    static native void nativeSetRemakeFeatures(int mode);
     static native void nativeSetSpeedrunMode(boolean on);
     static native void nativeSetMouseCameraLocked(boolean locked);
     static native void nativeSetSpeedrunOverlay(int corner, int sizePercent, int opacityPercent, int shows);
@@ -414,6 +414,9 @@ public final class GameActivity extends SDLActivity
                 }
             } else {
                 Os.setenv("RE4_MODS", "0", false);
+            }
+            if (settings.remakeFeatures() != 0) {
+                Os.setenv("RE4_REMAKE", "0", false);
             }
             if (hdCache != null) Os.setenv("RE4_HD_CACHE_DIR", hdCache.getAbsolutePath(), true);
             // Sustained Performance: the system holds steady clocks, so the game thread is not pinned to
@@ -1429,7 +1432,7 @@ public final class GameActivity extends SDLActivity
         try {
             nativeSetLaserColor(settings.laserColor());
             nativeSetCameraDistance(settings.cameraDistanceFactor());
-            nativeSetQuickSlots(settings.quickSlots());
+            nativeSetRemakeFeatures(settings.remakeFeatures());
             nativeSetSpeedrunMode(settings.speedrunMode());
             nativeSetSpeedrunOverlay(settings.speedrunCorner(), settings.speedrunSize(), settings.speedrunOpacity(),
                     settings.speedrunShows());

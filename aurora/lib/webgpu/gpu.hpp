@@ -139,6 +139,8 @@ uint64_t vulkan_poll_completed() noexcept;
 void vulkan_wait_serial(uint64_t serial) noexcept;
 // Until the Vulkan submit thread has handed every queued submit and present to the driver.
 void vulkan_wait_submit_idle() noexcept;
+// Stall watchdog: the Vulkan queue state and the last submits/acquires (empty without the Vulkan backend).
+void vulkan_debug_dump(char* out, size_t size) noexcept;
 void vulkan_clear_attachments(const wgpu::RenderPassEncoder& pass, bool clearColor, const wgpu::Color& color,
                               bool clearDepth, float depth, uint32_t x, uint32_t y, uint32_t width,
                               uint32_t height) noexcept;

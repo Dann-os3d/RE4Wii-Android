@@ -1,5 +1,5 @@
 #include "audio_backend.h"
-#include "mod_features.h"
+#include "remake_gate.h"
 
 #include "runtime_log.h"
 
@@ -528,7 +528,9 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
         m_convertBuffer[frame * 2] = static_cast<int16_t>(left);
         m_convertBuffer[frame * 2 + 1] = static_cast<int16_t>(right);
     }
-    ModSound::Mix(m_convertBuffer.data(), frameCount, m_sampleRate);  // a mod's quick slot sound (mod_sound.cpp)
+    if (Remake::On()) {
+        ModSound::Mix(m_convertBuffer.data(), frameCount, m_sampleRate);  // a mod's quick slot sound (remake/mod_sound.cpp)
+    }
 
     return PushFramesLocked(m_convertBuffer.data(), frameCount);
 }

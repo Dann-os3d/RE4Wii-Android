@@ -24,7 +24,7 @@
 #include "det_clock.h"
 #include "guest_interrupt_context.h"
 #include "memory.h"
-#include "mod_features.h"
+#include "remake_gate.h"
 #include "minimap.h"
 #include "crosshair.h"
 #include "system_stats.h"
@@ -2026,7 +2026,7 @@ struct GameOptionDefault {
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
-    {"quick_slots", 0},
+    {"remake_features", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
@@ -2055,6 +2055,7 @@ double GameOptionDefaultFor(std::string_view key) {
 // Cheats are applied from [game] only once one is set there, so the RE4_* test switches still work.
 bool g_cheatsFromConfig = false;
 int g_startTextureFilter = 0;
+int g_startRemakeFeatures = 0;
 
 #if defined(__ANDROID__)
 // Android: AppSettings (SharedPreferences) owns every option except keyboard / mouse (which F10 owns
@@ -2064,6 +2065,7 @@ std::mutex g_appOptionsMutex;
 std::unordered_map<std::string, double> g_appOptions;
 std::unordered_map<std::string, double> g_pendingAppOptions;
 bool g_startTextureFilterSet = false;
+bool g_startRemakeFeaturesSet = false;
 int g_startSixtyFpsMode = 0;
 bool g_startSixtyFpsModeSet = false;
 std::atomic<bool> g_openPhoneSettings{false};
@@ -2124,8 +2126,8 @@ void ApplyGameOptions(std::string_view changed = {}) {
         static constexpr float kDistances[] = {1.0f, 1.5f, 2.0f, 3.0f};
         GameTweaks::SetCameraDistance(kDistances[std::clamp(OptI("camera_distance"), 0, 3)]);
     }
-    if (want("quick_slots")) {
-        QuickSlots::SetMode(std::clamp(OptI("quick_slots"), QuickSlots::kModeAuto, QuickSlots::kModeOff));
+    if (want("remake_features")) {
+        Remake::SetSetting(std::clamp(OptI("remake_features"), Remake::kSettingAuto, Remake::kSettingOff));
     }
     if (want("speedrun")) {
         GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
@@ -2573,11 +2575,6 @@ void GameplayRows() {
                 "Moves the shoulder camera farther back behind the player at the normal field of view, including "
                 "while aiming. Cutscenes, the scope, tight spaces, menus and Separate Ways keep the normal view. The farther the camera, "
                 "the more of the world is drawn, so 2x and 3x cost more GPU (and some CPU); lower it if the game slows down.");
-    static constexpr const char* kQuickSlots[] = {"Auto", "On", "Off"};
-    OptSegments("Quick Slots (D-pad)", "quick_slots", kQuickSlots, 3,
-                "Tap the D-pad to switch weapons without opening the attache case (up handguns, right shotguns and "
-                "machine guns, down rifles, left grenades); hold any direction to put the weapon away. Auto turns it "
-                "on only when an enabled mod pack includes a quick-slot sound.");
 }
 
 void SpeedrunRows() {
@@ -3307,6 +3304,15 @@ void AudioRows() {
 #endif
 }
 
+void ModsRows() {
+    Group("Game Mods");
+    static constexpr const char* kRemake[] = {"Auto", "Off"};
+    OptSegments("RE4 Remake Features", "remake_features", kRemake, 2,
+                "Code features of the RE4 Remake mod pack: quick slots, its sound, remake movement, melee, "
+                "finishers, reactions. Auto = on when an enabled pack has them. Changes apply after a restart.",
+                kTagRestart);
+}
+
 void SystemRows() {
 #if defined(__ANDROID__)
     Group("Phone");
@@ -3348,6 +3354,7 @@ const std::vector<Tab>& Tabs() {
         {"Audio", {{"", AudioRows, 0}}, kTagF10},
         {"Cheats", {{"Unlocks", UnlockRows, 0}, {"Player", PlayerRows, 0}, {"Inventory", WeaponRows, 0},
                     {"Assist", AssistRows, 0}, {"Custom Codes", CustomCodesRows, 0}}, 0},
+        {"Mods", {{"", ModsRows, 0}}, 0},
         {"Speedrun", {{"", SpeedrunRows, 0}}, 0},
         {"System", {{"", SystemRows, 0}}, 0},
     };
@@ -3376,6 +3383,9 @@ std::vector<std::pair<const char*, std::string>> PendingRestarts() {
     if (OptI("texture_filter") != g_startTextureFilter) {
         static constexpr const char* kDetails[] = {"Original", "Sharp", "Sharpest"};
         pending.emplace_back("Texture Detail", kDetails[std::clamp(OptI("texture_filter"), 0, 2)]);
+    }
+    if (OptI("remake_features") != g_startRemakeFeatures) {
+        pending.emplace_back("RE4 Remake Features", OptI("remake_features") == 0 ? "Auto" : "Off");
     }
     return pending;
 }
@@ -3788,6 +3798,7 @@ void InitializeRuntimeSettings() noexcept {
 #if !defined(__ANDROID__)
     // The Android app's Settings rows, kept in Config.toml [game] here. Texture Detail is read at start.
     g_startTextureFilter = OptI("texture_filter");
+    g_startRemakeFeatures = std::clamp(OptI("remake_features"), Remake::kSettingAuto, Remake::kSettingOff);
     aurora_set_texture_filter(g_startTextureFilter);
     for (const char* key : {"cheat_unlock_all", "cheat_infinite_health", "cheat_infinite_ammo", "cheat_play_as",
                             "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_qte",
@@ -4113,6 +4124,11 @@ void SetAppOptions(const std::string& entries) noexcept {
                 if (!g_startTextureFilterSet && key == "texture_filter") {
                     g_startTextureFilter = static_cast<int>(std::lround(value));
                     g_startTextureFilterSet = true;
+                }
+                if (!g_startRemakeFeaturesSet && key == "remake_features") {
+                    g_startRemakeFeatures = std::clamp(static_cast<int>(std::lround(value)), Remake::kSettingAuto,
+                                                       Remake::kSettingOff);
+                    g_startRemakeFeaturesSet = true;
                 }
                 if (!g_startSixtyFpsModeSet && key == "sixty_fps_mode") {
                     g_startSixtyFpsMode = static_cast<int>(std::lround(value));

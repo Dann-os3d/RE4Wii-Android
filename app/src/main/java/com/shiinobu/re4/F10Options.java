@@ -56,8 +56,10 @@ final class F10Options {
         add("crosshair", AppSettings::crosshair, (s, v) -> s.setCrosshair(asInt(v)));
         add("crosshair_size", AppSettings::crosshairSize, (s, v) -> s.setCrosshairSize(asInt(v)));
         add("camera_distance", AppSettings::cameraDistance, (s, v) -> s.setCameraDistance(asInt(v)));
-        add("quick_slots", AppSettings::quickSlots, (s, v) -> s.setQuickSlots(Math.max(0, Math.min(2, asInt(v)))));
         add("brightness", AppSettings::brightness, (s, v) -> s.setBrightness(asInt(v)));
+
+        // Mods
+        add("remake_features", AppSettings::remakeFeatures, (s, v) -> s.setRemakeFeatures(Math.max(0, Math.min(1, asInt(v)))));
 
         // Speedrun
         add("speedrun_mode", s -> s.speedrunMode() ? 1 : 0, (s, v) -> s.setSpeedrunMode(asBool(v)));
