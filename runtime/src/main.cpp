@@ -1751,6 +1751,11 @@ int RuntimeMain(int argc, char** argv) {
                     envFile = std::fopen((dir / "env.txt").c_str(), "r");
                 }
             }
+            // Without "All files access" there is no RE4_LOG_DIR: Android/data/<app>/files/env.txt
+            // (beside Config.toml), so testers can still use it with a file manager.
+            if (envFile == nullptr) {
+                envFile = std::fopen((RuntimeConfigFile::ApplicationDataDirectory() / "env.txt").c_str(), "r");
+            }
             {
                 if (std::FILE* file = envFile) {
                     char line[512];

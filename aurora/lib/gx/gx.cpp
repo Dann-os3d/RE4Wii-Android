@@ -33,6 +33,10 @@
 
 static aurora::Module Log("aurora::gx");
 
+namespace aurora::gfx::tex_palette_conv {
+extern std::atomic<uint32_t> g_diagRuns;
+} // namespace aurora::gfx::tex_palette_conv
+
 namespace aurora::gx {
 using webgpu::g_device;
 using webgpu::g_graphicsConfig;
@@ -941,6 +945,40 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
   return handle;
 }
 
+// Palette textures sampled from an EFB copy (the infrared scope's C8 thermal picture) or from guest
+// RAM, reported every 2 s while any is sampled: the scope froze on Mali phones only (2.0 reports),
+// and this tells whether the copy stops changing, the conversion is not queued, or it never runs.
+struct PaletteDiag {
+  u32 fromCopy = 0, queued = 0, reused = 0, fromRam = 0, memo = 0;
+  u32 firstRev = 0, lastRev = 0, sources = 0;
+  const void* lastSource = nullptr;
+  u32 srcW = 0, srcH = 0, objW = 0, objH = 0, fmt = 0;
+  u32 runsAtStart = 0;
+  std::chrono::steady_clock::time_point start{};
+};
+PaletteDiag s_paletteDiag;
+
+void palette_diag_report() noexcept {
+  auto& d = s_paletteDiag;
+  const auto now = std::chrono::steady_clock::now();
+  if (d.start == std::chrono::steady_clock::time_point{}) {
+    d.start = now;
+    d.runsAtStart = gfx::tex_palette_conv::g_diagRuns.load(std::memory_order_relaxed);
+    return;
+  }
+  if (now - d.start < std::chrono::seconds(2)) return;
+  const u32 runs = gfx::tex_palette_conv::g_diagRuns.load(std::memory_order_relaxed);
+  if (d.fromCopy != 0 || d.fromRam != 0) {
+    Log.info("palette diag 2s: from copy {} (queued {}, reused {}, sources {}, rev {}->{}, src {}x{} obj {}x{} fmt {}), "
+             "from ram {}, memo {}, gpu runs {}, frame {}",
+             d.fromCopy, d.queued, d.reused, d.sources, d.firstRev, d.lastRev, d.srcW, d.srcH, d.objW, d.objH, d.fmt,
+             d.fromRam, d.memo, runs - d.runsAtStart, gfx::current_frame());
+  }
+  d = PaletteDiag{};
+  d.start = now;
+  d.runsAtStart = runs;
+}
+
 gfx::TextureHandle resolve_dynamic_palette_texture(const GXTexObj_& obj, const GXState::CopyTextureRef& source,
                                                    const GXTlutObj_& tlut) {
   ZoneScoped;
@@ -956,6 +994,22 @@ gfx::TextureHandle resolve_dynamic_palette_texture(const GXTexObj_& obj, const G
     entry.handle = gfx::new_conv_texture(source.handle->size.width, source.handle->size.height, GX_TF_RGBA8,
                                          "GX Dynamic Palette Texture");
   }
+  {
+    auto& d = s_paletteDiag;
+    ++d.fromCopy;
+    if (d.fromCopy == 1) d.firstRev = source.revision;
+    d.lastRev = source.revision;
+    if (d.lastSource != source.handle.get()) ++d.sources;
+    d.lastSource = source.handle.get();
+    d.srcW = source.handle->size.width;
+    d.srcH = source.handle->size.height;
+    d.objW = obj.width();
+    d.objH = obj.height();
+    d.fmt = obj.format();
+    const bool convert = entry.sourceRevision != source.revision || entry.tlutDataVersion != tlut.tlutDataVersion;
+    ++(convert ? d.queued : d.reused);
+  }
+  palette_diag_report();
   if (entry.sourceRevision != source.revision || entry.tlutDataVersion != tlut.tlutDataVersion) {
     gfx::queue_palette_conv({
         .variant = obj.format() == GX_TF_C4 ? gfx::tex_palette_conv::Variant::FromFloat4
@@ -1621,6 +1675,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
                                      s_lastTextureResolveIdentity[i] == identity;
     // The primary per-texmap memo below consumes neither the source key nor its hash, so building them ahead of it wasted make_static_texture_key on the hottest path (same texture bound across consecutive draws).
     if (sameResolvedTexture && s_lastNoCopyResolveRevision[i] == s_copyTextureStateRevision) {
+      if (is_palette_format(obj.format())) ++s_paletteDiag.memo;
       continue;
     }
     const bool canUseStaticSourceKey =
@@ -1681,6 +1736,11 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
           if (copyRef != nullptr) {
             handle = resolve_dynamic_palette_texture(obj, *copyRef, tlut);
           } else if (obj.data != nullptr) {
+            // Only a palette texture at an EFB copy's address (a copy it did not match) counts here.
+            if (g_gxState.copyTextures.contains(obj.data)) {
+              ++s_paletteDiag.fromRam;
+              palette_diag_report();
+            }
             handle = resolve_static_palette_texture(obj, tlut);
           }
         }

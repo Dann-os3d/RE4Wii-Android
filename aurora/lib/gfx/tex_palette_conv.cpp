@@ -4,10 +4,14 @@
 #include "../webgpu/gpu.hpp"
 #include "texture.hpp"
 
+#include <atomic>
 #include <vector>
 
 namespace aurora::gfx::tex_palette_conv {
 static Module Log("aurora::gfx::tex_palette_conv");
+
+// Palette conversions encoded on the GPU (gx.cpp's palette-from-copy report reads it).
+std::atomic<uint32_t> g_diagRuns{0};
 
 using webgpu::g_device;
 
@@ -220,6 +224,7 @@ void shutdown() {
 }
 
 void run(const wgpu::CommandEncoder& cmd, const ConvRequest& req) {
+  g_diagRuns.fetch_add(1, std::memory_order_relaxed);
   const auto& [pipeline, bindGroupLayout] = pipeline_for_variant(req.variant);
 
   const std::array bindGroupEntries{
