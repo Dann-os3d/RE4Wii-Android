@@ -84,6 +84,7 @@ extern "C" void AuroraGxThreadDebugState(char* out, size_t size);
 extern "C" int AuroraFrameWorkerTid();
 extern "C" int AuroraPresenterTid();
 extern "C" void AuroraRenderDebugState(char* out, size_t size);
+extern "C" void AuroraVulkanDebugDump(char* out, size_t size);
 extern "C" int32_t OS__DisableInterrupts_801a65ac();
 extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
 
@@ -823,6 +824,14 @@ static void DumpStall() {
         char state[320];
         AuroraRenderDebugState(state, sizeof(state));
         RT_LOGF(RT_TAG_VI, "[watchdog] render: %s\n", state);
+    }
+    {
+        // Which submit the GPU stopped at and what it waited on (2.0 wip, frozen after the menu).
+        static char vk[4096];
+        AuroraVulkanDebugDump(vk, sizeof(vk));
+        if (vk[0] != '\0') {
+            RT_LOGF(RT_TAG_VI, "[watchdog] %s", vk);
+        }
     }
 #ifdef __ANDROID__
     const pid_t gxTid = static_cast<pid_t>(AuroraGxThreadTid());

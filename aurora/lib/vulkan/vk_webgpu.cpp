@@ -1561,9 +1561,57 @@ VkResult RunQueueJob(WGPUDeviceImpl* dev, const QueueJob& job) {
   return vkQueuePresentKHR(dev->queue, &present);
 }
 
+// For the stall watchdog (aurora_vk_debug_dump, runtime vi.cpp): the last queue jobs and swapchain
+// acquires, so a GPU that never finishes a serial shows which submit it stopped at and what that
+// submit waited on (2.0 wip, RedMagic 8 Pro: frozen after the settings menu with 60 FPS Full).
+struct DebugRecord {
+  uint64_t serial = 0;
+  uint64_t wait = 0;    // the swapchain acquire semaphore a submit waits on, or an acquire's semaphore
+  uint64_t signal = 0;  // the present semaphore a submit signals or a present waits on
+  int32_t result = 0;
+  uint32_t index = UINT32_MAX;
+  int32_t tid = 0;
+  char kind = 0;  // 'S' submit, 'P' present, 'B' submit + present, 'A' acquire
+};
+constexpr size_t kDebugRecords = 24;
+std::mutex g_debugMutex;
+std::array<DebugRecord, kDebugRecords> g_debugRecords{};
+uint64_t g_debugNext = 0;
+
+int32_t DebugTid() {
+#if defined(__ANDROID__)
+  return static_cast<int32_t>(gettid());
+#else
+  return static_cast<int32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0x7fffffff);
+#endif
+}
+
+void DebugRecordAdd(const DebugRecord& record) {
+  std::lock_guard lock(g_debugMutex);
+  g_debugRecords[g_debugNext++ % kDebugRecords] = record;
+}
+
 // Caller holds queueMutex, so jobs are queued in serial order. Returns the present's result inline;
 // on the submit thread, the first failure of an earlier present (reported one frame late, as Dolphin).
 VkResult PushQueueJob(WGPUDeviceImpl* dev, QueueJob&& job) {
+  {
+    DebugRecord record;
+    record.kind = job.submit ? (job.swapchain != VK_NULL_HANDLE ? 'B' : 'S') : 'P';
+    record.serial = job.submit ? dev->submittedSerial.load(std::memory_order_relaxed) : 0;
+    record.wait = job.waits.empty() ? 0 : (uint64_t)job.waits.front().semaphore;
+    if (job.swapchain != VK_NULL_HANDLE) {
+      record.signal = (uint64_t)job.presentWait;
+      record.index = job.imageIndex;
+    } else {
+      for (const auto& signal : job.signals) {
+        if (signal.semaphore != dev->timeline) {
+          record.signal = (uint64_t)signal.semaphore;
+        }
+      }
+    }
+    record.tid = DebugTid();
+    DebugRecordAdd(record);
+  }
   if (!dev->threadedSubmit) {
     return RunQueueJob(dev, job);
   }
@@ -1659,8 +1707,37 @@ void WaitSerial(WGPUDeviceImpl* dev, uint64_t serial, uint64_t timeoutNs) {
       }
     }
   }
-  if (fence != nullptr) {
-    vkWaitForFences(dev->device, 1, &fence->fence, VK_TRUE, timeoutNs);
+  if (fence == nullptr) {
+    return;
+  }
+  // Adreno 740 tier 0 (RedMagic 8 Pro, 2.0 wip, 60 FPS Full, right after the settings menu): the frame
+  // worker sat in vkWaitForFences with no timeout for good while vkGetFenceStatus already reported
+  // every submitted fence signalled (stall watchdog: submitted 7627, completed 7627), so the game froze
+  // behind it. With a finite timeout the same driver never wakes early either (signalled from serial 1
+  // on, every wait that started before its fence ran to the end of its slice), so wait in 1 ms slices
+  // and check the status between them: a missed wake-up costs at most one slice.
+  constexpr uint64_t kSliceNs = 1'000'000;
+  uint64_t left = timeoutNs;
+  for (;;) {
+    const uint64_t slice = std::min(left, kSliceNs);
+    if (vkWaitForFences(dev->device, 1, &fence->fence, VK_TRUE, slice) == VK_SUCCESS) {
+      return;
+    }
+    if (vkGetFenceStatus(dev->device, fence->fence) == VK_SUCCESS) {
+      static std::atomic<uint32_t> s_rescued{0};
+      const uint32_t rescued = s_rescued.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (rescued <= 2 || rescued % 10000 == 0) {
+        Log("vk: fence of serial %llu was signalled but its wait never woke (%u times)",
+            static_cast<unsigned long long>(serial), rescued);
+      }
+      return;
+    }
+    if (timeoutNs != UINT64_MAX) {
+      left -= slice;
+      if (left == 0) {
+        return;
+      }
+    }
   }
 }
 
@@ -5808,6 +5885,16 @@ void wgpuSurfaceGetCurrentTexture(WGPUSurface surface, WGPUSurfaceTexture* out) 
   VkSemaphore sem = surface->acquireSems[slot];
   uint32_t index = 0;
   const VkResult result = vkAcquireNextImageKHR(dev->device, surface->swapchain, 1'000'000'000, sem, VK_NULL_HANDLE, &index);
+  {
+    DebugRecord record;
+    record.kind = 'A';
+    record.serial = surface->acquireSemSerial[slot];  // the last submit that waited on this semaphore
+    record.wait = (uint64_t)sem;
+    record.result = static_cast<int32_t>(result);
+    record.index = index;
+    record.tid = DebugTid();
+    DebugRecordAdd(record);
+  }
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     out->status = WGPUSurfaceGetCurrentTextureStatus_Outdated;
     return;
@@ -6017,6 +6104,51 @@ void aurora_vk_wait_submit_idle() {
 uint64_t aurora_vk_poll_completed() {
   WGPUDeviceImpl* dev = g_device;
   return dev != nullptr ? KnownCompleted(dev) : 0;
+}
+
+// Stall watchdog: queue state and the last DebugRecords, oldest first. try_lock where a stuck thread
+// may hold the mutex.
+void aurora_vk_debug_dump(char* out, size_t size) {
+  if (out == nullptr || size == 0) {
+    return;
+  }
+  out[0] = '\0';
+  WGPUDeviceImpl* dev = g_device;
+  if (dev == nullptr) {
+    return;
+  }
+  long long queued = -1, busy = -1, presents = -1;
+  if (std::unique_lock lock{dev->submitMutex, std::try_to_lock}) {
+    queued = static_cast<long long>(dev->submitJobs.size());
+    busy = dev->submitBusy ? 1 : 0;
+    presents = dev->presentsPending;
+  }
+  unsigned long long pendingAcquire = 0, pendingPresent = 0;
+  int presentSignaled = -1;
+  if (std::unique_lock lock{dev->queueMutex, std::try_to_lock}) {
+    pendingAcquire = (uint64_t)dev->pendingAcquire;
+    pendingPresent = (uint64_t)dev->pendingPresent;
+    presentSignaled = dev->presentSignaled ? 1 : 0;
+  }
+  size_t used = static_cast<size_t>(std::snprintf(
+      out, size,
+      "vk: tier %d, submitted %llu, completed %llu, submit thread queued %lld busy %lld presents %lld, "
+      "pending acquire %llx present %llx signalled %d\n",
+      dev->legacy ? 0 : 1, static_cast<unsigned long long>(dev->submittedSerial.load()),
+      static_cast<unsigned long long>(KnownCompleted(dev)), queued, busy, presents, pendingAcquire, pendingPresent,
+      presentSignaled));
+  std::lock_guard lock(g_debugMutex);
+  for (size_t i = 0; i < kDebugRecords && used < size; ++i) {
+    const DebugRecord& r = g_debugRecords[(g_debugNext + i) % kDebugRecords];
+    if (r.kind == 0) {
+      continue;
+    }
+    used += static_cast<size_t>(std::snprintf(
+        out + used, size - used, "  %c serial %llu wait %llx signal %llx image %d result %d tid %d\n", r.kind,
+        static_cast<unsigned long long>(r.serial), static_cast<unsigned long long>(r.wait),
+        static_cast<unsigned long long>(r.signal), r.index == UINT32_MAX ? -1 : static_cast<int>(r.index),
+        r.result, r.tid));
+  }
 }
 
 void aurora_vk_wait_serial(uint64_t serial) {

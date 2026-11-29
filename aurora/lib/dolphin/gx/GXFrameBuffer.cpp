@@ -696,7 +696,14 @@ void GXCopyTex(void* dest, GXBool clear) {
                             sourceRect.sampleRect.w() / std::max<float>(sampledSrc.height, 1.0f),
                             (g_gxState.copyClamp & GX_CLAMP_TOP) != 0,
                             (g_gxState.copyClamp & GX_CLAMP_BOTTOM) != 0, persistentCopy);
-  ++handle.revision;
+  // One counter for every copy, not one per cache entry. RE4's infrared scope copies 512x448 -> 256x224
+  // and then 256x224 -> 128x112 to the same address each frame; the first copy erases the 128x112 entry
+  // (same dest, other key), which came back with revision 0 and the same pooled texture, so it reached
+  // the same revision every frame. The palette conversion (keyed on texture + revision) then reused the
+  // first frame's picture: the thermal image froze unless the TLUT changed too (Mali reports, 2.0).
+  static u32 s_copyRevision = 0;
+  if (++s_copyRevision == 0) s_copyRevision = 1;
+  handle.revision = s_copyRevision;
   handle.lastProducedFrame = currentFrame;
   handle.width = logicalDstWidth;
   handle.height = logicalDstHeight;
