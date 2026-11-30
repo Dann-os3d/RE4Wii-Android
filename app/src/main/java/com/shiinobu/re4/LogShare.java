@@ -281,12 +281,17 @@ final class LogShare {
     // --- shader cache -----------------------------------------------------------------------------
 
     /**
-     * The renderer's list of the pipelines (shader + render state) the game has used: Cache/pipeline_cache.db
-     * in the app's data folder, SQLite in WAL mode, so the -wal file goes along. It holds no driver code, so
-     * the lists of many phones can be merged into the initial_pipeline_cache.db shipped with the app.
+     * The renderer's list of the pipelines (shader + render state) the game has used: pipeline_cache.db
+     * in internal files/Cache (or legacy dataDir/Cache before first launch after update), SQLite in WAL
+     * mode, so the -wal file goes along. It holds no driver code, so the lists of many phones can be
+     * merged into the initial_pipeline_cache.db shipped with the app.
      */
     private static File[] shaderCacheFiles(Context context) {
-        final File cache = new File(AppFiles.dataDir(context), "Cache");
+        File cache = AppFiles.shaderCacheDir(context);
+        if (!new File(cache, "pipeline_cache.db").isFile()) {
+            final File legacy = new File(AppFiles.dataDir(context), "Cache");
+            if (new File(legacy, "pipeline_cache.db").isFile()) cache = legacy;
+        }
         return new File[] {new File(cache, "pipeline_cache.db"), new File(cache, "pipeline_cache.db-wal")};
     }
 

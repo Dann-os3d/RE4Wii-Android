@@ -437,6 +437,8 @@ final class DevTools {
     /** The Vulkan and Dawn pipeline caches, wherever the app keeps them (not inside the game data). */
     private static void clearShaderCache(Context context) {
         final File game = AppFiles.gameDir(context);
+        // context.getFilesDir() covers internal runtime/ (vk_pipeline_cache*) and Cache/ (dawn_cache.db,
+        // pipeline_cache.db); AppFiles.dataDir(context) covers any legacy external Cache/ files.
         for (File root : new File[] {context.getFilesDir(), context.getCacheDir(), AppFiles.dataDir(context),
                 context.getCodeCacheDir()}) {
             deleteCaches(root, game, 0);

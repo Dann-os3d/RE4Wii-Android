@@ -366,6 +366,7 @@ public final class GameActivity extends SDLActivity
             // Read by runtime/src/platform/host_platform.cpp before anything else starts.
             Os.setenv("WIICOMPILED_RUNTIME_DIR", AppFiles.runtimeDir(this).getAbsolutePath(), true);
             Os.setenv("WIICOMPILED_DATA_DIR", AppFiles.dataDir(this).getAbsolutePath(), true);
+            Os.setenv("WIICOMPILED_CACHE_DIR", AppFiles.shaderCacheDir(this).getAbsolutePath(), true);
             // Read mode: the game file, opened here (the system picker's grant is the app's, not a path
             // the game could open) and kept open while the game runs; the runtime reads it in place.
             final android.net.Uri source = AppFiles.gameSource(this);

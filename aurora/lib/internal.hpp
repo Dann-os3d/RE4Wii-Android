@@ -136,6 +136,7 @@ void wait_for_frame_worker() noexcept;
 std::chrono::nanoseconds wait_for_frame_worker_sealed() noexcept;
 bool wait_for_frame_worker_for(std::chrono::microseconds timeout) noexcept;
 std::recursive_mutex& renderer_gpu_mutex() noexcept;
+void release_gl_surface_for_window_loss() noexcept;
 
 template <typename T>
 class ArrayRef {

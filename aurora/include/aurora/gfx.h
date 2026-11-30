@@ -122,6 +122,11 @@ bool aurora_pipelines_compile_in_background();
 void aurora_set_pipeline_loading_boost(bool enabled);
 // True on an Imagination PowerVR GPU (any backend).
 bool aurora_gpu_is_powervr();
+// True on a PowerVR Rogue GPU (device name has "Rogue": GE8320, GM9446, ...), not B-Series (BXM).
+bool aurora_gpu_is_powervr_rogue();
+// True once the GPU driver ran out of memory making a pipeline (Vulkan backend): the boot prewarm and
+// shader wait stop, and the game goes on with that pipeline's draws skipped.
+bool aurora_pipelines_out_of_memory();
 // The game's current room (0: none). Pipelines drawn while a room is current are recorded with it in
 // the pipeline cache; when a room becomes current, the cached pipelines recorded with it that are still
 // waiting in the boot prewarm move to the front of the compile queue, so a room's own shaders come first

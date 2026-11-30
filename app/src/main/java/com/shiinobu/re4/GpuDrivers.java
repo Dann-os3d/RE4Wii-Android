@@ -363,8 +363,15 @@ final class GpuDrivers {
         } else if (settings.gpuDriver().isEmpty() && Os.getenv("RE4_RENDERER") == null
                 && DeviceProfile.powerVr(settings.gpuName())) {
             // PowerVR (DeviceProfile.powerVr): aurora's Vulkan backend (tier 0) first, Dawn after it.
+            // Before Android 11, OpenGL ES: an Infinix X656 (GE8320, Vulkan driver 1.1.100, Android 10)
+            // showed only black on Vulkan in every version (1.0-2.0, the swapchain pre-rotated or not,
+            // every frame presented), and its driver ran out of pipeline memory after ~230 pipelines
+            // with 700+ MB of RAM free. A Samsung A04 (same GPU, Android 14) runs Vulkan fine.
+            // Renderer > Vulkan in Settings still picks Vulkan there.
+            final String auto = android.os.Build.VERSION.SDK_INT < 30 ? "gles" : "vulkan";
+            Log.i(TAG, "renderer Auto on PowerVR, Android " + android.os.Build.VERSION.SDK_INT + ": " + auto);
             try {
-                Os.setenv("RE4_RENDERER", "vulkan", true);
+                Os.setenv("RE4_RENDERER", auto, true);
             } catch (Exception e) {
                 Log.e(TAG, "could not choose the renderer", e);
             }

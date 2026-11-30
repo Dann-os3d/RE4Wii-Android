@@ -24,7 +24,9 @@ import java.util.Locale;
  * <li>Runtime files (DSP ROM, pipeline cache, Wii bootstrap NAND, CA bundle) travel in the APK's
  * assets/runtime and are unpacked to internal storage once per install or update; the native side
  * finds them through WIICOMPILED_RUNTIME_DIR.</li>
- * <li>User data (Config.toml, NAND with the saves, caches, logs) and the player's game data
+ * <li>Shader caches (dawn_cache.db, pipeline_cache.db) also live in internal storage (files/Cache,
+ * WIICOMPILED_CACHE_DIR) so phone storage cleaners do not wipe Android/data/.../files/Cache.</li>
+ * <li>User data (Config.toml, NAND with the saves, logs) and the player's game data
  * (game/files, game/sys) live in the app's external files directory,
  * Android/data/com.shiinobu.re4/files, which a PC can reach over USB; WIICOMPILED_DATA_DIR.</li>
  * </ul>
@@ -358,6 +360,9 @@ final class AppFiles {
     static File gameDir(Context context) { return new File(dataDir(context), "game"); }
 
     static File runtimeDir(Context context) { return new File(context.getFilesDir(), "runtime"); }
+
+    /** Internal shader cache directory (dawn_cache.db, pipeline_cache.db), next to runtime/. */
+    static File shaderCacheDir(Context context) { return new File(context.getFilesDir(), "Cache"); }
 
     /**
      * The phone's folders are readable and writable: "All files access" on Android 11 and later, the

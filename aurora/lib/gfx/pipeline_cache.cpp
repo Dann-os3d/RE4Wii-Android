@@ -1401,6 +1401,8 @@ static void compile_pending_pipeline(PendingPipeline pending) {
   }
 }
 
+static void drop_prewarm_after_out_of_memory_locked();
+
 static void pipeline_worker() {
 #ifdef TRACY_ENABLE
   tracy::SetThreadName("Pipeline compilation thread");
@@ -1441,9 +1443,43 @@ static void pipeline_worker() {
       if (background) {
         --g_activeBackgroundPipelineWorkers;
       }
+      drop_prewarm_after_out_of_memory_locked();
     }
     g_pipelineCv.notify_all();
   }
+}
+
+// After the driver ran out of memory making a pipeline (aurora_pipelines_out_of_memory), the boot
+// prewarm stops: queued prewarm-only pipelines are dropped and build when a draw first needs them.
+// g_pipelineMutex held. Once per run.
+static size_t drop_prewarm_only_locked();
+
+static void drop_prewarm_after_out_of_memory_locked() {
+  static bool s_dropped = false;
+  if (s_dropped || !aurora_pipelines_out_of_memory()) {
+    return;
+  }
+  s_dropped = true;
+  const size_t dropped = drop_prewarm_only_locked();
+  Log.warn("GPU driver out of memory: prewarm stopped, {} queued pipelines left to build on first draw", dropped);
+}
+
+// g_pipelineMutex held: removes the queued prewarm-only pipelines; each builds when a draw first needs it.
+static size_t drop_prewarm_only_locked() {
+  size_t dropped = 0;
+  for (auto it = g_backgroundPipelines.begin(); it != g_backgroundPipelines.end();) {
+    if (it->prewarmOnly && !it->pin) {
+      g_pendingPipelines.erase(it->hash);
+      it = g_backgroundPipelines.erase(it);
+      ++dropped;
+    } else {
+      ++it;
+    }
+  }
+  for (size_t i = 0; i < dropped; ++i) {
+    --queuedPipelines;
+  }
+  return dropped;
 }
 
 static void build_synchronous_pipelines_for_frame() {
@@ -1624,7 +1660,14 @@ void initialize_pipeline_cache() {
   g_activePipelineCompiles = 0;
   {
     const char* letGoEnv = std::getenv("AURORA_PIPELINE_LET_GO");
-    g_letGoEnabled = letGoEnv != nullptr && letGoEnv[0] != '\0' ? letGoEnv[0] != '0' : aurora_gpu_is_powervr();
+    // Not on PowerVR Rogue: an Infinix X656 (GE8320, driver 1.1.100, Android 10, 2.0 test 2026-11-28)
+    // got vkCreateGraphicsPipelines -1 (OUT_OF_HOST_MEMORY) after ~170-240 shader-wait pipelines with
+    // let-go on, also from an empty pipeline cache, while 1.1 (no cache) and 1.3 (260 MB cache) on the
+    // same phone, both without let-go, made the whole prewarm. On the GM9446 (OPPO CPH2209) let-go made
+    // every start compile all 14852 pipelines (nothing left to share). B-Series (BXM) keeps it.
+    g_letGoEnabled = letGoEnv != nullptr && letGoEnv[0] != '\0'
+                         ? letGoEnv[0] != '0'
+                         : aurora_gpu_is_powervr() && !aurora_gpu_is_powervr_rogue();
     if (const char* liveMaxEnv = std::getenv("AURORA_PIPELINE_LIVE_MAX");
         liveMaxEnv != nullptr && liveMaxEnv[0] != '\0') {
       g_livePipelineMax = static_cast<size_t>(std::strtoul(liveMaxEnv, nullptr, 10));
@@ -1661,6 +1704,24 @@ void initialize_pipeline_cache() {
   }
 
   load_pipeline_cache();
+  // OpenGL ES on PowerVR (Auto renderer on Android < 11): no compile worker, so the prewarm built 5
+  // programs at the end of every frame, ~350 ms each on an Infinix X656 (GE8320): FPS 1 (frame max
+  // 1776 ms) with 13981 left, and a force close after 5+ minutes (2026-11-30 test). There a pipeline
+  // builds only when a draw first needs it. AURORA_GL_PREWARM=1 keeps the prewarm.
+  if (!g_hasPipelineThread && aurora_gpu_is_powervr()) {
+    const char* keep = std::getenv("AURORA_GL_PREWARM");
+    if (keep == nullptr || keep[0] != '1') {
+      size_t dropped = 0;
+      {
+        std::lock_guard lock{g_pipelineMutex};
+        dropped = drop_prewarm_only_locked();
+        if (g_priorityPipelines.empty() && g_backgroundPipelines.empty()) {
+          g_prewarmActive.store(false, std::memory_order_release);
+        }
+      }
+      Log.info("OpenGL ES on PowerVR: prewarm off, {} cached pipelines build on first draw", dropped);
+    }
+  }
   if (!g_pipelineCacheBroken) {
     start_pipeline_cache_writer();
   }

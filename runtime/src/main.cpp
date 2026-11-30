@@ -1596,6 +1596,13 @@ static void Run() {
         const uint32_t remaining = aurora_get_queued_pipeline_count();
         g_remaining.store(remaining, std::memory_order_relaxed);
         if (remaining == 0) break;
+        // The GPU driver ran out of memory making a pipeline (Infinix X656, PowerVR GE8320): the
+        // prewarm stops there and the rest build while playing, instead of a fatal renderer error.
+        if (aurora_pipelines_out_of_memory()) {
+            RT_LOG(RT_TAG_RUNTIME) << "shader wait: stopped at " << (total - remaining) << "/" << total
+                                   << ", the GPU driver ran out of memory; the rest build while playing" << std::endl;
+            break;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now - lastLog >= std::chrono::seconds(5)) {
             lastLog = now;
@@ -1806,13 +1813,113 @@ int RuntimeMain(int argc, char** argv) {
         AuroraConfig auroraConfig = {};
         auroraConfig.appName = RuntimeProduct::Active().displayName.data();
         const auto applicationDataDirectory = RuntimeConfigFile::ApplicationDataDirectory();
-        const auto rendererCacheDirectory = applicationDataDirectory / "Cache";
+        const auto legacyCacheDirectory = applicationDataDirectory / "Cache";
+        std::filesystem::path rendererCacheDirectory = legacyCacheDirectory;
+        const char* externalCacheEnv = std::getenv("RE4_EXTERNAL_CACHE");
+        const bool forceExternalCache =
+            externalCacheEnv != nullptr && std::string_view(externalCacheEnv) == "1";
+        if (!forceExternalCache) {
+            if (const char* envCacheDir = std::getenv("WIICOMPILED_CACHE_DIR");
+                envCacheDir != nullptr && *envCacheDir != '\0') {
+                rendererCacheDirectory = std::filesystem::path(envCacheDir);
+            }
+        }
         std::error_code rendererPathError;
         std::filesystem::create_directories(rendererCacheDirectory, rendererPathError);
         if (rendererPathError) {
             RT_LOG(RT_TAG_RUNTIME) << "Unable to create renderer cache directory "
                       << RuntimeConfigFile::PathToUtf8(rendererCacheDirectory) << ": "
                       << rendererPathError.message() << std::endl;
+        }
+        // One-time move of SQLite shader caches from external dataDir/Cache to internal files/Cache
+        // when the internal copy does not exist yet (Android storage cleaners wipe external Cache/).
+        if (!rendererPathError && rendererCacheDirectory != legacyCacheDirectory) {
+            std::error_code eqEc;
+            const bool sameDir = std::filesystem::equivalent(rendererCacheDirectory, legacyCacheDirectory, eqEc);
+            if (!sameDir) {
+                for (const char* baseName : {"dawn_cache.db", "pipeline_cache.db"}) {
+                    const std::string base(baseName);
+                    const auto dstDb = rendererCacheDirectory / base;
+                    const auto srcDb = legacyCacheDirectory / base;
+                    std::error_code ec;
+                    const bool dstPresent = std::filesystem::is_regular_file(dstDb, ec) && !ec &&
+                                            std::filesystem::file_size(dstDb, ec) > 0 && !ec;
+                    if (dstPresent) {
+                        continue;
+                    }
+                    ec.clear();
+                    if (!std::filesystem::is_regular_file(srcDb, ec) || ec) {
+                        continue;
+                    }
+                    const auto srcSize = std::filesystem::file_size(srcDb, ec);
+                    if (ec || srcSize == 0) {
+                        continue;
+                    }
+                    const auto dstDbTmp = rendererCacheDirectory / (base + ".migrate.tmp");
+                    const auto srcWal = legacyCacheDirectory / (base + "-wal");
+                    const auto dstWal = rendererCacheDirectory / (base + "-wal");
+                    const auto dstWalTmp = rendererCacheDirectory / (base + "-wal.migrate.tmp");
+                    const auto srcShm = legacyCacheDirectory / (base + "-shm");
+                    const auto dstShm = rendererCacheDirectory / (base + "-shm");
+
+                    std::filesystem::copy_file(
+                        srcDb, dstDbTmp, std::filesystem::copy_options::overwrite_existing, ec);
+                    if (ec) {
+                        RT_LOG(RT_TAG_RUNTIME) << "shader cache: failed to copy " << base << ": "
+                                               << ec.message() << std::endl;
+                        std::filesystem::remove(dstDbTmp, ec);
+                        continue;
+                    }
+                    bool hasWal = false;
+                    uintmax_t walSize = 0;
+                    ec.clear();
+                    if (std::filesystem::is_regular_file(srcWal, ec) && !ec) {
+                        walSize = std::filesystem::file_size(srcWal, ec);
+                        if (!ec && walSize > 0) {
+                            std::filesystem::copy_file(
+                                srcWal, dstWalTmp, std::filesystem::copy_options::overwrite_existing, ec);
+                            if (ec) {
+                                RT_LOG(RT_TAG_RUNTIME) << "shader cache: failed to copy " << base
+                                                       << "-wal: " << ec.message() << std::endl;
+                                std::filesystem::remove(dstWalTmp, ec);
+                                std::filesystem::remove(dstDbTmp, ec);
+                                continue;
+                            }
+                            hasWal = true;
+                        }
+                    }
+                    std::filesystem::remove(dstShm, ec);
+                    if (!hasWal) {
+                        std::filesystem::remove(dstWal, ec);
+                    } else {
+                        ec.clear();
+                        std::filesystem::rename(dstWalTmp, dstWal, ec);
+                        if (ec) {
+                            std::filesystem::remove(dstWalTmp, ec);
+                            std::filesystem::remove(dstDbTmp, ec);
+                            continue;
+                        }
+                    }
+                    ec.clear();
+                    std::filesystem::rename(dstDbTmp, dstDb, ec);
+                    if (ec) {
+                        std::filesystem::remove(dstDbTmp, ec);
+                        continue;
+                    }
+                    std::filesystem::remove(srcDb, ec);
+                    std::filesystem::remove(srcWal, ec);
+                    std::filesystem::remove(srcShm, ec);
+                    RT_LOG(RT_TAG_RUNTIME) << "shader cache: moved " << base << " (" << srcSize << " B"
+                                           << (hasWal ? (", wal " + std::to_string(walSize) + " B") : "")
+                                           << ") to " << RuntimeConfigFile::PathToUtf8(rendererCacheDirectory)
+                                           << std::endl;
+                }
+                std::error_code rmEc;
+                if (std::filesystem::is_directory(legacyCacheDirectory, rmEc) && !rmEc &&
+                    std::filesystem::is_empty(legacyCacheDirectory, rmEc) && !rmEc) {
+                    std::filesystem::remove(legacyCacheDirectory, rmEc);
+                }
+            }
         }
         const std::string auroraUserPath = RuntimeConfigFile::PathToUtf8(applicationDataDirectory);
         const std::string auroraCachePath = RuntimeConfigFile::PathToUtf8(rendererCacheDirectory);

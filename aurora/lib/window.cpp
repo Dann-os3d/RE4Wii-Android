@@ -703,6 +703,9 @@ void set_surface_ready(bool ready) noexcept {
     Log.info("Android surface ready: {} (gen {})", ready ? "true" : "false",
              g_surfaceGeneration.load(std::memory_order_acquire));
   }
+  if (!ready) {
+    release_gl_surface_for_window_loss();
+  }
 }
 
 uint64_t surface_generation() noexcept { return g_surfaceGeneration.load(std::memory_order_acquire); }

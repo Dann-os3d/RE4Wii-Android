@@ -2654,8 +2654,11 @@ void publish_presentations(std::vector<PresentationJob>&& presentationJobs, bool
 #else
   // Keep presentation on the presenter whenever the async frame worker runs, even with
   // interpolation off, so every mode shares one surface/resize path. RenderDoc keeps the sync path.
-  if (frame_worker_requested() || interpolationActive ||
-      g_presenterStarted.load(std::memory_order_acquire)) {
+  // OpenGL ES: always here, on this thread (frame_worker_requested, frame_generation_blocked_on_gl).
+  const bool glBackend = webgpu::g_backendType == wgpu::BackendType::OpenGLES ||
+                         webgpu::g_backendType == wgpu::BackendType::OpenGL;
+  if (!glBackend && (frame_worker_requested() || interpolationActive ||
+                     g_presenterStarted.load(std::memory_order_acquire))) {
     enqueue_presentations(std::move(presentationJobs));
   } else {
     for (const auto& job : presentationJobs) {
@@ -3034,6 +3037,41 @@ bool wait_for_frame_worker_for(std::chrono::microseconds timeout) noexcept {
   return wait_for_frame_worker_private_for(FrameWorkerPhase::Done, timeout);
 }
 std::recursive_mutex& renderer_gpu_mutex() noexcept { return g_rendererGpuMutex; }
+// Android surfaceDestroyed, on the Java UI thread while the ANativeWindow still exists. Dawn's OpenGL
+// ES backend keeps an EGL surface on that window; released later (on the first frame after the app
+// came back), eglMakeCurrent on it failed with EGL_BAD_NATIVE_WINDOW and the device was lost, so every
+// return from the background closed the game (Infinix X656, PowerVR GE8320, Android 10, 2026-11-30).
+// Vulkan recreates its swapchain on the next frame without trouble, so only GL. A renderer holding the
+// surface for more than 500 ms keeps the old path rather than blocking the UI thread.
+void release_gl_surface_for_window_loss() noexcept {
+#ifdef AURORA_ENABLE_GX
+  if (webgpu::g_backendType != wgpu::BackendType::OpenGLES &&
+      webgpu::g_backendType != wgpu::BackendType::OpenGL) {
+    return;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  std::unique_lock surfaceOwnership(g_surfaceMutex, std::defer_lock);
+  std::unique_lock gpuLock(g_rendererGpuMutex, std::defer_lock);
+  for (;;) {
+    if (surfaceOwnership.try_lock()) {
+      if (gpuLock.try_lock()) {
+        break;
+      }
+      surfaceOwnership.unlock();
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      Log.warn("OpenGL ES: renderer busy, surface released on the next frame instead");
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  if (!g_surface) {
+    return;
+  }
+  webgpu::release_surface();
+  Log.info("OpenGL ES: surface released before the Android window went away");
+#endif
+}
 void submit_staging_commands(const wgpu::CommandBuffer& commands) {
   std::lock_guard submitLock(g_queueSubmitMutex);
   webgpu::g_queue.Submit(1, &commands);
@@ -3129,7 +3167,28 @@ void aurora_get_picture_map(float out[10]) {
 void aurora_report_frame_late(bool late) {
   if (late) aurora::g_frameLate.store(true, std::memory_order_relaxed);
 }
-void aurora_set_frame_gen_lite(bool on) { aurora::gfx::frame_gen_lite::set_enabled(on); }
+// 60 FPS (Lite or full) presents its in-between pictures from the presentation worker, a second thread
+// on Dawn's OpenGL ES context: eglMakeCurrent failed with EGL_BAD_ACCESS right after "Enabled bounded
+// asynchronous presentation worker" and the device was lost (Infinix X656, GLES, 60 FPS Lite, 2026-11-30;
+// the same error on an Adreno 512 in b2hwii). OpenGL ES keeps 60 FPS off.
+static bool frame_generation_blocked_on_gl() {
+#ifdef AURORA_ENABLE_GX
+  if (aurora::webgpu::g_backendType != wgpu::BackendType::OpenGLES &&
+      aurora::webgpu::g_backendType != wgpu::BackendType::OpenGL) {
+    return false;
+  }
+  static std::atomic_bool s_logged{false};
+  if (!s_logged.exchange(true)) {
+    aurora::Log.warn("60 FPS off: OpenGL ES presents from one thread only (EGL_BAD_ACCESS)");
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+void aurora_set_frame_gen_lite(bool on) {
+  aurora::gfx::frame_gen_lite::set_enabled(on && !frame_generation_blocked_on_gl());
+}
 void aurora_set_frame_gen_lite_held(bool held) { aurora::gfx::frame_gen_lite::set_held(held); }
 void aurora_set_frame_interpolation_held(bool held) {
 #ifdef AURORA_ENABLE_GX
@@ -3245,7 +3304,7 @@ extern "C" void AuroraRenderDebugState(char* out, size_t size) {
 bool aurora_get_vsync() { return aurora::webgpu::vsync_enabled(); }
 void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
 #ifdef AURORA_ENABLE_GX
-  aurora::gx::set_frame_interpolation_fps(targetFps);
+  aurora::gx::set_frame_interpolation_fps(targetFps != 0 && frame_generation_blocked_on_gl() ? 0 : targetFps);
 #else
   (void)targetFps;
 #endif

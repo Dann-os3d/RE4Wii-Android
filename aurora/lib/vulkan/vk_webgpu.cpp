@@ -988,6 +988,16 @@ struct WGPUDeviceImpl : Object {
   bool serialPipelines = false;
   std::mutex compileMutex;
   std::unordered_map<uint64_t, std::pair<VkPipeline, uint32_t>> sharedPipelines;
+  // Retired pool (PowerVR): the prewarm's let-go (gfx/pipeline_cache.cpp) drops each pipeline as soon as
+  // it is made, so the last user went at once and sharedPipelines never matched: a PowerVR GM9446
+  // (OPPO CPH2209, 2.0) made all 14852 prewarm pipelines (0 shared, 408 s every start) where other GPUs
+  // share ~58% of them. Rogue now runs without let-go (and so without this pool); B-Series keeps both.
+  // A pipeline left with no user stays here (entry with 0 users) until
+  // retiredPipelineMax are kept; then the oldest is destroyed. AURORA_VK_RETIRED_PIPELINES=<n>, 0 = off.
+  // Guarded by sharedPipelineMutex.
+  size_t retiredPipelineMax = 0;
+  size_t retiredPipelineCount = 0;
+  std::deque<uint64_t> retiredPipelineOrder;
   std::filesystem::path pipelineCachePath;
   std::atomic<uint32_t> pipelinesSinceSave{0};
   // SavePipelineCache: one save at a time, skipped while the driver's data keeps the size last
@@ -999,6 +1009,11 @@ struct WGPUDeviceImpl : Object {
   // Set when a pipeline that failed with the cache was made without it: from then on no pipeline uses
   // the cache, it is not saved again and its file is removed (see wgpuDeviceCreateRenderPipeline).
   std::atomic<bool> pipelineCacheBroken{false};
+  // Set when vkCreateGraphicsPipelines ran out of memory (see wgpuDeviceCreateRenderPipeline): the
+  // pipeline is left without a VkPipeline (its draws are skipped) instead of stopping the game, and the
+  // boot prewarm and shader wait stop (aurora_pipelines_out_of_memory).
+  std::atomic<bool> pipelineOutOfMemory{false};
+  std::atomic<uint32_t> pipelineOutOfMemoryCount{0};
   std::atomic<int64_t> pipelineCacheLastSave{0};  // steady_clock ticks
   VkPhysicalDeviceProperties props{};
   bool hasBC = false;
@@ -2181,18 +2196,37 @@ struct WGPUPipelineLayoutImpl : Object {
   }
 };
 
-// Drops one user of a shared VkPipeline (WGPUDeviceImpl::sharedPipelines), destroying it with the last.
+// Drops one user of a shared VkPipeline (WGPUDeviceImpl::sharedPipelines), destroying it with the last,
+// or, with a retired pool (retiredPipelineMax), keeping it there until the pool is full.
 void ReleaseSharedPipeline(WGPUDeviceImpl* dev, uint64_t key) {
-  VkPipeline dead = VK_NULL_HANDLE;
+  std::vector<VkPipeline> dead;
   {
     std::lock_guard lock(dev->sharedPipelineMutex);
-    if (auto it = dev->sharedPipelines.find(key); it != dev->sharedPipelines.end() && --it->second.second == 0) {
-      dead = it->second.first;
+    auto it = dev->sharedPipelines.find(key);
+    if (it == dev->sharedPipelines.end() || --it->second.second != 0) {
+      return;
+    }
+    if (dev->retiredPipelineMax == 0) {
+      dead.push_back(it->second.first);
       dev->sharedPipelines.erase(it);
+    } else {
+      ++dev->retiredPipelineCount;
+      dev->retiredPipelineOrder.push_back(key);
+      // Oldest first. A key used again since it was queued is skipped (its entry has users, or it
+      // is queued once more further back).
+      while (dev->retiredPipelineCount > dev->retiredPipelineMax && !dev->retiredPipelineOrder.empty()) {
+        const uint64_t old = dev->retiredPipelineOrder.front();
+        dev->retiredPipelineOrder.pop_front();
+        if (auto o = dev->sharedPipelines.find(old); o != dev->sharedPipelines.end() && o->second.second == 0) {
+          dead.push_back(o->second.first);
+          dev->sharedPipelines.erase(o);
+          --dev->retiredPipelineCount;
+        }
+      }
     }
   }
-  if (dead != VK_NULL_HANDLE) {
-    vkDestroyPipeline(dev->device, dead, nullptr);
+  for (VkPipeline p : dead) {
+    vkDestroyPipeline(dev->device, p, nullptr);
   }
 }
 
@@ -2526,6 +2560,11 @@ WGPUDeviceImpl::~WGPUDeviceImpl() {
   if (device != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(device);
     Retire(this);
+    for (auto& [key, entry] : sharedPipelines) {
+      if (entry.second == 0) {  // retired pool
+        vkDestroyPipeline(device, entry.first, nullptr);
+      }
+    }
     if (computePipelineCache != VK_NULL_HANDLE) {
       vkDestroyPipelineCache(device, computePipelineCache, nullptr);
       computePipelineCache = VK_NULL_HANDLE;
@@ -2742,6 +2781,27 @@ bool CompileWgsl(WGPUDeviceImpl* dev, const WGPUShaderModuleImpl* module, std::s
   aurora::webgpu::store_to_cache(diskKey.data(), diskKey.size(), out.data(), out.size() * sizeof(uint32_t), nullptr);
   remember();
   return true;
+}
+
+// "rss 812 MB, virtual 9120 MB, available 640 MB" from /proc (Linux/Android), for out-of-memory logs.
+std::string ProcessMemorySummary() {
+  const auto field = [](const char* path, std::string_view key) -> long long {
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.compare(0, key.size(), key) == 0) {
+        return std::atoll(line.c_str() + key.size());
+      }
+    }
+    return -1;
+  };
+  const long long rss = field("/proc/self/status", "VmRSS:");
+  const long long vm = field("/proc/self/status", "VmSize:");
+  const long long avail = field("/proc/meminfo", "MemAvailable:");
+  char text[160];
+  std::snprintf(text, sizeof(text), "rss %lld MB, virtual %lld MB, available %lld MB", rss < 0 ? -1 : rss / 1024,
+                vm < 0 ? -1 : vm / 1024, avail < 0 ? -1 : avail / 1024);
+  return text;
 }
 
 VkShaderModule MakeModule(WGPUDeviceImpl* dev, const std::vector<uint32_t>& spirv) {
@@ -3500,7 +3560,13 @@ WGPUDeviceImpl* CreateDevice() {
       .initialDataSize = cacheData.size(),
       .pInitialData = cacheData.empty() ? nullptr : cacheData.data(),
   };
-  if (vkCreatePipelineCache(dev->device, &cacheInfo, nullptr, &dev->pipelineCache) != VK_SUCCESS) {
+  // AURORA_VK_PIPELINE_CACHE=none: no VkPipelineCache object at all (pipelines made with VK_NULL_HANDLE),
+  // as 1.1 ran PowerVR. Test switch for the Infinix X656 (GE8320) out-of-memory at the shader wait.
+  const bool noCacheObject = cacheEnv != nullptr && std::string_view{cacheEnv} == "none";
+  if (noCacheObject) {
+    dev->pipelineCacheDisabled = true;
+    Log("pipeline cache: none (AURORA_VK_PIPELINE_CACHE=none), pipelines made without a cache object");
+  } else if (vkCreatePipelineCache(dev->device, &cacheInfo, nullptr, &dev->pipelineCache) != VK_SUCCESS) {
     const VkPipelineCacheCreateInfo emptyInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     VK_CHECK(vkCreatePipelineCache(dev->device, &emptyInfo, nullptr, &dev->pipelineCache));
   } else {
@@ -3583,6 +3649,16 @@ WGPUDeviceImpl* CreateDevice() {
                     : "Adreno 7xx on Vulkan 1.1");
     }
   }
+  // Retired pool, where the prewarm lets pipelines go (PowerVR, see retiredPipelineMax).
+  if (const char* retired = std::getenv("AURORA_VK_RETIRED_PIPELINES"); retired != nullptr && *retired != 0) {
+    dev->retiredPipelineMax = static_cast<size_t>(std::strtoul(retired, nullptr, 10));
+  } else if (isPowerVR && std::string_view{dev->props.deviceName}.find("Rogue") == std::string_view::npos) {
+    // Only where the prewarm lets pipelines go (gfx/pipeline_cache.cpp: PowerVR but not Rogue).
+    dev->retiredPipelineMax = 2048;
+  }
+  if (dev->retiredPipelineMax != 0) {
+    Log("pipelines: up to %zu with no user kept for sharing", dev->retiredPipelineMax);
+  }
   if (dev->legacy) {
     Log("tier 0: render passes and fences%s%s", chosenTier0 ? "" : " (forced, AURORA_VK_FORCE_TIER0)",
         dev->plainQualcommTier0 ? ", stock Adreno: synchronization2 and store op NONE off" : "");
@@ -3639,6 +3715,9 @@ void aurora_vk_save_pipeline_cache() {
 // False where the driver's pipeline cache is neither loaded nor saved (PowerVR): every start
 // compiles every pipeline again, so a start-up shader wait cannot load anything prepared earlier.
 extern "C" bool aurora_vk_pipeline_cache_saved() { return g_device == nullptr || !g_device->pipelineCacheDisabled; }
+extern "C" bool aurora_vk_pipelines_out_of_memory() {
+  return g_device != nullptr && g_device->pipelineOutOfMemory.load(std::memory_order_acquire);
+}
 
 WGPUInstance wgpuCreateInstance(const WGPUInstanceDescriptor*) {
 #if defined(__ANDROID__)
@@ -4527,10 +4606,9 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice dev, const WGPURend
     return pipeline; // VK_NULL_HANDLE pipeline: draws with it are skipped
   }
   g_pipelineTime.spirvNs += NanosSince(spirvStart);
-  const auto moduleStart = std::chrono::steady_clock::now();
-  const VkShaderModule vs = MakeModule(dev, vsCode);
-  const VkShaderModule fs = descriptor->fragment != nullptr ? MakeModule(dev, fsCode) : VK_NULL_HANDLE;
-  g_pipelineTime.moduleNs += NanosSince(moduleStart);
+  // Made after the shared-pipeline lookup below (its key needs only the SPIR-V): a hit needs no module.
+  VkShaderModule vs = VK_NULL_HANDLE;
+  VkShaderModule fs = VK_NULL_HANDLE;
   std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
        .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -4732,14 +4810,21 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice dev, const WGPURend
   {
     std::lock_guard lock(dev->sharedPipelineMutex);
     if (auto it = dev->sharedPipelines.find(key); it != dev->sharedPipelines.end()) {
-      ++it->second.second;
+      if (it->second.second++ == 0) {
+        --dev->retiredPipelineCount;  // back from the retired pool
+      }
       pipeline->pipeline = it->second.first;
       pipeline->sharedKey = key;
       ++g_pipelineTime.shared;
-      destroyModules();
       return pipeline;
     }
   }
+  const auto moduleStart = std::chrono::steady_clock::now();
+  vs = MakeModule(dev, vsCode);
+  fs = descriptor->fragment != nullptr ? MakeModule(dev, fsCode) : VK_NULL_HANDLE;
+  stages[0].module = vs;
+  stages[1].module = fs;
+  g_pipelineTime.moduleNs += NanosSince(moduleStart);
   const auto vkStart = std::chrono::steady_clock::now();
   VkResult result;
   {
@@ -4773,7 +4858,9 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice dev, const WGPURend
     if (!inserted) {  // another thread made the same one meanwhile
       vkDestroyPipeline(dev->device, pipeline->pipeline, nullptr);
       pipeline->pipeline = it->second.first;
-      ++it->second.second;
+      if (it->second.second++ == 0) {
+        --dev->retiredPipelineCount;
+      }
     }
     pipeline->sharedKey = key;
   }
@@ -4785,7 +4872,22 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice dev, const WGPURend
         s(g_pipelineTime.tintNs), s(g_pipelineTime.moduleNs), s(g_pipelineTime.pipelineNs),
         static_cast<unsigned long long>(g_pipelineTime.shared.load()));
   }
-  if (result != VK_SUCCESS) {
+  if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+    // Infinix X656 (PowerVR GE8320, driver 1.1.100, Android 10, 2.0): -1 after ~170-250 pipelines of
+    // the boot shader wait on every start, with or without the pipeline cache, with or without the
+    // prewarm let-go (cause unproven; 1.1 made all 13889 there without a VkPipelineCache). Not fatal:
+    // this pipeline's draws are skipped, the prewarm stops, and the game goes on.
+    const uint32_t n = ++dev->pipelineOutOfMemoryCount;
+    if (!dev->pipelineOutOfMemory.exchange(true, std::memory_order_acq_rel)) {
+      Log("pipelines: vkCreateGraphicsPipelines out of memory (%d) after %llu pipelines; its draws are "
+          "skipped and the prewarm stops; %s",
+          static_cast<int>(result), static_cast<unsigned long long>(g_pipelineTime.pipelines.load()),
+          ProcessMemorySummary().c_str());
+    } else if ((n & (n - 1)) == 0) {
+      Log("pipelines: %u out of memory so far; %s", n, ProcessMemorySummary().c_str());
+    }
+    pipeline->pipeline = VK_NULL_HANDLE;
+  } else if (result != VK_SUCCESS) {
     ReportError(dev, "vkCreateGraphicsPipelines failed: " + std::to_string(result) + " (" +
                          std::string{ToView(descriptor->label)} + ")");
     pipeline->pipeline = VK_NULL_HANDLE;
