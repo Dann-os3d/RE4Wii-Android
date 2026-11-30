@@ -2884,9 +2884,15 @@ bool begin_frame(bool pumpEvents = true) noexcept {
 #ifdef AURORA_ENABLE_GX
   // A surface mutation can legitimately fail preparation, and optimistic success would let GX/ImGui
   // record into a frame that was never begun, so join this path and return its real result.
+  // Sync dynamic-res render-target resize before GX records the next frame (RE4_DYNRES_SYNC_RESIZE=0 disables).
+  static const bool s_syncDynresResize = [] {
+    const char* v = std::getenv("RE4_DYNRES_SYNC_RESIZE");
+    return v == nullptr || v[0] != '0';
+  }();
   waitForSurfacePreparation =
       !window::is_presentable() || !g_surface || surface_generation_changed() ||
-      window::native_resize_pending() || window::is_paused() ||
+      window::native_resize_pending() || (s_syncDynresResize && window::frame_buffer_resize_pending()) ||
+      window::is_paused() ||
       !window::native_window_size_matches(
           webgpu::g_graphicsConfig.surfaceConfiguration.width,
           webgpu::g_graphicsConfig.surfaceConfiguration.height);
@@ -2978,10 +2984,15 @@ bool begin_frame_offloaded() noexcept {
 #ifdef AURORA_ENABLE_GX
   webgpu::fail_if_device_lost();
   window::pump_events();
+  static const bool s_syncDynresResize = [] {
+    const char* v = std::getenv("RE4_DYNRES_SYNC_RESIZE");
+    return v == nullptr || v[0] != '0';
+  }();
   const bool surfaceChanging =
       g_surfaceReconfigurePending.load(std::memory_order_acquire) || surface_generation_changed() ||
       webgpu::vsync_change_pending() || !window::is_presentable() || !g_surface ||
-      window::native_resize_pending() || window::is_paused() ||
+      window::native_resize_pending() || (s_syncDynresResize && window::frame_buffer_resize_pending()) ||
+      window::is_paused() ||
       !window::native_window_size_matches(webgpu::g_graphicsConfig.surfaceConfiguration.width,
                                           webgpu::g_graphicsConfig.surfaceConfiguration.height);
   if (surfaceChanging) {

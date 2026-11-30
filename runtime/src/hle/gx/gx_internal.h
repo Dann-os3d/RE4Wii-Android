@@ -363,7 +363,7 @@ GXTexObj* GetHostTexObj(uint32_t addr);
 GXTexObj* TryGetHostTexObj(uint32_t addr);
 GXTexObj* CreateHostTexObj(uint32_t addr);
 void MarkHostTexObjConstructed(uint32_t addr);
-void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size);
+void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size, bool invalidateEfbCopies = true);
 // Invalidates GPU-only GXCopyTex results when guest CPU writes are made visible
 // over their destination. This is the allocation-reuse generation boundary
 // for copy textures; it must be called for every data-cache store/flush range.
@@ -377,6 +377,7 @@ void MarkTlutObjsDirtyForRange(uint32_t addr, uint32_t size);
 // lists. extern "C" so HLE modules outside the GX layer can declare it without
 // pulling in this header.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
+extern "C" void GxNotifyGuestRamCacheInvalidate(uint32_t addr, uint32_t size);
 
 void HleFifoWrite(u32 val, uint32_t sizeBytes);
 // gx_hud.cpp: the Basara 2D layer (RE4_LOG_2D).

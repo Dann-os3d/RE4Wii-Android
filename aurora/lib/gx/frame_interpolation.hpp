@@ -160,6 +160,13 @@ void attach_interpolation_pull_arrays(const void* posData, uint32_t posSize, uin
                                       GXCompType posType, GXCompCnt posCnt, uint8_t posFrac, bool posLe,
                                       const void* nrmData, uint32_t nrmSize, uint8_t nrmStride,
                                       GXCompType nrmType, GXCompCnt nrmCnt, uint8_t nrmFrac, bool nrmLe) noexcept;
+// Vertex-pulling direct-vertex counterpart: snapshots raw big-endian GX vertex streams for
+// GX_DIRECT position draws so finalize_frame_interpolation() can blend them and patch vtxStart.
+void attach_interpolation_pull_direct_vertices(const uint8_t* rawData, uint32_t rawBytes, uint16_t stride,
+                                               uint8_t posOffset, GXCompType posType, GXCompCnt posCnt,
+                                               uint8_t posFrac, uint8_t nrmOffset, GXCompType nrmType,
+                                               GXCompCnt nrmCnt, uint8_t nrmFrac) noexcept;
+void extend_interpolation_pull_direct_vertices(const uint8_t* rawData, uint32_t rawBytes) noexcept;
 
 bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                            float weight, Mat3x4<float>& output) noexcept;

@@ -57,20 +57,24 @@ bool ValidateCacheRange(const char* label, const CacheRange& range)
     return true;
 }
 
-void DcRangeOp(const char* label, uint32_t addr, uint32_t length)
+void DcRangeOp(const char* label, uint32_t addr, uint32_t length, bool isInvalidate = false)
 {
     CacheRange range{};
     if (!NormalizeCacheRange(addr, length, range) || !ValidateCacheRange(label, range)) {
         return;
     }
 
-    GxNotifyGuestRamDmaWrite(range.start, range.size);
+    if (isInvalidate) {
+        GxNotifyGuestRamCacheInvalidate(range.start, range.size);
+    } else {
+        GxNotifyGuestRamDmaWrite(range.start, range.size);
+    }
 }
 } // namespace
 
 extern "C" void DCInvalidateRange_801a1600(uint32_t addr, uint32_t length)
 {
-    DcRangeOp("DCInvalidateRange_801a1600", addr, length);
+    DcRangeOp("DCInvalidateRange_801a1600", addr, length, true);
 }
 
 extern "C" void DCFlushRange_801a162c(uint32_t addr, uint32_t length)

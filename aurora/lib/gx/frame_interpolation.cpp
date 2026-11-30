@@ -210,6 +210,15 @@ struct FrameTransformEntry {
   uint32_t pullNrmIdx = UINT32_MAX;
   std::array<uint32_t, MaxInterpolatedFrames> blendedPosStorageOffset{UINT32_MAX, UINT32_MAX, UINT32_MAX};
   std::array<uint32_t, MaxInterpolatedFrames> blendedNrmStorageOffset{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  // Vertex-pulling GX_DIRECT vertex stream snapshots (reuses vertArenaOffset/Bytes/Stride/posOffset/nrmOffset).
+  bool pullDirect = false;
+  uint8_t pullDirectPosType = 0;
+  uint8_t pullDirectPosCnt = 0;
+  uint8_t pullDirectPosFrac = 0;
+  uint8_t pullDirectNrmType = 0;
+  uint8_t pullDirectNrmCnt = 0;
+  uint8_t pullDirectNrmFrac = 0;
+  std::array<uint32_t, MaxInterpolatedFrames> blendedVtxStart{UINT32_MAX, UINT32_MAX, UINT32_MAX};
 };
 
 struct Quaternion {
@@ -303,6 +312,14 @@ bool owners_enabled() noexcept {
 bool skin_blend_enabled() noexcept {
   static const bool on = [] {
     const char* v = std::getenv("RE4_60FPS_SKIN_BLEND");
+    return v == nullptr || v[0] != '0';
+  }();
+  return on;
+}
+
+bool direct_skin_blend_enabled() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("RE4_60FPS_DIRECT_SKIN_BLEND");
     return v == nullptr || v[0] != '0';
   }();
   return on;
@@ -1988,6 +2005,111 @@ void finalize_frame_interpolation() noexcept {
         }
         continue;
       }
+      // Path A-direct: Vertex pulling GX_DIRECT raw big-endian GX vertex streams.
+      if (curE.pullDirect && prevE.pullDirect) {
+        if (curE.vertArenaBytes == 0 || curE.vertArenaBytes != prevE.vertArenaBytes ||
+            curE.vertStride == 0 || curE.vertStride != prevE.vertStride ||
+            curE.posOffset == 0xFFu || curE.posOffset != prevE.posOffset ||
+            curE.pullDirectPosType != prevE.pullDirectPosType ||
+            curE.pullDirectPosCnt != prevE.pullDirectPosCnt ||
+            curE.pullDirectPosFrac != prevE.pullDirectPosFrac ||
+            curE.nrmOffset != prevE.nrmOffset ||
+            curE.pullDirectNrmType != prevE.pullDirectNrmType ||
+            curE.pullDirectNrmCnt != prevE.pullDirectNrmCnt ||
+            curE.pullDirectNrmFrac != prevE.pullDirectNrmFrac ||
+            static_cast<size_t>(curE.vertArenaOffset) + curE.vertArenaBytes > s_currentVertArena.size() ||
+            static_cast<size_t>(prevE.vertArenaOffset) + prevE.vertArenaBytes > s_previousVertArena.size()) {
+          continue;
+        }
+        const uint8_t* prevBase = s_previousVertArena.data() + prevE.vertArenaOffset;
+        const uint8_t* curBase = s_currentVertArena.data() + curE.vertArenaOffset;
+        const size_t bytes = curE.vertArenaBytes;
+        if (!sampleChanged && std::memcmp(prevBase, curBase, bytes) == 0) {
+          continue;
+        }
+        const uint32_t stride = curE.vertStride;
+        const uint32_t vtxCount = curE.vertArenaBytes / stride;
+        if (vtxCount == 0) continue;
+        const auto posType = static_cast<GXCompType>(curE.pullDirectPosType);
+        const auto posCnt = static_cast<GXCompCnt>(curE.pullDirectPosCnt);
+        const uint32_t posCs = compSizeOf(posType);
+        const uint32_t posN = posCnt == GX_POS_XY ? 2u : 3u;
+        if (posCs == 0 || curE.posOffset + posN * posCs > stride) continue;
+        const float posScale = posType == GX_F32 ? 1.0f : std::ldexp(1.0f, -static_cast<int>(curE.pullDirectPosFrac));
+        const bool hasNrm = curE.nrmOffset != 0xFFu;
+        const auto nrmType = static_cast<GXCompType>(curE.pullDirectNrmType);
+        const auto nrmCnt = static_cast<GXCompCnt>(curE.pullDirectNrmCnt);
+        const uint32_t nrmCs = hasNrm ? compSizeOf(nrmType) : 0u;
+        const uint32_t nrmGroups = hasNrm ? (nrmCnt == GX_NRM_XYZ ? 1u : 3u) : 0u;
+        const bool blendNrm = hasNrm && nrmCs > 0 && curE.nrmOffset + nrmGroups * 3u * nrmCs <= stride;
+        if (s_blendVertScratch.size() < bytes) {
+          s_blendVertScratch.resize(bytes);
+        }
+        for (uint32_t sample = 0; sample < sampleCount && sample < MaxInterpolatedFrames; ++sample) {
+          const float weight = static_cast<float>(sample + 1u) / static_cast<float>(sampleCount + 1u);
+          std::memcpy(s_blendVertScratch.data(), curBase, bytes);
+          bool ok = true;
+          bool moved = false;
+          for (uint32_t v = 0; v < vtxCount; ++v) {
+            const size_t vo = static_cast<size_t>(v) * stride;
+            const size_t po = vo + curE.posOffset;
+            float p0[3]{}, p1[3]{};
+            for (uint32_t c = 0; c < posN; ++c) {
+              p0[c] = readComp(prevBase + po + c * posCs, posType, false);
+              p1[c] = readComp(curBase + po + c * posCs, posType, false);
+            }
+            const float dx = p1[0] - p0[0];
+            const float dy = p1[1] - p0[1];
+            const float dz = posN == 3u ? (p1[2] - p0[2]) : 0.0f;
+            const float sdx = dx * posScale, sdy = dy * posScale, sdz = dz * posScale;
+            const float d2 = sdx * sdx + sdy * sdy + sdz * sdz;
+            if (!std::isfinite(d2) || d2 > kMaxVertexDeltaSq) {
+              ok = false;
+              break;
+            }
+            if (d2 > 1.0e-4f) moved = true;
+            writeComp(s_blendVertScratch.data() + po, posType, false, p0[0] + dx * weight);
+            writeComp(s_blendVertScratch.data() + po + posCs, posType, false, p0[1] + dy * weight);
+            if (posN == 3u) {
+              writeComp(s_blendVertScratch.data() + po + 2u * posCs, posType, false, p0[2] + dz * weight);
+            }
+            if (blendNrm) {
+              for (uint32_t g = 0; g < nrmGroups; ++g) {
+                const size_t no = vo + curE.nrmOffset + g * 3u * nrmCs;
+                const float x0 = readComp(prevBase + no, nrmType, false);
+                const float y0 = readComp(prevBase + no + nrmCs, nrmType, false);
+                const float z0 = readComp(prevBase + no + 2u * nrmCs, nrmType, false);
+                const float x1 = readComp(curBase + no, nrmType, false);
+                const float y1 = readComp(curBase + no + nrmCs, nrmType, false);
+                const float z1 = readComp(curBase + no + 2u * nrmCs, nrmType, false);
+                if (x0 == x1 && y0 == y1 && z0 == z1) continue;
+                float ox = x0 + (x1 - x0) * weight;
+                float oy = y0 + (y1 - y0) * weight;
+                float oz = z0 + (z1 - z0) * weight;
+                const float l2 = ox * ox + oy * oy + oz * oz;
+                const float t2 = x1 * x1 + y1 * y1 + z1 * z1;
+                if (std::isfinite(l2) && l2 > 1.0e-10f && std::isfinite(t2) && t2 > 1.0e-10f) {
+                  const float s = std::sqrt(t2 / l2);
+                  ox *= s; oy *= s; oz *= s;
+                }
+                writeComp(s_blendVertScratch.data() + no, nrmType, false, ox);
+                writeComp(s_blendVertScratch.data() + no + nrmCs, nrmType, false, oy);
+                writeComp(s_blendVertScratch.data() + no + 2u * nrmCs, nrmType, false, oz);
+              }
+            }
+          }
+          if (!ok || !moved) break;
+          curE.vertMoved = true;
+          if (!gfx::staging_has_space({bytes + stride, 0, 0, 0})) break;
+          const gfx::Range uploaded = gfx::push_verts(s_blendVertScratch.data(), bytes);
+          curE.blendedVtxStart[sample] = uploaded.offset;
+          if (sample == 0 && frame_interpolation_diag_enabled()) {
+            const uint8_t k = curE.diagKind < kDiagKinds ? curE.diagKind : 0u;
+            ++s_diagFrame[k].skinBlended;
+          }
+        }
+        continue;
+      }
       // Path B: CPU-decoded vertex-input draws (PowerVR Rogue / GLES).
       if (curE.vertArenaBytes == 0 ||
           curE.vertArenaBytes != prevE.vertArenaBytes || curE.vertStride == 0 ||
@@ -2427,13 +2549,18 @@ void finalize_frame_interpolation() noexcept {
       blend_uniform_values(s_currentFrameTransforms[task.currentTransformIndex],
                            s_previousFrameTransforms[previousTransformIndex], weight, task.uniformData);
       const uint32_t sampleIdx = task.numerator > 0 ? task.numerator - 1u : 0u;
-      if (sampleIdx < MaxInterpolatedFrames && task.vaRangesOffset + 8u <= task.uniformSize) {
+      if (sampleIdx < MaxInterpolatedFrames) {
         const auto& curE = s_currentFrameTransforms[task.currentTransformIndex];
-        if (curE.blendedPosStorageOffset[sampleIdx] != UINT32_MAX) {
-          std::memcpy(task.uniformData + task.vaRangesOffset, &curE.blendedPosStorageOffset[sampleIdx], 4);
+        if (task.vaRangesOffset + 8u <= task.uniformSize) {
+          if (curE.blendedPosStorageOffset[sampleIdx] != UINT32_MAX) {
+            std::memcpy(task.uniformData + task.vaRangesOffset, &curE.blendedPosStorageOffset[sampleIdx], 4);
+          }
+          if (curE.blendedNrmStorageOffset[sampleIdx] != UINT32_MAX) {
+            std::memcpy(task.uniformData + task.vaRangesOffset + 4u, &curE.blendedNrmStorageOffset[sampleIdx], 4);
+          }
         }
-        if (curE.blendedNrmStorageOffset[sampleIdx] != UINT32_MAX) {
-          std::memcpy(task.uniformData + task.vaRangesOffset + 4u, &curE.blendedNrmStorageOffset[sampleIdx], 4);
+        if (task.uniformSize >= 4u && curE.blendedVtxStart[sampleIdx] != UINT32_MAX) {
+          std::memcpy(task.uniformData, &curE.blendedVtxStart[sampleIdx], 4);
         }
       }
 
@@ -3022,6 +3149,62 @@ void attach_interpolation_pull_arrays(const void* posData, uint32_t posSize, uin
     const auto* nrmBytes = static_cast<const uint8_t*>(nrmData);
     const uint64_t nrmHash = sample_raw_array_hash(nrmBytes, nrmSize, nrmStride);
     entry.pullNrmIdx = snapshotOne(nrmBytes, nrmSize, nrmStride, nrmType, nrmCnt, nrmFrac, nrmLe, true, nrmHash);
+  }
+}
+
+void attach_interpolation_pull_direct_vertices(const uint8_t* rawData, uint32_t rawBytes, uint16_t stride,
+                                               uint8_t posOffset, GXCompType posType, GXCompCnt posCnt,
+                                               uint8_t posFrac, uint8_t nrmOffset, GXCompType nrmType,
+                                               GXCompCnt nrmCnt, uint8_t nrmFrac) noexcept {
+  if (s_currentFrameTransforms.empty() || rawData == nullptr || rawBytes == 0 || stride == 0 ||
+      posOffset == 0xFFu) {
+    return;
+  }
+  auto& entry = s_currentFrameTransforms.back();
+  entry.vertStride = stride;
+  entry.posOffset = posOffset;
+  entry.nrmOffset = nrmOffset;
+  entry.pullDirectPosType = static_cast<uint8_t>(posType);
+  entry.pullDirectPosCnt = static_cast<uint8_t>(posCnt);
+  entry.pullDirectPosFrac = posFrac;
+  entry.pullDirectNrmType = static_cast<uint8_t>(nrmType);
+  entry.pullDirectNrmCnt = static_cast<uint8_t>(nrmCnt);
+  entry.pullDirectNrmFrac = nrmFrac;
+  entry.vertSampleHash = sample_raw_array_hash(rawData, rawBytes, stride);
+  if (!skin_blend_enabled() || !direct_skin_blend_enabled() || !frame_interpolation_replay_safe()) {
+    return;
+  }
+  constexpr size_t kMaxVertArenaBytes = 4u << 20;
+  const uint64_t dk = dynamic_vert_draw_key(entry);
+  const bool capture =
+      entry.diagKind == 1u || entry.diagKind == 2u ||
+      (rawBytes <= 65536u && dk != 0 && s_dynamicVertOwners.contains(dk));
+  if (capture && s_currentVertArena.size() + rawBytes <= kMaxVertArenaBytes) {
+    entry.pullDirect = true;
+    entry.vertArenaOffset = static_cast<uint32_t>(s_currentVertArena.size());
+    entry.vertArenaBytes = rawBytes;
+    s_currentVertArena.insert(s_currentVertArena.end(), rawData, rawData + rawBytes);
+  }
+}
+
+void extend_interpolation_pull_direct_vertices(const uint8_t* rawData, uint32_t rawBytes) noexcept {
+  if (s_currentFrameTransforms.empty() || rawData == nullptr || rawBytes == 0) {
+    return;
+  }
+  auto& entry = s_currentFrameTransforms.back();
+  if (!entry.pullDirect || entry.vertStride == 0) return;
+  const uint64_t sh = sample_raw_array_hash(rawData, rawBytes, entry.vertStride);
+  entry.vertSampleHash = (entry.vertSampleHash ^ sh) * 0x100000001B3ull;
+  if (entry.vertArenaBytes > 0) {
+    constexpr size_t kMaxVertArenaBytes = 4u << 20;
+    if (s_currentVertArena.size() + rawBytes <= kMaxVertArenaBytes &&
+        entry.vertArenaOffset + entry.vertArenaBytes == s_currentVertArena.size()) {
+      s_currentVertArena.insert(s_currentVertArena.end(), rawData, rawData + rawBytes);
+      entry.vertArenaBytes += rawBytes;
+    } else {
+      entry.vertArenaBytes = 0;
+      entry.pullDirect = false;
+    }
   }
 }
 

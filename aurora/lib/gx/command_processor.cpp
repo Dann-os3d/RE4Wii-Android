@@ -2270,7 +2270,8 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
                                  u16 vtxCount, gfx::Range vertRange, uint16_t usedPnMtxMask,
                                  HashType matrixTopologySignature,
                                  HashType geometrySignature, bool interpolationIdentityActive,
-                                 const uint8_t* decodedVerts, uint32_t decodedVertBytes);
+                                 const uint8_t* decodedVerts, uint32_t decodedVertBytes,
+                                 const uint8_t* rawVerts, uint32_t rawVertBytes, uint16_t rawVtxSize);
 
 // The per-draw geometry signature, matrix-usage mask and draw-identity hashes exist purely to feed frame interpolation (build_uniform consumes them only after its `frame_interpolation_fps() == 0` early-out).
 static inline bool frame_interpolation_identity_needed() noexcept {
@@ -2620,7 +2621,8 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
   handle_draw_unmerged(*state, prim, fmt, vtxCount, vertRange,
                        matrixUsage.mask, matrixUsage.topologySignature,
                        interpolationIdentityActive ? draw_geometry_signature(fmt, vertices, vtxCount, vtxSize) : 0,
-                       interpolationIdentityActive, decodedVerts, decodedVertBytes);
+                       interpolationIdentityActive, decodedVerts, decodedVertBytes,
+                       vertices, vertexBytes, vtxSize);
   return true;
 }
 
@@ -3024,6 +3026,8 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
         extend_interpolation_draw(pn_mtx_mask(vertices, vtxCount, vtxSize));
         if (decodedVerts != nullptr && decodedVertBytes > 0) {
           extend_interpolation_draw_vertices(decodedVerts, decodedVertBytes);
+        } else if (pipelineState.decoder.nativeStride == 0 && g_gxState.vtxDesc[GX_VA_POS] == GX_DIRECT) {
+          extend_interpolation_pull_direct_vertices(vertices, static_cast<uint32_t>(vtxCount) * vtxSize);
         }
       }
       if (frame_interpolation_diag_enabled()) UNLIKELY {
@@ -3042,7 +3046,8 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   handle_draw_unmerged(pipelineState, prim, fmt, vtxCount, vertRange,
                        matrixUsage.mask, matrixUsage.topologySignature,
                        interpolationIdentityActive ? draw_geometry_signature(fmt, vertices, vtxCount, vtxSize) : 0,
-                       interpolationIdentityActive, decodedVerts, decodedVertBytes);
+                       interpolationIdentityActive, decodedVerts, decodedVertBytes,
+                       vertices, static_cast<uint32_t>(vtxCount) * vtxSize, vtxSize);
   return true;
 }
 
@@ -3051,7 +3056,8 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
                                  gfx::Range vertRange, uint16_t usedPnMtxMask,
                                  HashType matrixTopologySignature,
                                  HashType geometrySignature, bool interpolationIdentityActive,
-                                 const uint8_t* decodedVerts, uint32_t decodedVertBytes) {
+                                 const uint8_t* decodedVerts, uint32_t decodedVertBytes,
+                                 const uint8_t* rawVerts, uint32_t rawVertBytes, uint16_t rawVtxSize) {
   ZoneScoped;
   // GX_CULL_ALL rasterizes nothing on hardware - no color, no depth.
   if (g_gxState.cullMode == GX_CULL_ALL && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS)
@@ -3098,14 +3104,53 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
   // Draw-identity hashing only feeds frame interpolation, and only for perspective draws: build_uniform reads the identity exclusively past its `!perspective || frame_interpolation_fps() == 0` early-out.
   FrameInterpolationDrawIdentity drawIdentity{};
   if (interpolationIdentityActive) UNLIKELY {
+    // Key texture identity on guest GXTexObj fields rather than the GPU bind group handle:
+    // pooled EFB copies (e.g. water refraction + blur sharing 0x92804000) ping-pong between
+    // GPU texture handles each frame and resize on dynamic resolution steps, which otherwise
+    // breaks draw pairing and uniform blending on in-between frames.
+    static const bool s_guestTexIdentity = [] {
+      const char* v = std::getenv("RE4_60FPS_GUEST_TEX_ID");
+      return v == nullptr || v[0] != '0';
+    }();
     const HashType drawShape = static_cast<HashType>(vtxCount) |
                                (static_cast<HashType>(underlying(prim)) << 16) |
                                (static_cast<HashType>(underlying(fmt)) << 24);
     const HashType pipelineDrawSignature = xxh3_hash(pipelineState.configHash, drawShape);
-    const HashType textureSignature = xxh3_hash(bindGroups.textureBindGroup);
+    HashType textureSignature = 0;
+    if (s_guestTexIdentity) {
+      struct GuestTexSlotSig {
+        uintptr_t data;
+        u32 image0;
+        u32 mode0;
+        u32 mode1;
+        u32 tlut;
+        u32 slot;
+      };
+      textureSignature = xxh3_hash(info.sampledTextures.to_ullong(), info.sampledIndTextures.to_ullong());
+      for (u32 i = 0; i < MaxTextures; ++i) {
+        if (!info.sampledTextures[i] && !info.sampledIndTextures[i]) {
+          continue;
+        }
+        const auto& tex = g_gxState.textures[i];
+        if (!tex) {
+          continue;
+        }
+        const GuestTexSlotSig sig{
+            .data = reinterpret_cast<uintptr_t>(tex.texObj.data),
+            .image0 = tex.texObj.image0,
+            .mode0 = tex.texObj.mode0,
+            .mode1 = tex.texObj.mode1,
+            .tlut = tex.texObj.tlut,
+            .slot = i,
+        };
+        textureSignature = xxh3_hash_s(&sig, sizeof(sig), textureSignature);
+      }
+    } else {
+      textureSignature = xxh3_hash(bindGroups.textureBindGroup);
+    }
     const HashType materialAndTopology =
         xxh3_hash(matrixTopologySignature,
-                  xxh3_hash(bindGroups.textureBindGroup, pipelineDrawSignature));
+                  xxh3_hash(textureSignature, pipelineDrawSignature));
     drawIdentity = FrameInterpolationDrawIdentity{
         .combined = xxh3_hash(geometrySignature, materialAndTopology),
         .pipeline = pipelineDrawSignature,
@@ -3184,6 +3229,27 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
             posArr.data, posArr.size, posArr.stride, posAttr.type, posAttr.cnt, posAttr.frac, posArr.le,
             hasNrm ? nrmArr.data : nullptr, hasNrm ? nrmArr.size : 0u, hasNrm ? nrmArr.stride : 0u,
             nrmAttr.type, nrmAttr.cnt, nrmAttr.frac, nrmArr.le);
+      } else if (posDesc == GX_DIRECT && rawVerts != nullptr && rawVertBytes > 0 && rawVtxSize > 0) {
+        const auto& posAttr = g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
+        const uint32_t posOff32 = matrix_index_prefix_size(fmt);
+        const uint8_t posOff = posOff32 < 255u ? static_cast<uint8_t>(posOff32) : 0xFFu;
+        const auto nrmDesc = g_gxState.vtxDesc[GX_VA_NRM];
+        const auto& nrmAttr = g_gxState.vtxFmts[fmt].attrs[GX_VA_NRM];
+        uint8_t nrmOff = 0xFFu;
+        if (posOff != 0xFFu && nrmDesc == GX_DIRECT) {
+          const uint32_t posCs =
+              (posAttr.type == GX_U8 || posAttr.type == GX_S8) ? 1u :
+              (posAttr.type == GX_U16 || posAttr.type == GX_S16) ? 2u :
+              (posAttr.type == GX_F32) ? 4u : 0u;
+          const uint32_t posN = posAttr.cnt == GX_POS_XY ? 2u : 3u;
+          const uint32_t nrmOff32 = posOff32 + posN * posCs;
+          if (posCs > 0 && nrmOff32 < 255u) {
+            nrmOff = static_cast<uint8_t>(nrmOff32);
+          }
+        }
+        attach_interpolation_pull_direct_vertices(
+            rawVerts, rawVertBytes, rawVtxSize, posOff, posAttr.type, posAttr.cnt, posAttr.frac,
+            nrmOff, nrmAttr.type, nrmAttr.cnt, nrmAttr.frac);
       }
     }
   }
