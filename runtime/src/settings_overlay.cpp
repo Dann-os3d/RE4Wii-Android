@@ -2041,7 +2041,8 @@ constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"mouse_camera_sensitivity", 1}, {"mouse_aim_sensitivity", 1}, {"mouse_invert_camera_y", 0},
     {"mouse_invert_aim_y", 0}, {"mouse_camera_locked", 0}, {"cheat_unlock_all", 0},
     {"cheat_infinite_health", 0}, {"cheat_infinite_ammo", 0}, {"cheat_special_weapons", 0},
-    {"cheat_max_money", 0},   {"cheat_auto_aim", 0},      {"cheat_auto_qte", 0},    {"cheat_item_stack", 0},
+    {"cheat_max_money", 0},   {"cheat_auto_aim", 0},      {"cheat_auto_aim_part", 0}, {"cheat_auto_aim_mode", 0},
+    {"cheat_auto_qte", 0},    {"cheat_item_stack", 0},
     {"cheat_play_as", 0},     {"cheat_biggest_case", 0},  {"cheat_one_shot", 0},    {"cheat_steady_aim", 0},
 };
 
@@ -2188,6 +2189,7 @@ void ApplyGameOptions(std::string_view changed = {}) {
                                 OptB("cheat_special_weapons"), OptB("cheat_max_money"), OptB("cheat_auto_aim"),
                                 OptB("cheat_auto_qte"), OptB("cheat_item_stack"), OptI("cheat_play_as"),
                                 OptB("cheat_biggest_case"), OptB("cheat_one_shot"), OptB("cheat_steady_aim"));
+        Cheats::SetAutoAimOptions(OptI("cheat_auto_aim_part"), OptI("cheat_auto_aim_mode"));
     }
 #endif
 }
@@ -3011,6 +3013,20 @@ void WeaponRows() {
 
 void AssistRows() {
     CheatRow("Auto Aim (not with scopes)", "cheat_auto_aim", "When you aim, the sight locks on the nearest enemy.");
+    {
+        static constexpr const char* kParts[] = {"Body", "Head"};
+        int index = std::clamp(OptI("cheat_auto_aim_part"), 0, 1);
+        const float width = RowBegin("Lock Target");
+        if (Segments(kParts, 2, index, width)) SetOpt("cheat_auto_aim_part", index);
+        RowEnd("Which part Auto Aim locks on: Body (the game's own lock point) or Head.");
+    }
+    {
+        static constexpr const char* kModes[] = {"Hold", "Tap"};
+        int index = std::clamp(OptI("cheat_auto_aim_mode"), 0, 1);
+        const float width = RowBegin("Lock Mode");
+        if (Segments(kModes, 2, index, width)) SetOpt("cheat_auto_aim_mode", index);
+        RowEnd("Hold keeps tracking while you aim. Tap snaps once on each aim press, then lets you aim freely.");
+    }
     CheatRow("Auto QTE", "cheat_auto_qte", "Button prompts in cutscenes and fights press themselves.");
 }
 
@@ -3816,7 +3832,8 @@ void InitializeRuntimeSettings() noexcept {
     g_startQuickSlots = OptI("quick_slots") != 0 ? 1 : 0;
     aurora_set_texture_filter(g_startTextureFilter);
     for (const char* key : {"cheat_unlock_all", "cheat_infinite_health", "cheat_infinite_ammo", "cheat_play_as",
-                            "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_qte",
+                            "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_aim_part",
+                            "cheat_auto_aim_mode", "cheat_auto_qte",
                             "cheat_item_stack", "cheat_biggest_case", "cheat_one_shot", "cheat_steady_aim"}) {
         if (RuntimeConfigFile::GameValues().count(key) != 0) g_cheatsFromConfig = true;
     }

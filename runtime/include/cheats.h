@@ -20,6 +20,11 @@ void SetFromLauncher(bool unlockAll, bool infiniteHealth, bool infiniteAmmo, boo
                      bool autoAim, bool autoQte, bool itemStack, int playAs, bool biggestCase,
                      bool oneShotKills, bool steadyAim);
 
+// Auto Aim options: part (0 Body, 1 Head), mode (0 Hold, 1 Tap). Any thread.
+void SetAutoAimOptions(int part, int mode);
+int AutoAimPart();
+int AutoAimMode();
+
 // Item stack: every item in the case stacks up to 31,999, and two of the same item stack when combined
 // (cheats.cpp, the ItemInfo / getType / combine wrappers). Read on the guest thread.
 bool ItemStackOn();

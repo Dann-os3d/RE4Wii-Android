@@ -116,6 +116,18 @@ final class AppSettings {
     void setCheatMaxMoney(boolean on) { edit().putBoolean("cheat_max_money", on).commit(); }
     boolean cheatAutoAim() { return BuildConfig.CHEATS && prefs.getBoolean("cheat_auto_aim", false); }
     void setCheatAutoAim(boolean on) { edit().putBoolean("cheat_auto_aim", on).commit(); }
+    /** Auto Aim lock target: 0 Body (default), 1 Head. */
+    int cheatAutoAimPart() {
+        final int v = BuildConfig.CHEATS ? prefs.getInt("cheat_auto_aim_part", 0) : 0;
+        return v == 1 ? 1 : 0;
+    }
+    void setCheatAutoAimPart(int part) { edit().putInt("cheat_auto_aim_part", part == 1 ? 1 : 0).commit(); }
+    /** Auto Aim lock mode: 0 Hold (default), 1 Tap. */
+    int cheatAutoAimMode() {
+        final int v = BuildConfig.CHEATS ? prefs.getInt("cheat_auto_aim_mode", 0) : 0;
+        return v == 1 ? 1 : 0;
+    }
+    void setCheatAutoAimMode(int mode) { edit().putInt("cheat_auto_aim_mode", mode == 1 ? 1 : 0).commit(); }
     boolean cheatAutoQte() { return BuildConfig.CHEATS && prefs.getBoolean("cheat_auto_qte", false); }
     void setCheatAutoQte(boolean on) { edit().putBoolean("cheat_auto_qte", on).commit(); }
     boolean cheatItemStack() { return BuildConfig.CHEATS && prefs.getBoolean("cheat_item_stack", false); }

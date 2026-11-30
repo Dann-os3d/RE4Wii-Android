@@ -45,6 +45,7 @@ public final class GameActivity extends SDLActivity
     static native void nativeApplyCheats(boolean unlockAll, boolean infiniteHealth, boolean infiniteAmmo,
             boolean specialWeapons, boolean maxMoney, boolean autoAim, boolean autoQte, boolean itemStack,
             int playAs, boolean biggestCase, boolean oneShotKills, boolean steadyAim);
+    static native void nativeSetAutoAimOptions(int part, int mode);
 
     static native void nativeSetFogLevel(int level);
     static native void nativeSetDisableFog(boolean disabled);
@@ -1413,6 +1414,11 @@ public final class GameActivity extends SDLActivity
                 settings.cheatInfiniteAmmo(), settings.cheatSpecialWeapons(), settings.cheatMaxMoney(),
                 settings.cheatAutoAim(), settings.cheatAutoQte(), settings.cheatItemStack(), settings.cheatPlayAs(),
                 settings.cheatBiggestCase(), settings.cheatOneShotKills(), settings.cheatSteadyAim());
+        try {
+            nativeSetAutoAimOptions(settings.cheatAutoAimPart(), settings.cheatAutoAimMode());
+        } catch (UnsatisfiedLinkError e) {
+            Log.e(TAG, "auto aim options bridge missing from libmain.so", e);
+        }
         try {
             nativeSetFogLevel(settings.fogLevel());
             nativeSetRealWidescreen(settings.realWidescreen());

@@ -183,6 +183,12 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeApplyCheats(JNIE
                             biggestCase == JNI_TRUE, oneShotKills == JNI_TRUE, steadyAim == JNI_TRUE);
 }
 
+JNIEXPORT void JNICALL
+Java_com_shiinobu_re4_GameActivity_nativeSetAutoAimOptions(JNIEnv*, jclass, jint part, jint mode)
+{
+    Cheats::SetAutoAimOptions(part, mode);
+}
+
 // GameActivity.nativeRoomJump: Developer > Stage Select (game_tweaks.cpp RequestRoomJump).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeRoomJump(JNIEnv*, jclass, jint room, jint point,
                                                                          jfloat x, jfloat y, jfloat z, jfloat angle)

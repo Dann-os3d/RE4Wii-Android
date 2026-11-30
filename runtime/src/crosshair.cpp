@@ -31,6 +31,9 @@ std::atomic<int> g_style{kOff};
 std::atomic<int> g_size{100};
 std::atomic<float> g_efbX{0.0f}, g_efbY{0.0f};
 std::atomic<int64_t> g_seenNanos{0};  // steady clock of the last laser frame, 0 = none
+float g_lastLpos[3] = {};
+float g_lastLcross[3] = {};
+uint32_t g_lastLaserSeq = 0;
 
 int64_t NowNanos() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -57,6 +60,29 @@ void EnvDefaults() {
 void Configure(int style, int sizePercent) {
     g_style.store(std::clamp(style, 0, 2), std::memory_order_relaxed);
     g_size.store(std::clamp(sizePercent, 50, 200), std::memory_order_relaxed);
+}
+
+void RecordLaser(uint32_t pos, uint32_t cross) {
+    if (!Memory::Contains(pos, 12) || !Memory::Contains(cross, 12)) return;
+    float p[3], c[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        uint32_t wp = 0, wc = 0;
+        if (!Memory::TryRead32(pos + 4u * i, wp) || !Memory::TryRead32(cross + 4u * i, wc)) return;
+        p[i] = FloatBits(wp);
+        c[i] = FloatBits(wc);
+        if (!std::isfinite(p[i]) || !std::isfinite(c[i])) return;
+    }
+    std::memcpy(g_lastLpos, p, sizeof(p));
+    std::memcpy(g_lastLcross, c, sizeof(c));
+    ++g_lastLaserSeq;
+}
+
+bool LastLaser(float lpos[3], float lcross[3], uint32_t* seq) {
+    if (g_lastLaserSeq == 0) return false;
+    std::memcpy(lpos, g_lastLpos, sizeof(g_lastLpos));
+    std::memcpy(lcross, g_lastLcross, sizeof(g_lastLcross));
+    if (seq) *seq = g_lastLaserSeq;
+    return true;
 }
 
 void OnLaser(CpuContext* ctx, uint32_t cross) {
@@ -129,8 +155,10 @@ void Draw() {
 
 extern "C" void func_800D9318(CpuContext* ctx);
 extern "C" void Crosshair_EspDrawLaserLine_800D9318(CpuContext* ctx) {
+    const uint32_t pos = ctx->gpr[3];
     const uint32_t cross = ctx->gpr[4];
     func_800D9318(ctx);
+    Crosshair::RecordLaser(pos, cross);
     Crosshair::OnLaser(ctx, cross);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x800D9318, Crosshair_EspDrawLaserLine_800D9318, "Crosshair_EspDrawLaserLine_800D9318");

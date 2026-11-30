@@ -1,4 +1,5 @@
 #include "cheats.h"
+#include "crosshair.h"
 #include "custom_cheats.h"
 #include "guest_interrupt_context.h"
 #include "game_tweaks.h"
@@ -66,6 +67,8 @@ std::atomic<bool> g_infiniteAmmo{false};
 std::atomic<bool> g_specialWeapons{false};
 std::atomic<bool> g_maxMoney{false};
 std::atomic<bool> g_autoAim{false};
+std::atomic<int> g_autoAimPart{0};  // 0 Body, 1 Head
+std::atomic<int> g_autoAimMode{0};  // 0 Hold, 1 Tap
 std::atomic<bool> g_autoQte{false};
 std::atomic<bool> g_itemStack{false};
 std::atomic<int> g_playAs{0};
@@ -626,6 +629,13 @@ void Apply() {
 // The translated functions stay; these are registered over them (REGISTER_NATIVE_FUNCTION_AS: callers
 // reach them through the dispatch table) and call them.
 namespace Cheats {
+void SetAutoAimOptions(int part, int mode) {
+    g_autoAimPart.store(std::clamp(part, 0, 1), std::memory_order_relaxed);
+    g_autoAimMode.store(std::clamp(mode, 0, 1), std::memory_order_relaxed);
+}
+int AutoAimPart() { return g_autoAimPart.load(std::memory_order_relaxed); }
+int AutoAimMode() { return g_autoAimMode.load(std::memory_order_relaxed); }
+
 bool ItemStackOn() {
     static const bool s_env = std::getenv("RE4_ITEM_STACK") != nullptr;  // Windows tests
     return (s_env || g_itemStack.load(std::memory_order_relaxed)) && Available() && !GameTweaks::SpeedrunMode();
@@ -1362,17 +1372,19 @@ bool PartsPos(uint32_t parts, float out[3]) {
     out[2] = ReadF(parts + 0x38u, ok);
     return ok && std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }
-// Animals and traps the lock passes over: the village dog 0x21, crow 0x23, snake 0x24, cow 0x26, lake
-// fish 0x27, chicken 0x28, traps 0x2A. The Colmillos (0x22) and the bats (0x29) stay lockable.
+// Animals, traps and non-enemy objects the lock passes over (patch 0918): village dog 0x21, crow 0x23,
+// snake 0x24, cow 0x26, lake fish 0x27, chicken 0x28, traps 0x2A, and objects 0x3B+ (vehicles, armour,
+// doors, boxes, barrels). Colmillos (0x22) and bats (0x29) stay lockable.
 bool NotATarget(uint32_t id) {
-    return id == 0x21u || id == 0x23u || id == 0x24u || id == 0x26u || id == 0x27u || id == 0x28u || id == 0x2Au;
+    return id == 0x21u || id == 0x23u || id == 0x24u || id == 0x26u || id == 0x27u || id == 0x28u ||
+           id == 0x2Au || id >= 0x3Bu;
 }
-// A live enemy (in use, id 0x10..0x4F but no animal, life above 0): its highest parts.
+// A live enemy (in use, id 0x10..0x3A excluding animals/traps, life above 0): its highest parts.
 bool EnemyHead(uint32_t em, float head[3]) {
     uint32_t flags = 0, idWord = 0, parts = 0;
     uint16_t life = 0;
     if (!Cheats::GuestPointer(em) || !Memory::TryRead32(em, flags) || (flags & 1u) == 0 ||
-        !Memory::TryRead32(em + 0x100u, idWord) || (idWord >> 24) < 0x10u || (idWord >> 24) >= 0x50u ||
+        !Memory::TryRead32(em + 0x100u, idWord) || (idWord >> 24) < 0x10u ||
         NotATarget(idWord >> 24) ||
         !Cheats::Read16(em + 0x322u, life) || static_cast<int16_t>(life) <= 0 ||
         !Memory::TryRead32(em + 0xF4u, parts)) {
@@ -1432,9 +1444,80 @@ bool WallBetween(CpuContext* ctx, uint32_t fromAddr, const float to[3]) {
     *ctx = saved;
     return hit;
 }
-// The enemy to lock from the guest Vec at `fromAddr`: within 20 m and 100 degrees of the player's
-// facing, its lock point not behind a wall, scored by its distance plus a penalty for the angle off
-// the facing. 0 when none.
+// Target point on `em`: partMode 0 = Body (game's lockParts matrix * lockOfs), 1 = Head (humanoid head
+// bone part 4 + 70 mm Y when sane, else highest part near lock point, else Body).
+bool TargetPoint(CpuContext* ctx, uint32_t em, int partMode, float out[3]) {
+    float body[3];
+    if (!LockPoint(ctx, em, body)) return false;
+    if (partMode == 0) {
+        std::memcpy(out, body, sizeof(body));
+        return true;
+    }
+    uint32_t idWord = 0;
+    const uint32_t id = Memory::TryRead32(em + 0x100u, idWord) ? (idWord >> 24) : 0u;
+    const bool humanoid = (id >= 0x10u && id <= 0x1Fu) || (id >= 0x2Cu && id <= 0x35u);
+    auto nearBody = [&](const float p[3], float maxDist) {
+        const float dx = p[0] - body[0], dy = p[1] - body[1], dz = p[2] - body[2];
+        return (dx * dx + dy * dy + dz * dz) <= maxDist * maxDist;
+    };
+    if (humanoid) {
+        const uint32_t headPart = PartsPtr(ctx, em, 4u);
+        float hp[3];
+        if (headPart != 0 && PartsPos(headPart, hp) && hp[1] >= body[1] - 100.0f && nearBody(hp, 750.0f)) {
+            out[0] = hp[0];
+            out[1] = hp[1] + 70.0f;
+            out[2] = hp[2];
+            return true;
+        }
+    }
+    float hi[3];
+    if (EnemyHead(em, hi) && nearBody(hi, 850.0f)) {
+        std::memcpy(out, hi, sizeof(hi));
+        return true;
+    }
+    std::memcpy(out, body, sizeof(body));
+    return true;
+}
+
+int AutoAimPartEffective() {
+    static const int s_env = [] {
+        const char* e = std::getenv("RE4_AUTO_AIM_PART");
+        if (!e || !*e) return -1;
+        if (e[0] == 'h' || e[0] == 'H' || e[0] == '1') return 1;
+        return 0;
+    }();
+    return s_env >= 0 ? s_env : Cheats::AutoAimPart();
+}
+
+int AutoAimModeEffective() {
+    static const int s_env = [] {
+        const char* e = std::getenv("RE4_AUTO_AIM_MODE");
+        if (!e || !*e) return -1;
+        if (e[0] == 't' || e[0] == 'T' || e[0] == '1') return 1;
+        return 0;
+    }();
+    return s_env >= 0 ? s_env : Cheats::AutoAimMode();
+}
+
+bool AutoAimV2On() {
+    static const bool s_v2 = [] {
+        const char* e = std::getenv("RE4_AUTO_AIM_V2");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return s_v2;
+}
+
+bool AimTurnBoostOn() {
+    static const bool s_boost = [] {
+        const char* e = std::getenv("RE4_AIM_TURN_BOOST");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return s_boost;
+}
+
+// The enemy to lock from the guest Vec at `fromAddr` (patch 0918): within 25 m and 100 degrees of the
+// player's facing, not behind a wall, scored by distance plus angle penalty, preferring standing enemies
+// (lock point >= 70 cm above feet) over lying ones. 0 when none.
 uint32_t PickLockTarget(CpuContext* ctx, uint32_t fromAddr) {
     bool okFrom = true;
     const float from[3] = {ReadF(fromAddr, okFrom), ReadF(fromAddr + 4u, okFrom), ReadF(fromAddr + 8u, okFrom)};
@@ -1444,8 +1527,9 @@ uint32_t PickLockTarget(CpuContext* ctx, uint32_t fromAddr) {
               Memory::TryRead32(kPPLAddr, pl) && Cheats::GuestPointer(pl);
     const float yaw = ok ? ReadF(pl + 0xA4u, ok) : 0.0f;
     if (!ok) return 0;
-    uint32_t best = 0;
-    float bestScore = 1e30f;
+    const int partMode = AutoAimPartEffective();
+    uint32_t bestStand = 0, bestLie = 0;
+    float bestStandScore = 1e30f, bestLieScore = 1e30f;
     for (uint32_t i = 0; i < kEmCount; ++i) {
         const uint32_t em = arr + i * kEmStride;
         float head[3];
@@ -1453,21 +1537,48 @@ uint32_t PickLockTarget(CpuContext* ctx, uint32_t fromAddr) {
         const float dx = head[0] - from[0], dz = head[2] - from[2];
         const float flat = std::sqrt(dx * dx + dz * dz);
         const float off = std::fabs(WrapAngle(std::atan2(dx, dz) - yaw));
-        if (flat > 20000.0f || off > 1.745f) continue;
+        if (flat > 25000.0f || off > 1.745f) continue;
         const float score = flat + off * 6000.0f;
-        float point[3];
-        if (score < bestScore && LockPoint(ctx, em, point) && !WallBetween(ctx, fromAddr, point)) {
-            bestScore = score;
-            best = em;
+        float body[3], point[3];
+        if (!LockPoint(ctx, em, body)) continue;
+        bool okY = true;
+        const float feetY = ReadF(em + 0x98u, okY);
+        const bool lying = okY && (body[1] - feetY) < 700.0f;
+        if (!lying && score >= bestStandScore) continue;
+        if (lying && (bestStand != 0 || score >= bestLieScore)) continue;
+        if (!TargetPoint(ctx, em, partMode, point)) continue;
+        if (WallBetween(ctx, fromAddr, point)) continue;
+        if (!lying) {
+            bestStandScore = score;
+            bestStand = em;
+        } else {
+            bestLieScore = score;
+            bestLie = em;
         }
     }
-    return best;
+    return bestStand != 0 ? bestStand : bestLie;
 }
-bool g_lockCancelled = false;  // the aim stick dropped the lock in this aim
+bool g_lockCancelled = false;  // the aim stick dropped the lock in this aim (or Tap settled)
+bool g_tapSettled = false;     // Tap mode finished snapping for this aim press
+uint32_t g_tapFrames = 0;
+uint32_t g_tapLaserHits = 0;
+uint32_t g_aimStartLaserSeq = 0;
+uint32_t g_lastUsedLaserSeq = 0;
+bool g_autoAimPullingThisFrame = false;
+constexpr uint32_t kJoyStickXAddr = 0x803324D0u; // Joy[0].stickX (s8)
 constexpr uint32_t kJoyOnAddr = 0x803324E0u;     // Joy[0].on
 constexpr uint32_t kJoyMainStick = 0x000F0000u;  // JOY_SRIGHT..JOY_SUP (main stick >= 30 units)
 constexpr uint32_t kStickCancelFrames = 15u;     // 0.5 s at 30 fps
 uint32_t g_stickFrames = 0;                      // frames in a row the main stick is pushed
+uint32_t g_diagAimFrames = 0;
+
+bool AutoAimDiagOn() {
+    static const bool s_diag = [] {
+        const char* e = std::getenv("RE4_AUTO_AIM_DIAG");
+        return e != nullptr && *e != '\0' && *e != '0';
+    }();
+    return s_diag;
+}
 } // namespace
 
 // Play As HUNK: the rifle scope (CameraScope ctor 0x80086D10), the binoculars (CameraBinocular ctor
@@ -1531,7 +1642,35 @@ extern "C" void AutoAim_SearchLockEm_8013ABFC(CpuContext* ctx) {
         return;
     }
     g_lockCancelled = false;
+    g_tapSettled = false;
+    g_tapFrames = 0;
+    g_tapLaserHits = 0;
     g_stickFrames = 0;
+    g_diagAimFrames = 0;
+    {
+        float lp[3], lc[3];
+        uint32_t seq = 0;
+        g_aimStartLaserSeq = Crosshair::LastLaser(lp, lc, &seq) ? seq : 0u;
+        g_lastUsedLaserSeq = g_aimStartLaserSeq;
+    }
+    if (AutoAimDiagOn()) {
+        uint32_t arr = 0, pl = 0;
+        if (Memory::TryRead32(kEmArrayPtr, arr) && Cheats::GuestPointer(arr) &&
+            Memory::TryRead32(kPPLAddr, pl) && Cheats::GuestPointer(pl)) {
+            bool okP = true;
+            const float px = ReadF(pl + 0x94u, okP), py = ReadF(pl + 0x98u, okP), pz = ReadF(pl + 0x9Cu, okP);
+            RT_LOGF(RT_TAG_OS, "[aa-diag] pl=(%.0f,%.0f,%.0f)\n", px, py, pz);
+            for (uint32_t i = 0; i < kEmCount; ++i) {
+                const uint32_t e = arr + i * kEmStride;
+                float hd[3];
+                if (!EnemyHead(e, hd)) continue;
+                uint32_t idw = 0;
+                Memory::TryRead32(e + 0x100u, idw);
+                RT_LOGF(RT_TAG_OS, "[aa-diag]   em[%u]=%08X id=%02X hd=(%.0f,%.0f,%.0f) dy=%.0f\n",
+                        i, e, idw >> 24, hd[0], hd[1], hd[2], hd[1] - (py + 1450.0f));
+            }
+        }
+    }
     const uint32_t em = PickLockTarget(ctx, from);
     static uint32_t s_logged = 0;
     if (em != s_logged) {
@@ -1552,8 +1691,101 @@ namespace {
 // camera and the shot; the laser sight and the arm follow their own animation and may point higher, so
 // the laser is no measure of the shot (a correction steered by it sent the shots into the ground).
 constexpr uint32_t kPlYaw = 0xA4u, kPlWaist = 0x424u, kAimPitch = 0x80327A34u;
+constexpr uint32_t kChestParts = 3u;
 constexpr uint32_t kHandParts = 10u;
-void SnapAimTo(CpuContext* ctx, uint32_t pl, uint32_t em) {
+constexpr uint32_t kPlWepPtr = 0x7ACu;   // cPlayer::Wep (1964)
+constexpr uint32_t kWepPitch = 0x28u;    // cPlWep::pitch (40)
+constexpr uint32_t kWepCenterY = 0x2Cu;  // cPlWep::m_CenterY (44)
+constexpr uint32_t kCamTarget = 0x124u;  // pG->Camera.param.Target
+constexpr float kHalfPi = 1.57079633f;
+constexpr float kM3rRadPerUnit = 1.309f;  // ~75 deg/unit measured on Wii mot3
+
+void WriteAimPitchAll(uint32_t pl, float m3rVal, float waistVal) {
+    const float clamped = std::clamp(m3rVal, -1.0f, 1.0f);
+    WriteF(kAimPitch, clamped);       // m3r.current
+    WriteF(kAimPitch + 4u, clamped);  // m3r.target (PlWepLockCtrl copies this over current when delay == 0)
+    uint32_t wepObj = 0;
+    if (Memory::TryRead32(pl + kPlWepPtr, wepObj) && Cheats::GuestPointer(wepObj)) {
+        // PlWepLockRand clamps m3r * (PI/2) to [wep->pitch - rP, wep->pitch + rP]; keep the centre on target.
+        WriteF(wepObj + kWepPitch, clamped * kHalfPi);
+        WriteF(wepObj + kWepCenterY, waistVal);
+    }
+}
+
+void LogAutoAimDiag(CpuContext* ctx, uint32_t pl, uint32_t pg, uint32_t em,
+                    float m3rCurBefore, float m3rTgtBefore, float m3rDelBefore,
+                    float m3rCurAfter, float m3rTgtAfter) {
+    if (!AutoAimDiagOn()) return;
+    ++g_diagAimFrames;
+    if (g_diagAimFrames > 15u && (g_diagAimFrames % 5u) != 0u) return;
+    bool ok = true;
+    const uint32_t hand = PartsPtr(ctx, pl, kHandParts);
+    float t[3] = {}, hd[3] = {}, h[3] = {}, plPos[3] = {};
+    const int partMode = AutoAimPartEffective();
+    const bool haveT = TargetPoint(ctx, em, partMode, t);
+    const bool haveHd = EnemyHead(em, hd);
+    const bool haveH = hand != 0 && PartsPos(hand, h);
+    for (uint32_t i = 0; i < 3; ++i) plPos[i] = ReadF(pl + 0x94u + 4u * i, ok);
+    const float yaw = ReadF(pl + kPlYaw, ok);
+    const float waist = ReadF(pl + kPlWaist, ok);
+    uint32_t wepObj = 0;
+    float wepPitch = 0.0f, wepCenterY = 0.0f;
+    if (Memory::TryRead32(pl + kPlWepPtr, wepObj) && Cheats::GuestPointer(wepObj)) {
+        bool okW = true;
+        wepPitch = ReadF(wepObj + kWepPitch, okW);
+        wepCenterY = ReadF(wepObj + kWepCenterY, okW);
+    }
+    float camPos[3] = {}, camTgt[3] = {};
+    bool okC = true;
+    for (uint32_t i = 0; i < 3; ++i) {
+        camPos[i] = ReadF(pg + kCampos + 4u * i, okC);
+        camTgt[i] = ReadF(pg + kCamTarget + 4u * i, okC);
+    }
+    float lpos[3] = {}, lcross[3] = {};
+    uint32_t lseq = 0;
+    const bool haveL = Crosshair::LastLaser(lpos, lcross, &lseq);
+    constexpr float kRad2Deg = 57.2957795f;
+    auto dirAngles = [](const float a[3], const float b[3], float& outYaw, float& outPitch) {
+        const float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+        const float flat = std::sqrt(dx * dx + dz * dz);
+        outYaw = std::atan2(dx, dz) * kRad2Deg;
+        outPitch = std::atan2(dy, flat) * kRad2Deg;
+    };
+    float tgtYaw = 0, tgtPitch = 0, camYaw = 0, camPitch = 0, lasYaw = 0, lasPitch = 0;
+    float errCamYaw = 0, errCamPitch = 0, errLasYaw = 0, errLasPitch = 0;
+    if (haveT && haveH) {
+        dirAngles(h, t, tgtYaw, tgtPitch);
+    }
+    if (okC && haveT) {
+        dirAngles(camPos, camTgt, camYaw, camPitch);
+        float ctYaw = 0, ctPitch = 0;
+        dirAngles(camPos, t, ctYaw, ctPitch);
+        errCamYaw = WrapAngle((camYaw - ctYaw) / kRad2Deg) * kRad2Deg;
+        errCamPitch = camPitch - ctPitch;
+    }
+    if (haveL && haveT) {
+        dirAngles(lpos, lcross, lasYaw, lasPitch);
+        float ltYaw = 0, ltPitch = 0;
+        dirAngles(lpos, t, ltYaw, ltPitch);
+        errLasYaw = WrapAngle((lasYaw - ltYaw) / kRad2Deg) * kRad2Deg;
+        errLasPitch = lasPitch - ltPitch;
+    }
+    const float dy = (haveT && haveH) ? (t[1] - h[1]) : 0.0f;
+    const float dist = (haveT && haveH)
+        ? std::sqrt((t[0]-h[0])*(t[0]-h[0]) + dy*dy + (t[2]-h[2])*(t[2]-h[2])) : 0.0f;
+    RT_LOGF(RT_TAG_OS,
+            "[aa-diag] f=%u em=%08X p=%d m=%d dist=%.0f dy=%.0f tgt=(%.0f,%.0f,%.0f) hdY=%.0f hY=%.0f "
+            "m3rBefore=(%.3f,%.3f,d=%.2f) m3rAfter=(%.3f,%.3f) wepPitch=%.3f(%.1fdeg) wepCY=%.3f "
+            "plYaw=%.1f waist=%.1f | tgtAng=(%.1f,%.1f) camErr=(%+.1f,%+.1f) lasErr=(%+.1f,%+.1f) lseq=%u\n",
+            g_diagAimFrames, em, partMode, AutoAimModeEffective(), dist, dy, t[0], t[1], t[2],
+            haveHd ? hd[1] : 0.0f, h[1],
+            m3rCurBefore, m3rTgtBefore, m3rDelBefore, m3rCurAfter, m3rTgtAfter,
+            wepPitch, wepPitch * kRad2Deg, wepCenterY,
+            yaw * kRad2Deg, waist * kRad2Deg,
+            tgtYaw, tgtPitch, errCamYaw, errCamPitch, errLasYaw, errLasPitch, lseq);
+}
+
+void SnapAimToLegacy(CpuContext* ctx, uint32_t pl, uint32_t em) {
     const uint32_t hand = PartsPtr(ctx, pl, kHandParts);
     bool ok = true;
     float t[3], h[3];
@@ -1566,10 +1798,97 @@ void SnapAimTo(CpuContext* ctx, uint32_t pl, uint32_t em) {
     const float dist = std::sqrt(flat * flat + dy * dy);
     WriteF(kAimPitch, std::clamp(std::atan2(dy, dist) / 0.78539816f, -1.0f, 1.0f));
 }
+
+struct SnapResult {
+    bool freshLaser = false;
+    float errYawDeg = 999.0f;
+    float errPitchDeg = 999.0f;
+};
+
+// Closed-loop Auto Aim (patch 0932 + Wii m3r/wep->pitch sync):
+// - Before the laser appears (gun raising), aims yaw & pitch from Leon's chest (part 3) so the arm and
+//   camera start at the right elevation and close enemies never cause hand-offset yaw oscillation.
+// - Once the laser is active (Crosshair::LastLaser), refines pl->ang.y and m3r directly from the
+//   measured laser ray to the target point, writing m3r.current, m3r.target, wep->pitch and wep->m_CenterY
+//   so PlWepLockCtrl/PlWepLockRand keep the arm, laser and camera converged on the same point.
+SnapResult SnapAimToV2(CpuContext* ctx, uint32_t pl, uint32_t em, float yawBefore, float m3rTgtBefore) {
+    SnapResult res;
+    bool ok = true;
+    const float waist = ReadF(pl + kPlWaist, ok);
+    float t[3];
+    if (!ok || !TargetPoint(ctx, em, AutoAimPartEffective(), t)) return res;
+
+    // Chest origin (part 3) for coarse aim and close-range stability.
+    float origin[3] = {};
+    const uint32_t chest = PartsPtr(ctx, pl, kChestParts);
+    if (chest == 0 || !PartsPos(chest, origin)) {
+        bool okP = true;
+        origin[0] = ReadF(pl + 0x94u, okP);
+        origin[1] = ReadF(pl + 0x98u, okP) + 1400.0f;
+        origin[2] = ReadF(pl + 0x9Cu, okP);
+        if (!okP) return res;
+    }
+    const float cdx = t[0] - origin[0], cdy = t[1] - origin[1], cdz = t[2] - origin[2];
+    const float cflat = std::sqrt(cdx * cdx + cdz * cdz);
+    if (!std::isfinite(cflat) || cflat < 50.0f) return res;
+    const float chestYaw = WrapAngle(std::atan2(cdx, cdz) - waist);
+    const float chestM3r = std::clamp(std::atan2(cdy, cflat) / kM3rRadPerUnit, -1.0f, 1.0f);
+
+    float lpos[3] = {}, lcross[3] = {};
+    uint32_t lseq = 0;
+    const bool haveLaser = Crosshair::LastLaser(lpos, lcross, &lseq) && lseq > g_aimStartLaserSeq;
+    // Skip the first 2 laser frames while the gun-raise blend finishes settling into its aim pose.
+    if (haveLaser && lseq > g_aimStartLaserSeq + 2u && lseq != g_lastUsedLaserSeq) {
+        g_lastUsedLaserSeq = lseq;
+        const float ldx = lcross[0] - lpos[0], ldy = lcross[1] - lpos[1], ldz = lcross[2] - lpos[2];
+        const float lflat = std::sqrt(ldx * ldx + ldz * ldz);
+        const float wdx = t[0] - lpos[0], wdy = t[1] - lpos[1], wdz = t[2] - lpos[2];
+        const float wflat = std::sqrt(wdx * wdx + wdz * wdz);
+        if (lflat > 10.0f && wflat > 200.0f) {
+            const float lasYaw = std::atan2(ldx, ldz);
+            const float lasPitch = std::atan2(ldy, lflat);
+            const float wantYaw = std::atan2(wdx, wdz);
+            const float wantPitch = std::atan2(wdy, wflat);
+            const float errYaw = WrapAngle(wantYaw - lasYaw);
+            const float errPitch = wantPitch - lasPitch;
+            constexpr float kRad2Deg = 57.2957795f;
+            res.freshLaser = true;
+            res.errYawDeg = std::fabs(errYaw) * kRad2Deg;
+            res.errPitchDeg = std::fabs(errPitch) * kRad2Deg;
+
+            // Pitch: critically damped closed-loop delta on the m3r that rendered this laser (1-2 frame
+            // animation blend pipeline, so 0.45 gain converges without overshoot; bounded around chestM3r
+            // so gun-raise frames cannot wind up m3r before mot3 takes over).
+            const float dm3r = std::clamp((errPitch / kM3rRadPerUnit) * 0.45f, -0.25f, 0.25f);
+            const float loM3r = std::max(-1.0f, chestM3r - 0.25f);
+            const float hiM3r = std::min(1.0f, chestM3r + 0.25f);
+            const float newM3r = std::clamp(m3rTgtBefore + dm3r, loM3r, hiM3r);
+            WriteAimPitchAll(pl, newM3r, waist);
+
+            // Yaw: at very close range (<900 mm) stay anchored to chest yaw with a bounded laser trim
+            // so the outstretched gun hand never swings past the enemy; further out refine yaw directly.
+            float newYaw;
+            if (cflat < 900.0f) {
+                const float trim = std::clamp(WrapAngle(yawBefore + errYaw * 0.55f - chestYaw), -0.25f, 0.25f);
+                newYaw = WrapAngle(chestYaw + trim);
+            } else {
+                newYaw = WrapAngle(yawBefore + std::clamp(errYaw * 0.65f, -0.45f, 0.45f));
+            }
+            WriteF(pl + kPlYaw, newYaw);
+            return res;
+        }
+    }
+
+    // Gun still raising (no fresh laser yet) or target inside barrel: aim cleanly from chest.
+    WriteF(pl + kPlYaw, chestYaw);
+    WriteAimPitchAll(pl, chestM3r, waist);
+    return res;
+}
 } // namespace
 
 extern "C" void func_8013A448(CpuContext* ctx);
 extern "C" void AutoAim_LockMove_8013A448(CpuContext* ctx) {
+    g_autoAimPullingThisFrame = false;
     uint32_t pl = 0, pg = 0;
     const uint32_t wep = ctx->gpr[3];
     if (!AutoAimLockOn() || GameTweaks::RifleInHand() || !Memory::TryRead32(kPPLAddr, pl) || !Cheats::GuestPointer(pl) ||
@@ -1578,32 +1897,60 @@ extern "C" void AutoAim_LockMove_8013A448(CpuContext* ctx) {
         func_8013A448(ctx);
         return;
     }
+    const int mode = AutoAimModeEffective();
     uint32_t em = 0;
     Memory::TryRead32(pl + kPlLockEm, em);
     float head[3] = {};
     if (!g_lockCancelled && !EnemyHead(em, head)) {
-        // The target died (or there was none): the next one, from the camera.
-        em = PickLockTarget(ctx, pg + kCampos);
-        if (em != 0 && EnemyHead(em, head)) {
-            Memory::TryWrite32(pl + kPlLockEm, em);
-            RT_LOGF(RT_TAG_OS, "cheats: auto aim moves on to 0x%08X\n", em);
-        } else {
+        if (mode == 1) {
+            // Tap mode never auto-switches after the initial target is gone.
             em = 0;
+            g_lockCancelled = true;
+            g_tapSettled = true;
+        } else {
+            // Hold mode: the target died (or there was none): pick the next one from the camera.
+            em = PickLockTarget(ctx, pg + kCampos);
+            if (em != 0 && EnemyHead(em, head)) {
+                Memory::TryWrite32(pl + kPlLockEm, em);
+                RT_LOGF(RT_TAG_OS, "cheats: auto aim moves on to 0x%08X\n", em);
+            } else {
+                em = 0;
+            }
         }
     }
     if (g_lockCancelled || em == 0) {
+        if (mode == 1 && g_tapSettled) {
+            uint32_t lt = 0;
+            if (Memory::TryRead32(wep + 0x40u, lt) && (lt >> 24) != 0u) {
+                Memory::TryWrite32(wep + 0x40u, lt & 0x00FFFFFFu);
+            }
+        }
         func_8013A448(ctx);
         return;
     }
-    // Locked for the whole aim. lockMove clears m_LockTime on any push of the main stick (Joy[0].on
-    // 0xF0000, the aim stick with the Classic Controller), and a thumb resting on the touch stick pushes
-    // it all the time; only a push held for kStickCancelFrames cancels, shorter ones are hidden from it.
     uint32_t lockTime = 0, joy = 0;
-    if (Memory::TryRead32(wep + 0x40u, lockTime)) Memory::TryWrite32(wep + 0x40u, (lockTime & 0x00FFFFFFu) | 0x0A000000u);
     const bool haveJoy = Memory::TryRead32(kJoyOnAddr, joy);
+    if (mode == 1) {
+        // Tap mode: any stick push immediately hands control to the player.
+        if (haveJoy && (joy & kJoyMainStick) != 0u) {
+            g_lockCancelled = true;
+            g_tapSettled = true;
+            if (Memory::TryRead32(wep + 0x40u, lockTime)) {
+                Memory::TryWrite32(wep + 0x40u, lockTime & 0x00FFFFFFu);
+            }
+            func_8013A448(ctx);
+            return;
+        }
+    }
+    if (Memory::TryRead32(wep + 0x40u, lockTime)) Memory::TryWrite32(wep + 0x40u, (lockTime & 0x00FFFFFFu) | 0x0A000000u);
     g_stickFrames = (haveJoy && (joy & kJoyMainStick) != 0u) ? g_stickFrames + 1u : 0u;
-    const bool hide = g_stickFrames != 0u && g_stickFrames < kStickCancelFrames;
+    const bool hide = (mode == 0) && g_stickFrames != 0u && g_stickFrames < kStickCancelFrames;
     if (hide) Memory::TryWrite32(kJoyOnAddr, joy & ~kJoyMainStick);
+    bool okM = true;
+    const float yawBefore = ReadF(pl + kPlYaw, okM);
+    const float m3rCurBefore = ReadF(kAimPitch, okM);
+    const float m3rTgtBefore = ReadF(kAimPitch + 4u, okM);
+    const float m3rDelBefore = ReadF(kAimPitch + 8u, okM);
     func_8013A448(ctx);
     if (hide) Memory::TryWrite32(kJoyOnAddr, joy);
     if (Memory::TryRead32(wep + 0x40u, lockTime) && (lockTime >> 24) == 0u) {
@@ -1611,9 +1958,88 @@ extern "C" void AutoAim_LockMove_8013A448(CpuContext* ctx) {
         RT_LOGF(RT_TAG_OS, "cheats: auto aim cancelled by the aim stick (held %u frames)\n", g_stickFrames);
         return;
     }
-    SnapAimTo(ctx, pl, em);
+    g_autoAimPullingThisFrame = true;
+    if (AutoAimV2On()) {
+        const SnapResult sr = SnapAimToV2(ctx, pl, em, yawBefore, m3rTgtBefore);
+        if (mode == 1) {
+            ++g_tapFrames;
+            if (sr.freshLaser && sr.errYawDeg < 0.8f && sr.errPitchDeg < 0.8f) {
+                ++g_tapLaserHits;
+            }
+            if (g_tapLaserHits >= 2u || g_tapFrames >= 28u) {
+                g_tapSettled = true;
+                g_lockCancelled = true;
+                if (Memory::TryRead32(wep + 0x40u, lockTime)) {
+                    Memory::TryWrite32(wep + 0x40u, lockTime & 0x00FFFFFFu);
+                }
+                if (AutoAimDiagOn()) {
+                    RT_LOGF(RT_TAG_OS, "[aa-diag] tap settled at f=%u hits=%u err=(%.2f,%.2f)\n",
+                            g_tapFrames, g_tapLaserHits, sr.errYawDeg, sr.errPitchDeg);
+                }
+            }
+        }
+    } else {
+        SnapAimToLegacy(ctx, pl, em);
+    }
+    const float m3rCurAfter = ReadF(kAimPitch, okM);
+    const float m3rTgtAfter = ReadF(kAimPitch + 4u, okM);
+    LogAutoAimDiag(ctx, pl, pg, em, m3rCurBefore, m3rTgtBefore, m3rDelBefore, m3rCurAfter, m3rTgtAfter);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x8013A448, AutoAim_LockMove_8013A448, "AutoAim_LockMove_8013A448");
+
+// Patch 0934 (aim turn boost): when aiming with the stick held far to one side at the waist's limit
+// for >6 frames, ramp body turn speed smoothly up to 2.5x over 12 more frames. Waist turn, pitch and
+// D-pad steps stay untouched. Only with Auto Aim on, so Auto Aim Off stays the original game.
+// Kill switch: RE4_AIM_TURN_BOOST=0.
+extern "C" void func_8013B004(CpuContext* ctx);
+extern "C" void AutoAim_PlWepLockCtrl_8013B004(CpuContext* ctx) {
+    static uint32_t s_holdFrames = 0;
+    static int s_holdSign = 0;
+    uint32_t pl = 0;
+    bool ok = AimTurnBoostOn() && AutoAimLockOn() && !g_autoAimPullingThisFrame &&
+              Memory::TryRead32(kPPLAddr, pl) && Cheats::GuestPointer(pl);
+    float yawBefore = 0.0f;
+    int stickX = 0;
+    uint32_t joyOn = 0;
+    if (ok) {
+        yawBefore = ReadF(pl + kPlYaw, ok);
+        uint32_t joyWord = 0;
+        if (Memory::Contains(kJoyStickXAddr, 1) && Memory::TryRead32(kJoyOnAddr, joyOn)) {
+            stickX = static_cast<int8_t>(Memory::Read8(kJoyStickXAddr));
+            (void)joyWord;
+        } else {
+            ok = false;
+        }
+    }
+    func_8013B004(ctx);
+    if (!ok || (joyOn & 3u) != 0u) {
+        s_holdFrames = 0;
+        s_holdSign = 0;
+        return;
+    }
+    bool okAfter = true;
+    const float yawAfter = ReadF(pl + kPlYaw, okAfter);
+    if (!okAfter) return;
+    const float deltaYaw = WrapAngle(yawAfter - yawBefore);
+    const int sign = stickX >= 60 ? 1 : (stickX <= -60 ? -1 : 0);
+    if (sign != 0 && std::fabs(deltaYaw) > 1e-5f) {
+        if (sign == s_holdSign) {
+            ++s_holdFrames;
+        } else {
+            s_holdSign = sign;
+            s_holdFrames = 1;
+        }
+        if (s_holdFrames > 6u) {
+            const float t = std::min(1.0f, static_cast<float>(s_holdFrames - 6u) / 12.0f);
+            const float mult = 1.0f + 1.5f * t;  // 1.0x -> 2.5x
+            WriteF(pl + kPlYaw, WrapAngle(yawAfter + (mult - 1.0f) * deltaYaw));
+        }
+    } else {
+        s_holdFrames = 0;
+        s_holdSign = 0;
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8013B004, AutoAim_PlWepLockCtrl_8013B004, "AutoAim_PlWepLockCtrl_8013B004");
 
 // Play As (the story only): ReadPlayerData (0x80141160, r3 pl_type, r4 pl_costume), called by gameRoomInit
 // (0x801061E8) as each room starts, reads the player's archive and moveset for pl_type. Before it, Leon (0)

@@ -13,4 +13,8 @@ void Configure(int style, int sizePercent);
 // From the settings overlay's frame, with ImGui ready.
 void Draw();
 
+// Last laser segment (lpos -> lcross) drawn by EspDrawLaserLine. Returns true when a valid segment
+// has been recorded; seq increments on every EspDrawLaserLine call. Game thread.
+bool LastLaser(float lpos[3], float lcross[3], uint32_t* seq = nullptr);
+
 } // namespace Crosshair

@@ -120,6 +120,10 @@ final class F10Options {
                 (s, v) -> { if (BuildConfig.CHEATS) s.setCheatMaxMoney(asBool(v)); });
         add("cheat_auto_aim", s -> s.cheatAutoAim() ? 1 : 0,
                 (s, v) -> { if (BuildConfig.CHEATS) s.setCheatAutoAim(asBool(v)); });
+        add("cheat_auto_aim_part", AppSettings::cheatAutoAimPart,
+                (s, v) -> { if (BuildConfig.CHEATS) s.setCheatAutoAimPart(asInt(v)); });
+        add("cheat_auto_aim_mode", AppSettings::cheatAutoAimMode,
+                (s, v) -> { if (BuildConfig.CHEATS) s.setCheatAutoAimMode(asInt(v)); });
         add("cheat_auto_qte", s -> s.cheatAutoQte() ? 1 : 0,
                 (s, v) -> { if (BuildConfig.CHEATS) s.setCheatAutoQte(asBool(v)); });
         add("cheat_item_stack", s -> s.cheatItemStack() ? 1 : 0,

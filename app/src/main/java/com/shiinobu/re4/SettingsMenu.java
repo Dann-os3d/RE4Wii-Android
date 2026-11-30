@@ -1472,11 +1472,16 @@ final class SettingsMenu {
                 settings.cheatBiggestCase(), on -> settings.setCheatBiggestCase(on));
 
         group(Tr.t("Assist"));
-        toggleRow(Tr.t("Auto Aim (not with scopes)"), Tr.t("When you aim, the sight locks on the body of the nearest "
-                        + "enemy and stays on it while you aim, also when it falls or is stunned; when it dies the "
-                        + "sight moves on to the next one. Holding the aim stick for half a second lets go until the next aim. "
-                        + "Rifle scopes aim by hand."),
+        toggleRow(Tr.t("Auto Aim (not with scopes)"), Tr.t("When you aim, the sight locks on the chosen part of the nearest "
+                        + "enemy (prefers standing enemies, up to 25 m). Rifle scopes aim by hand."),
                 settings.cheatAutoAim(), on -> settings.setCheatAutoAim(on));
+        choiceRow(Tr.t("Lock Target"), Tr.t("Which part Auto Aim locks on: Body (the game's own lock point) or Head."),
+                new String[] {Tr.t("Body"), Tr.t("Head")}, settings.cheatAutoAimPart(), true,
+                which -> settings.setCheatAutoAimPart(which));
+        choiceRow(Tr.t("Lock Mode"), Tr.t("Hold keeps tracking the enemy while you aim (hold the aim stick for half a second "
+                        + "to let go). Tap snaps once onto the target on each aim press, then lets you aim freely."),
+                new String[] {Tr.t("Hold"), Tr.t("Tap")}, settings.cheatAutoAimMode(), true,
+                which -> settings.setCheatAutoAimMode(which));
         toggleRow(Tr.t("Auto QTE"), Tr.t("Button prompts in cutscenes and fights press themselves: dodges "
                         + "(A+B, L+R) and button mashing."),
                 settings.cheatAutoQte(), on -> settings.setCheatAutoQte(on));
