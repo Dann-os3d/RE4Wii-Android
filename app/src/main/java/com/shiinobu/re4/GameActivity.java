@@ -69,6 +69,7 @@ public final class GameActivity extends SDLActivity
     /** Settings > Mods > RE4 Remake Features: 0 Auto, 1 Off (remake_gate.cpp). */
     static native void nativeSetRemakeFeatures(int mode);
     static native void nativeSetQuickSlots(boolean on);
+    static native void nativeSetGeckoAsm(boolean on);
     static native void nativeSetSpeedrunMode(boolean on);
     static native void nativeSetMouseCameraLocked(boolean locked);
     static native void nativeSetSpeedrunOverlay(int corner, int sizePercent, int opacityPercent, int shows);
@@ -1442,6 +1443,7 @@ public final class GameActivity extends SDLActivity
             nativeSetCameraDistance(settings.cameraDistanceFactor());
             nativeSetRemakeFeatures(settings.remakeFeatures());
             nativeSetQuickSlots(settings.quickSlotsOn());
+            nativeSetGeckoAsm(settings.geckoAsmOn());
             nativeSetSpeedrunMode(settings.speedrunMode());
             nativeSetSpeedrunOverlay(settings.speedrunCorner(), settings.speedrunSize(), settings.speedrunOpacity(),
                     settings.speedrunShows());

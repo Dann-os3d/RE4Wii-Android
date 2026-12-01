@@ -47,6 +47,18 @@ inline void ApplyRuntimeCallOptions(uint32_t /*target*/, CpuContext* /*ctx*/) {
     // every static call site, so the compare folds away everywhere else.
 }
 
+namespace Gecko {
+extern std::atomic<bool> g_hasPatchedFunctions;
+bool TryRunPatchedFunction(uint32_t funcAddr, CpuContext* ctx) noexcept;
+} // namespace Gecko
+
+#define MKW_GECKO_FUNCTION_ENTRY(Addr, Ctx) \
+    do { \
+        if (Gecko::g_hasPatchedFunctions.load(std::memory_order_relaxed)) [[unlikely]] { \
+            if (Gecko::TryRunPatchedFunction((Addr), (Ctx))) return; \
+        } \
+    } while (false)
+
 // Persistent per-thread CPU context used across translated function calls.
 CpuContext& GetPersistentCpuContext();
 void InitializePersistentCpuContext();
@@ -523,6 +535,7 @@ public:
 
     static constexpr uint32_t kNoGeneratedIndirectIndex = UINT32_MAX;
     static uint32_t ResolveGeneratedIndirectIndex(uint32_t address) noexcept;
+    static bool FindOwningFunction(uint32_t address, uint32_t& outStart, uint32_t& outEnd) noexcept;
 
 private:
     // Memo miss: resolve against the header-inline generated table first; only dynamically

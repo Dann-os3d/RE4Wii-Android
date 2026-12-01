@@ -7,6 +7,7 @@
 #include "cheats.h"
 #include "custom_cheats.h"
 #include "game_tweaks.h"
+#include "gecko/gecko_gate.h"
 #include "remake_gate.h"
 #include "minimap.h"
 #include "crosshair.h"
@@ -302,6 +303,13 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetRemakeFeature
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetQuickSlots(JNIEnv*, jclass, jboolean on)
 {
     Remake::SetQuickSlotsSetting(on == JNI_TRUE);
+}
+
+// GameActivity.nativeSetGeckoAsm: Settings > Cheats > Custom Codes > Gecko ASM Codes (gecko_gate.cpp).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetGeckoAsm(JNIEnv*, jclass, jboolean on)
+{
+    Gecko::SetAsmSetting(on == JNI_TRUE);
+    CustomCheats::OnGeckoAsmChanged();
 }
 
 // GameActivity.nativeSetSpeedrunMode: Settings > Speedrun > Speedrun Mode (game_tweaks.cpp).

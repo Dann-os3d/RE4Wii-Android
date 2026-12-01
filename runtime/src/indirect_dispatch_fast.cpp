@@ -321,3 +321,42 @@ uint32_t TranslatedFunctionRegistry::ResolveGeneratedIndirectIndex(uint32_t addr
     const RawDispatchRecord* record = TranslatedDispatch::FindEntry(table, address);
     return record != nullptr ? static_cast<uint32_t>(record - table->entries) : kNoGeneratedIndirectIndex;
 }
+
+bool TranslatedFunctionRegistry::FindOwningFunction(uint32_t address,
+                                                    uint32_t& outStart,
+                                                    uint32_t& outEnd) noexcept {
+    if (!lookupPublished_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const auto* table = g_publishedStaticIndirectDispatchTable.load(std::memory_order_acquire);
+    if (table == nullptr || table->entries == nullptr || table->entryCount == 0) {
+        return false;
+    }
+    const RawDispatchRecord* entries = table->entries;
+    const size_t count = table->entryCount;
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (entries[mid].address <= address) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) {
+        return false;
+    }
+    const uint32_t start = entries[lo - 1].address;
+    // Reject patches far past the last function of a region (> 64 KiB gap).
+    if (address < start || (address - start) >= 0x10000u) {
+        return false;
+    }
+    uint32_t end = start + 0x10000u;
+    if (lo < count && entries[lo].address > start && (entries[lo].address - start) < 0x100000u) {
+        end = entries[lo].address;
+    }
+    outStart = start;
+    outEnd = end;
+    return true;
+}

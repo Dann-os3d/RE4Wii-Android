@@ -167,7 +167,7 @@ final class GeckoCodes {
         final Code entry = new Code(name);
         entry.rawLines.addAll(codeLines);
         entry.noteLines.addAll(notes);
-        classify(entry, loadTextRanges(context));
+        classify(entry, loadTextRanges(context), new AppSettings(context).geckoAsmOn());
         entry.enabled = false;
         doc.codes.add(entry);
 
@@ -308,8 +308,9 @@ final class GeckoCodes {
         }
 
         final long[][] textRanges = loadTextRanges(context);
+        final boolean asmOn = new AppSettings(context).geckoAsmOn();
         for (Code code : byName.values()) {
-            classify(code, textRanges);
+            classify(code, textRanges, asmOn);
             code.enabled = code.supported && enabledNames.contains(code.name);
             doc.codes.add(code);
         }
@@ -450,7 +451,7 @@ final class GeckoCodes {
         return false;
     }
 
-    private static void classify(Code code, long[][] textRanges) {
+    private static void classify(Code code, long[][] textRanges, boolean asmOn) {
         if (code.rawLines.isEmpty()) {
             code.supported = false;
             code.reason = "empty code";
@@ -481,13 +482,48 @@ final class GeckoCodes {
             // Explicit code-patching / ASM / hook / search types.
             if (baseType == 0xC0 || baseType == 0xC2 || baseType == 0xC6
                     || op == 0xF2 || op == 0xF4 || op == 0xF6) {
-                code.supported = false;
-                code.reason = REASON_CHANGES_CODE;
-                return;
+                if (!asmOn) {
+                    code.supported = false;
+                    code.reason = REASON_CHANGES_CODE;
+                    return;
+                }
+                if (baseType == 0xC0 || baseType == 0xC2) {
+                    if (w1 == 0 || i + 1 + w1 > pairs.size()) {
+                        code.supported = false;
+                        code.reason = "invalid ASM payload length";
+                        return;
+                    }
+                    i += 1 + (int) w1;
+                    continue;
+                }
+                if (baseType == 0xC6) {
+                    i += 1;
+                    continue;
+                }
+                if (op == 0xF2 || op == 0xF4) {
+                    final int extra = (int) (w1 & 0xFFL);
+                    if (extra == 0 || i + 1 + extra > pairs.size()) {
+                        code.supported = false;
+                        code.reason = "invalid XOR patch length";
+                        return;
+                    }
+                    i += 1 + extra;
+                    continue;
+                }
+                if (op == 0xF6) {
+                    final int extra = (int) (w0 & 0xFFL);
+                    if (extra == 0 || i + 1 + extra > pairs.size()) {
+                        code.supported = false;
+                        code.reason = "invalid F6 search length";
+                        return;
+                    }
+                    i += 1 + extra;
+                    continue;
+                }
             }
 
             if (baseType == 0x00 || baseType == 0x02 || baseType == 0x04) {
-                if (!isPo && baKnown) {
+                if (!asmOn && !isPo && baKnown) {
                     final long addr = ((ba & 0xFE000000L) + (w0 & 0x01FFFFFFL)) & 0xFFFFFFFFL;
                     final long elemSize = baseType == 0x00 ? 1L : (baseType == 0x02 ? 2L : 4L);
                     final long count = baseType == 0x04 ? 1L : (((w1 >>> 16) & 0xFFFFL) + 1L);
@@ -509,7 +545,7 @@ final class GeckoCodes {
                     code.reason = "truncated string write";
                     return;
                 }
-                if (!isPo && baKnown && byteCount > 0) {
+                if (!asmOn && !isPo && baKnown && byteCount > 0) {
                     final long addr = ((ba & 0xFE000000L) + (w0 & 0x01FFFFFFL)) & 0xFFFFFFFFL;
                     if (overlapsText(addr, byteCount, textRanges)) {
                         code.supported = false;
@@ -528,7 +564,7 @@ final class GeckoCodes {
                     return;
                 }
                 final long w2 = pairs.get(i + 1)[0];
-                if (!isPo && baKnown) {
+                if (!asmOn && !isPo && baKnown) {
                     final long addr = ((ba & 0xFE000000L) + (w0 & 0x01FFFFFFL)) & 0xFFFFFFFFL;
                     final int typeNibble = (int) ((w2 >>> 28) & 0xFL);
                     final long elemSize = typeNibble == 0 ? 1L : (typeNibble == 1 ? 2L : 4L);

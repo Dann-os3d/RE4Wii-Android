@@ -361,6 +361,9 @@ final class AppSettings {
     /** Quick Slots without mods (the old pref key's 1 = On; 0 Auto / 2 Off are Off). */
     boolean quickSlotsOn() { return prefs.getInt("quick_slots", 0) == 1; }
     void setQuickSlotsOn(boolean on) { edit().putInt("quick_slots", on ? 1 : 0).commit(); }
+    /** Settings > Cheats > Custom Codes > Gecko ASM Codes (default Off; gecko_gate.cpp). */
+    boolean geckoAsmOn() { return prefs.getBoolean("gecko_asm", false); }
+    void setGeckoAsmOn(boolean on) { edit().putBoolean("gecko_asm", on).commit(); }
     /** Settings > Speedrun > Speedrun Mode: IGT / RTA timer and chapter splits; cheats off (game_tweaks.cpp). */
     boolean speedrunMode() { return prefs.getBoolean("speedrun_mode", false); }
     void setSpeedrunMode(boolean on) { edit().putBoolean("speedrun_mode", on).commit(); }

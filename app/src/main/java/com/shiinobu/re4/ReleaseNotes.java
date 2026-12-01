@@ -56,7 +56,7 @@ final class ReleaseNotes {
                     "Gamepad Buttons can set the sticks too: Move (Left Stick) and Camera (Right Stick), push the stick you want and its axes are kept (for pads whose sticks come out swapped or on the wrong axes).",
                     "Gamepad Buttons now accepts the C and Z keys some cheap pads send for A and R1 (SHANWAN / Retro-bit), so those buttons can be set.",
                     "Closing the game by swiping it from Recents on Infinix phones no longer shows \"The game closed unexpectedly\" in the launcher.",
-                    "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes (ASM codes do not work in this port); automatically turned off after a crash.",
+                    "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes, plus an optional Gecko ASM Codes switch (default Off) that runs C0/C2/C6/F2/F4/F6 and code-patching codes through a PowerPC interpreter with per-code fault isolation; automatically turned off after a crash.",
                     "Game Vibration moved to Controls > Comfort (in both Android Settings and F10).",
                     "Sensitivity sliders (Touch, Gyro, Gamepad, Keyboard, and Mouse) now go up to 6x (25%–200%, then 3x, 4x, 5x, 6x).",
                     "Cheats: the Weapons and Items group is now called Inventory.",

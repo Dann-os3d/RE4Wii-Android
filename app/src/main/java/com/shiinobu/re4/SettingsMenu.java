@@ -1492,8 +1492,14 @@ final class SettingsMenu {
     }
 
     private void showCustomCodes() {
+        toggleRow(Tr.t("Gecko ASM Codes"),
+                Tr.t("Run Gecko ASM codes (C0/C2/C6/F2/F4/F6) and code patches through a PowerPC interpreter. Default Off. Bad codes can crash the game."),
+                settings.geckoAsmOn(), on -> {
+                    settings.setGeckoAsmOn(on);
+                    show(section);
+                });
         actionRow(Tr.t("Add Custom Code"),
-                Tr.t("Paste Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Data codes only — ASM and code-patching codes do not work in this port."),
+                Tr.t("Paste Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Turn on Gecko ASM Codes above to enable C0/C2/C6/F2/F4/F6 and code-patching codes."),
                 Tr.t("Add"), this::showAddCustomCodeDialog);
         final java.util.List<GeckoCodes.Code> codes = GeckoCodes.load(activity);
         if (codes.isEmpty()) {

@@ -642,6 +642,7 @@ public static partial class TranslatedBuildShardEmitter
                 var functionSource = function.SourceText ?? File.ReadAllText(function.SourcePath);
                 functionSource = RegistrationMarkerRegex().Replace(functionSource, string.Empty);
                 functionSource = LowerStableDirectCalls(functionSource, traits);
+                functionSource = InjectGeckoFunctionEntry(functionSource, function.Address);
                 // Diagnostics only; the named file no longer exists on disk (sources live in the
                 // bundle), so only the bare file name is kept, not the emitting machine's path.
                 source.Append($"#line 1 \"{Escape(Path.GetFileName(function.SourcePath))}\"{Environment.NewLine}");
@@ -664,6 +665,22 @@ public static partial class TranslatedBuildShardEmitter
             if (shard is not null) shards.Add(shard);
         }
         return shards;
+    }
+
+    private static string InjectGeckoFunctionEntry(string source, uint address)
+    {
+        var sigIndex = source.IndexOf("extern \"C\" void ", StringComparison.Ordinal);
+        if (sigIndex < 0)
+        {
+            return source;
+        }
+        var braceIndex = source.IndexOf('{', sigIndex);
+        if (braceIndex < 0)
+        {
+            return source;
+        }
+        var insertion = $"{Environment.NewLine}    MKW_GECKO_FUNCTION_ENTRY(0x{address:X8}u, ctx);";
+        return source.Insert(braceIndex + 1, insertion);
     }
 
     private static string LowerStableDirectCalls(

@@ -14,6 +14,7 @@
 #include "cheats.h"
 #include "custom_cheats.h"
 #include "game_tweaks.h"
+#include "gecko/gecko_gate.h"
 #include "music_attenuation.h"
 #include "runtime_config.h"
 #include "display_settings.h"
@@ -2026,7 +2027,7 @@ struct GameOptionDefault {
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
-    {"remake_features", 0},   {"quick_slots", 0},
+    {"remake_features", 0},   {"quick_slots", 0},         {"gecko_asm", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
@@ -2134,6 +2135,10 @@ void ApplyGameOptions(std::string_view changed = {}) {
     }
     if (want("quick_slots")) {
         Remake::SetQuickSlotsSetting(OptB("quick_slots"));
+    }
+    if (want("gecko_asm")) {
+        Gecko::SetAsmSetting(OptB("gecko_asm"));
+        CustomCheats::OnGeckoAsmChanged();
     }
     if (want("speedrun")) {
         GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
@@ -3049,13 +3054,8 @@ bool ModalOpen() {
 
 void CustomCodesRows() {
     Group("Custom Gecko Codes");
-    ImGui::PushStyleColor(ImGuiCol_Text, Color(kSecondary));
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextUnformatted(
-        "Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Data codes only; ASM and code-patching codes do not work in this port.");
-    ImGui::PopTextWrapPos();
-    ImGui::PopStyleColor();
-    ImGui::Spacing();
+    OptSwitch("Gecko ASM Codes", "gecko_asm",
+              "Run Gecko ASM codes (C0/C2/C6/F2/F4/F6) and code patches through a PowerPC interpreter. Default Off. Bad codes can crash the game.");
     {
         const float width = RowBegin("Add Custom Code");
         ButtonColors(true);
@@ -3067,7 +3067,7 @@ void CustomCodesRows() {
             g_customAddOpen = true;
         }
         ImGui::PopStyleColor(3);
-        RowEnd("Paste Dolphin Gecko code lines (8-hex 8-hex). Codes that patch game code (C0/C2/C6/F2/F4/F6 or writes into main.dol / REL code) cannot run here.");
+        RowEnd("Paste Dolphin Gecko code lines (8-hex 8-hex). Turn on Gecko ASM Codes above to enable C0/C2/C6/F2/F4/F6 and code-patching codes.");
     }
 
     const std::vector<CustomCheats::CodeInfo> codes = CustomCheats::ListCodes();

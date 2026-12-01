@@ -1,5 +1,6 @@
 #include "custom_cheats.h"
 
+#include "gecko/gecko_gate.h"
 #include "memory.h"
 #include "netplay_session.h"
 #include "runtime_config.h"
@@ -45,14 +46,18 @@ struct AddrRange {
 };
 
 constexpr const char* kReasonChangesCode = "changes game code (not supported in this port)";
+constexpr const char* kReasonInterpFault = "interpreter fault (disabled)";
 
 std::mutex g_mutex;
 std::vector<CodeEntry> g_codes;
 std::vector<std::string> g_otherSections;  // non-[Gecko]/[Gecko_Enabled] lines preserved verbatim
 std::vector<AddrRange> g_mainDolText;
 std::unordered_map<uint32_t, std::vector<AddrRange>> g_relText;
+std::unordered_map<uint64_t, uint32_t> g_f6SearchCache;
 bool g_mainDolLoaded = false;
 bool g_loadedOnce = false;
+bool g_lastAsmOn = false;
+bool g_faultCbRegistered = false;
 bool g_hasMtime = false;
 std::filesystem::file_time_type g_lastMtime{};
 std::chrono::steady_clock::time_point g_lastStatCheck{};
@@ -206,7 +211,7 @@ void ClassifyCodeLocked(CodeEntry& entry) {
     }
     if (entry.runtimeBlocked) {
         entry.supported = false;
-        entry.reason = kReasonChangesCode;
+        entry.reason = Gecko::IsCodeFaulted(entry.name) ? kReasonInterpFault : kReasonChangesCode;
         return;
     }
     if (entry.lines.empty()) {
@@ -215,6 +220,7 @@ void ClassifyCodeLocked(CodeEntry& entry) {
         return;
     }
     TryLoadMainDolHeaderFromDiskLocked();
+    const bool asmOn = Gecko::AsmOn();
 
     bool baKnown = true;
     uint32_t ba = 0x80000000u;
@@ -228,11 +234,47 @@ void ClassifyCodeLocked(CodeEntry& entry) {
         const uint8_t ctEven = static_cast<uint8_t>(ct & 0xFEu);
 
         // ASM / hook / branch / checksum / search code types.
-        if (ctEven == 0xC0u || ctEven == 0xC2u || ctEven == 0xC6u ||
+        if (ctEven == 0xC0u || ctEven == 0xC2u || ctEven == 0xD2u ||
+            ctEven == 0xC6u || ctEven == 0xD6u ||
             ctEven == 0xF2u || ctEven == 0xF4u || ctEven == 0xF6u) {
-            entry.supported = false;
-            entry.reason = kReasonChangesCode;
-            return;
+            if (!asmOn) {
+                entry.supported = false;
+                entry.reason = kReasonChangesCode;
+                return;
+            }
+            if (ctEven == 0xC0u || ctEven == 0xC2u || ctEven == 0xD2u) {
+                if (w1 == 0u || i + w1 >= entry.lines.size()) {
+                    entry.supported = false;
+                    entry.reason = "invalid ASM payload length";
+                    return;
+                }
+                i += w1;
+                continue;
+            }
+            if (ctEven == 0xC6u || ctEven == 0xD6u) {
+                continue;
+            }
+            if (ctEven == 0xF2u || ctEven == 0xF4u) {
+                const uint32_t extra = w1 & 0xFFu;
+                if (extra == 0u || i + extra >= entry.lines.size()) {
+                    entry.supported = false;
+                    entry.reason = "invalid XOR patch length";
+                    return;
+                }
+                i += extra;
+                continue;
+            }
+            if (ctEven == 0xF6u) {
+                const uint32_t extra = w0 & 0xFFu;
+                if (extra == 0u || i + extra >= entry.lines.size()) {
+                    entry.supported = false;
+                    entry.reason = "invalid F6 search length";
+                    return;
+                }
+                poKnown = false;
+                i += extra;
+                continue;
+            }
         }
 
         const uint8_t top3 = static_cast<uint8_t>((w0 >> 29) & 0x7u);
@@ -288,19 +330,21 @@ void ClassifyCodeLocked(CodeEntry& entry) {
                 writeLen = span > 0x01000000ull ? 0x01000000u : static_cast<uint32_t>(span);
                 ++i;
             }
-            if (!usePo && baKnown) {
-                const uint32_t target = (ba & 0xFE000000u) + offset;
-                if (IntersectsCodeRangeLocked(target, writeLen)) {
-                    entry.supported = false;
-                    entry.reason = kReasonChangesCode;
-                    return;
-                }
-            } else if (usePo && poKnown) {
-                const uint32_t target = po + offset;
-                if (IntersectsCodeRangeLocked(target, writeLen)) {
-                    entry.supported = false;
-                    entry.reason = kReasonChangesCode;
-                    return;
+            if (!asmOn) {
+                if (!usePo && baKnown) {
+                    const uint32_t target = (ba & 0xFE000000u) + offset;
+                    if (IntersectsCodeRangeLocked(target, writeLen)) {
+                        entry.supported = false;
+                        entry.reason = kReasonChangesCode;
+                        return;
+                    }
+                } else if (usePo && poKnown) {
+                    const uint32_t target = po + offset;
+                    if (IntersectsCodeRangeLocked(target, writeLen)) {
+                        entry.supported = false;
+                        entry.reason = kReasonChangesCode;
+                        return;
+                    }
                 }
             }
             continue;
@@ -543,6 +587,9 @@ bool SaveIniLocked() {
 bool SafeWrite8Locked(CodeEntry& code, uint32_t addr, uint8_t val) {
     if (!ValidGuestDataAddress(addr, 1)) return true;
     if (IntersectsCodeRangeLocked(addr, 1)) {
+        if (Gecko::AsmOn()) {
+            return Gecko::PatchTextBytes(code.name, addr, &val, 1u);
+        }
         code.runtimeBlocked = true;
         code.supported = false;
         code.reason = kReasonChangesCode;
@@ -556,6 +603,13 @@ bool SafeWrite8Locked(CodeEntry& code, uint32_t addr, uint8_t val) {
 bool SafeWrite16Locked(CodeEntry& code, uint32_t addr, uint16_t val) {
     if (!ValidGuestDataAddress(addr, 2)) return true;
     if (IntersectsCodeRangeLocked(addr, 2)) {
+        if (Gecko::AsmOn()) {
+            const uint8_t bytes[2] = {
+                static_cast<uint8_t>((val >> 8) & 0xFFu),
+                static_cast<uint8_t>(val & 0xFFu),
+            };
+            return Gecko::PatchTextBytes(code.name, addr, bytes, 2u);
+        }
         code.runtimeBlocked = true;
         code.supported = false;
         code.reason = kReasonChangesCode;
@@ -569,6 +623,15 @@ bool SafeWrite16Locked(CodeEntry& code, uint32_t addr, uint16_t val) {
 bool SafeWrite32Locked(CodeEntry& code, uint32_t addr, uint32_t val) {
     if (!ValidGuestDataAddress(addr, 4)) return true;
     if (IntersectsCodeRangeLocked(addr, 4)) {
+        if (Gecko::AsmOn()) {
+            const uint8_t bytes[4] = {
+                static_cast<uint8_t>((val >> 24) & 0xFFu),
+                static_cast<uint8_t>((val >> 16) & 0xFFu),
+                static_cast<uint8_t>((val >> 8) & 0xFFu),
+                static_cast<uint8_t>(val & 0xFFu),
+            };
+            return Gecko::PatchTextBytes(code.name, addr, bytes, 4u);
+        }
         code.runtimeBlocked = true;
         code.supported = false;
         code.reason = kReasonChangesCode;
@@ -669,6 +732,139 @@ void ExecuteCodeLocked(CodeEntry& code) {
             const uint32_t lo = (w1 >> 16) << 16;
             const uint32_t hi = (w1 & 0xFFFFu) << 16;
             ifStack.push_back(reg >= lo && reg < hi);
+            continue;
+        }
+
+        // Gecko ASM / hook / XOR patch / search code types (only active when Gecko::AsmOn()).
+        if (ctEven == 0xC0u) {
+            const uint32_t extra = w1;
+            if (!executing() || !Gecko::AsmOn()) {
+                i += extra;
+                continue;
+            }
+            std::vector<uint32_t> insns;
+            insns.reserve(extra * 2u);
+            for (uint32_t e = 0; e < extra; ++e) {
+                insns.push_back(code.lines[i + 1u + e].w0);
+                insns.push_back(code.lines[i + 1u + e].w1);
+            }
+            i += extra;
+            if (!Gecko::RunC0(code.name, insns)) {
+                code.runtimeBlocked = true;
+                code.supported = false;
+                code.reason = kReasonInterpFault;
+                return;
+            }
+            continue;
+        }
+        if (ctEven == 0xC2u || ctEven == 0xD2u) {
+            const uint32_t extra = w1;
+            if (!executing() || !Gecko::AsmOn()) {
+                i += extra;
+                continue;
+            }
+            const uint32_t offset = w0 & 0x01FFFFFCu;
+            const uint32_t addr = (ctEven == 0xD2u) ? (po + offset) : ((ba & 0xFE000000u) + offset);
+            std::vector<uint32_t> insns;
+            insns.reserve(extra * 2u);
+            for (uint32_t e = 0; e < extra; ++e) {
+                insns.push_back(code.lines[i + 1u + e].w0);
+                insns.push_back(code.lines[i + 1u + e].w1);
+            }
+            i += extra;
+            Gecko::InstallC2(code.name, addr, insns);
+            continue;
+        }
+        if (ctEven == 0xC6u || ctEven == 0xD6u) {
+            if (!executing() || !Gecko::AsmOn()) continue;
+            const uint32_t offset = w0 & 0x01FFFFFCu;
+            const uint32_t addr = (ctEven == 0xD6u) ? (po + offset) : ((ba & 0xFE000000u) + offset);
+            Gecko::InstallC6(code.name, addr, w1);
+            continue;
+        }
+        if (ctEven == 0xF2u || ctEven == 0xF4u) {
+            const uint32_t extra = w1 & 0xFFu;
+            if (!executing() || !Gecko::AsmOn()) {
+                i += extra;
+                continue;
+            }
+            const uint32_t offset = w0 & 0x01FFFFFEu;
+            const uint32_t addr = (ctEven == 0xF4u) ? (po + offset) : ((ba & 0xFE000000u) + offset);
+            const int8_t halfCount = static_cast<int8_t>((w1 >> 24) & 0xFFu);
+            const uint16_t expectedXor = static_cast<uint16_t>((w1 >> 8) & 0xFFFFu);
+            uint16_t calcXor = 0u;
+            bool readOk = true;
+            const int countAbs = halfCount < 0 ? -static_cast<int>(halfCount) : static_cast<int>(halfCount);
+            const uint32_t startAddr = halfCount < 0 ? (addr - static_cast<uint32_t>(countAbs * 2)) : addr;
+            for (int k = 0; k < countAbs; ++k) {
+                uint16_t hw = 0;
+                if (!Memory::TryRead16(startAddr + static_cast<uint32_t>(k * 2), hw)) {
+                    readOk = false;
+                    break;
+                }
+                calcXor ^= hw;
+            }
+            if (readOk && (halfCount == 0 || calcXor == expectedXor)) {
+                for (uint32_t e = 0; e < extra; ++e) {
+                    const CodeLine& pl = code.lines[i + 1u + e];
+                    if (!SafeWrite32Locked(code, addr + e * 8u, pl.w0)) return;
+                    if (!SafeWrite32Locked(code, addr + e * 8u + 4u, pl.w1)) return;
+                }
+            }
+            i += extra;
+            continue;
+        }
+        if (ctEven == 0xF6u) {
+            const uint32_t extra = w0 & 0xFFu;
+            if (!executing() || !Gecko::AsmOn()) {
+                ifStack.push_back(false);
+                i += extra;
+                continue;
+            }
+            std::vector<uint32_t> pattern;
+            pattern.reserve(extra * 2u);
+            for (uint32_t e = 0; e < extra; ++e) {
+                pattern.push_back(code.lines[i + 1u + e].w0);
+                pattern.push_back(code.lines[i + 1u + e].w1);
+            }
+            const uint32_t rangeStart = (w1 >> 16) << 16;
+            uint32_t rangeEnd = (w1 & 0xFFFFu) << 16;
+            if (rangeEnd <= rangeStart) {
+                rangeEnd = (rangeStart >= 0x90000000u) ? 0x98000000u : 0x81800000u;
+            }
+            const uint64_t cacheKey = (static_cast<uint64_t>(std::hash<std::string>{}(code.name)) << 16) ^ i;
+            const auto matchesAt = [&](uint32_t candidate) -> bool {
+                for (size_t k = 0; k < pattern.size(); ++k) {
+                    uint32_t v = 0;
+                    if (!Memory::TryRead32(candidate + static_cast<uint32_t>(k * 4u), v) || v != pattern[k]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            bool found = false;
+            auto cit = g_f6SearchCache.find(cacheKey);
+            if (cit != g_f6SearchCache.end() && matchesAt(cit->second)) {
+                po = cit->second;
+                found = true;
+            } else {
+                const uint32_t patBytes = static_cast<uint32_t>(pattern.size() * 4u);
+                for (uint32_t cur = rangeStart; cur + patBytes <= rangeEnd; cur += 4u) {
+                    uint32_t first = 0;
+                    if (!Memory::TryRead32(cur, first)) {
+                        cur = (cur & ~0xFFFu) + 0x1000u - 4u;
+                        continue;
+                    }
+                    if (first == pattern[0] && matchesAt(cur)) {
+                        po = cur;
+                        g_f6SearchCache[cacheKey] = cur;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            ifStack.push_back(found);
+            i += extra;
             continue;
         }
 
@@ -847,14 +1043,36 @@ void RequestReload() noexcept {
     g_reloadRequested.store(true, std::memory_order_release);
 }
 
+void OnGeckoAsmChanged() noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const bool asmOn = Gecko::AsmOn();
+    g_lastAsmOn = asmOn;
+    if (!asmOn) {
+        Gecko::RestoreAllPatches();
+        g_f6SearchCache.clear();
+    }
+    if (g_loadedOnce && !g_codes.empty()) {
+        for (auto& c : g_codes) {
+            if (!Gecko::IsCodeFaulted(c.name)) {
+                c.runtimeBlocked = false;
+            }
+        }
+        ReclassifyAllLocked(/*logResults=*/true);
+    }
+}
+
 void Apply(bool allowed) noexcept {
     if (!allowed || NetplaySession::Active() || !g_buildCheatsEnabled.load(std::memory_order_acquire)) {
+        Gecko::BeginFrame(false);
         return;
     }
-    // Fast path: when no codes are enabled and no reload/1-second stat check is due, skip locking.
+    const bool asmOn = Gecko::AsmOn();
+    // Fast path: when no codes are enabled, ASM state did not change, and no reload/1-second stat check is due, skip locking.
     static auto s_lastFastCheck = std::chrono::steady_clock::time_point{};
     if (!g_hasActiveCodes.load(std::memory_order_acquire) &&
-        !g_reloadRequested.load(std::memory_order_acquire)) {
+        !g_reloadRequested.load(std::memory_order_acquire) &&
+        asmOn == g_lastAsmOn &&
+        !Gecko::HasPatchedFunctions()) {
         const auto now = std::chrono::steady_clock::now();
         if (s_lastFastCheck != std::chrono::steady_clock::time_point{} &&
             now - s_lastFastCheck < std::chrono::seconds(1)) {
@@ -865,17 +1083,46 @@ void Apply(bool allowed) noexcept {
 
     std::lock_guard<std::mutex> lock(g_mutex);
     MaybeReloadLocked();
+    if (asmOn != g_lastAsmOn) {
+        g_lastAsmOn = asmOn;
+        if (!asmOn) {
+            Gecko::RestoreAllPatches();
+            g_f6SearchCache.clear();
+        }
+        for (auto& c : g_codes) {
+            if (!Gecko::IsCodeFaulted(c.name)) {
+                c.runtimeBlocked = false;
+            }
+        }
+        ReclassifyAllLocked(/*logResults=*/true);
+    }
+    Gecko::BeginFrame(asmOn);
     if (!g_hasActiveCodes.load(std::memory_order_relaxed)) {
+        Gecko::EndFrame();
         return;
     }
     bool anyBlocked = false;
     for (auto& code : g_codes) {
         if (!code.enabled || !code.supported) continue;
+        if (asmOn && Gecko::IsCodeFaulted(code.name)) {
+            code.enabled = false;
+            code.runtimeBlocked = true;
+            code.supported = false;
+            code.reason = kReasonInterpFault;
+            anyBlocked = true;
+            continue;
+        }
         g_codesRanThisSession.store(true, std::memory_order_release);
         ExecuteCodeLocked(code);
-        if (code.runtimeBlocked) anyBlocked = true;
+        if (code.runtimeBlocked) {
+            if (Gecko::IsCodeFaulted(code.name)) {
+                code.enabled = false;
+            }
+            anyBlocked = true;
+        }
     }
     if (anyBlocked) UpdateActiveFlagLocked();
+    Gecko::EndFrame();
 }
 
 std::vector<CodeInfo> ListCodes() {
@@ -907,7 +1154,11 @@ bool SetEnabled(const std::string& name, bool enabled) {
     MaybeReloadLocked();
     for (auto& c : g_codes) {
         if (c.name == name) {
-            if (enabled && !c.supported) return false;
+            if (enabled) {
+                if (!c.supported) return false;
+                Gecko::ClearCodeFault(c.name);
+                c.runtimeBlocked = false;
+            }
             c.enabled = enabled;
             if (enabled) g_disabledAfterCrash.store(false, std::memory_order_release);
             UpdateActiveFlagLocked();

@@ -211,7 +211,8 @@ This project is built on WiiCompiled. It came here through our Sengoku Basara 2 
 - **[Dawn](https://dawn.googlesource.com/dawn)**: Google's WebGPU implementation, used by aurora for Vulkan and Direct3D.
 - **[CubeEvil4-Android](https://github.com/Andiweli/CubeEvil4-Android)** by Andiweli (EvilCube): methods and ideas this port follows: the minimap above all, and Play As, the 60 FPS frame blending and the controls. Parts of our controls code are adapted from it (GPL-3.0-or-later; each file says which); the rest is written separately.
 - **[adonis-singh/re4](https://github.com/adonis-singh/re4)** (GameCube decompilation) and **emoose/re4-research**: function and structure names, used as reference only. No code was copied.
-- **Dolphin Emulator** wiki: notes on how the game uses the GPU.
+- **Dolphin Emulator** (GPL-2.0-or-later): PowerPC interpreter (adapted for Gecko ASM codes) and wiki notes on how the game uses the GPU.
+- **[ModernGekko](https://github.com/ExpansionPak/ModernGekko-Template)** / **[RecompCore](https://github.com/aharonahdoot/RecompCore)** (GPL-3.0-or-later / GPL-2.0-or-later): fallback-interpreter design reference and vendored Dolphin PowerPC interpreter source.
 - The testers, whose logs, videos and shader caches made 1.0, 1.1 and 1.2 what they are.
 
 Full third-party license details: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

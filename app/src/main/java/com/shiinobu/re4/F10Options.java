@@ -139,6 +139,8 @@ final class F10Options {
                 (s, v) -> { if (BuildConfig.CHEATS) s.setCheatOneShotKills(asBool(v)); });
         add("cheat_steady_aim", s -> s.cheatSteadyAim() ? 1 : 0,
                 (s, v) -> { if (BuildConfig.CHEATS) s.setCheatSteadyAim(asBool(v)); });
+        add("gecko_asm", s -> s.geckoAsmOn() ? 1 : 0,
+                (s, v) -> { if (BuildConfig.CHEATS) s.setGeckoAsmOn(asBool(v)); });
     }
 
     /** Encodes all app-owned options as "k=v|k=v" for nativeSetAppOptions. */

@@ -39,6 +39,9 @@ bool BuildCheatsEnabled() noexcept;
 // Request an immediate reload from disk (e.g. after Java edits RB4E08.ini).
 void RequestReload() noexcept;
 
+// Called when Gecko::AsmOn() changes so codes are reclassified and patches synced.
+void OnGeckoAsmChanged() noexcept;
+
 // Called once per retrace from Cheats::Apply() on the guest thread.
 // `allowed` is false when Speedrun Mode or Netplay disables cheats.
 void Apply(bool allowed) noexcept;
