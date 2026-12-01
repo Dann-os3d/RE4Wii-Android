@@ -1688,6 +1688,12 @@ final class SettingsMenu {
                         settings.setTouchShow(which == 1 ? 1 : 0);
                     }
                 });
+        choiceRow(Tr.t("Button Style"), Tr.t("Modern: clean monochrome icons. Classic: colored Wii letters. "
+                        + "Item Liquid: glossy black liquid gamepad style with controller X/A/B/Y & analog sticks, "
+                        + "curved ergonomic L/R triggers, and thin rounded rectangle utility buttons."),
+                new String[] {Tr.t("Modern"), Tr.t("Classic"), Tr.t("Item Liquid")},
+                settings.touchStyle(), settings.touchControls(),
+                which -> settings.setTouchStyle(which));
         final int cameraByTouch = !settings.touchCamera() ? 0 : (settings.swipeCamera() ? 1 : 2);
         choiceRow(Tr.t("Camera by Touch"),
                 Tr.t("Drag on the empty right side of the screen to move the camera (hides the right touch stick). "
