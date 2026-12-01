@@ -1040,34 +1040,33 @@ invalid XOR patch length	panjang patch XOR tidak valid
 invalid F6 search length	panjang pencarian F6 tidak valid
 Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes, plus an optional Gecko ASM Codes switch (default Off) that runs C0/C2/C6/F2/F4/F6 and code-patching codes through a PowerPC interpreter with per-code fault isolation; automatically turned off after a crash.	Kode Kustom (Pengaturan > Cheat > Kode Kustom dan F10): tempel kode data Gecko Dolphin Anda sendiri, ditambah sakelar opsional Kode ASM Gecko (bawaan Mati) yang menjalankan C0/C2/C6/F2/F4/F6 dan patch kode melalui interpreter PowerPC dengan isolasi kesalahan per kode; otomatis dimatikan setelah crash.
 
-Macro Buttons	Tombol Makro
-Player-made on-screen buttons that combine Classic Controller inputs in game-frame steps (for example aim + fire or knife x3). Off by default. Disabled in Netplay and Speedrun Mode.	Tombol layar buatan pemain yang menggabungkan input Classic Controller dalam langkah frame game (misalnya bidik + tembak atau pisau x3). Mati secara bawaan. Dinonaktifkan di Netplay dan Mode Speedrun.
+Your own on-screen buttons that press several game buttons for you, in order (for example aim + fire, or three knife slashes). Off by default. Not available in Netplay and Speedrun Mode.	Tombol buatanmu sendiri yang menekan beberapa tombol game secara berurutan (misalnya bidik + tembak, atau tebas pisau tiga kali). Mati secara bawaan. Tidak tersedia di Netplay dan Mode Speedrun.
 Edit Macros	Ubah Makro
 Edit	Ubah
-No macros yet. Create up to 12 custom buttons.	Belum ada makro. Buat hingga 12 tombol kustom.
+No macros yet (up to 12).	Belum ada makro (maks. 12).
 macros	makro
-Create on-screen buttons that run Classic Controller steps in game frames. Place them with Edit Layout.	Buat tombol layar yang menjalankan langkah Classic Controller dalam frame game. Atur posisinya di Ubah Tata Letak.
-No macros yet. Tap Add Macro to create one or pick a preset.	Belum ada makro. Ketuk Tambah Makro untuk membuat baru atau pilih preset.
+Make your own buttons that press game buttons for you, one after another. Move them on screen with Layout.	Buat tombol sendiri yang menekan tombol game untukmu, satu per satu. Atur letaknya di layar lewat Tata Letak.
+No macros yet. Tap Add Macro to make one.	Belum ada makro. Ketuk Tambah Makro untuk membuat.
 steps	langkah
 Add Macro	Tambah Makro
-Record Touch (10 s)	Rekam Sentuh (10 dtk)
-Start blank or pick a ready-made combo to customise.	Mulai kosong atau pilih kombo siap pakai untuk diubah.
-Blank Macro	Makro Kosong
+Record My Touches (10 s)	Rekam Sentuhanku (10 dtk)
+Start empty, or pick a ready-made one and change it as you like.	Mulai dari kosong, atau pilih yang sudah jadi lalu ubah sesukamu.
+Empty Macro	Makro Kosong
 Aim + Fire	Bidik + Tembak
 Knife x3	Pisau x3
 Turn 180 + Run	Putar 180 + Lari
 Reload + Aim	Isi Ulang + Bidik
 Macro	Makro
-Recording touch input for up to 10 s...	Merekam input sentuh hingga 10 dtk...
-No touch input recorded.	Tidak ada input sentuh yang terekam.
+Recording: press the on-screen buttons now (up to 10 s)...	Merekam: tekan tombol di layar sekarang (maks. 10 dtk)...
+Nothing was recorded.	Tidak ada yang terekam.
 Recorded	Rekaman
 Macro name	Nama makro
-Button Label (max 6)	Label Tombol (maks 6)
-Trigger Mode	Mode Pemicu
+Text on the Button (up to 6 letters)	Tulisan di Tombol (maks. 6 huruf)
+When You Touch It	Saat Tombol Disentuh
 Press	Tekan
 Hold	Tahan
-Toggle	Sakelar
-Button Icon	Ikon Tombol
+On / Off	Nyala / Mati
+Picture on the Button	Gambar di Tombol
 Label	Label
 Fire	Tembak
 Aim	Bidik
@@ -1076,16 +1075,27 @@ Run	Lari
 Case	Koper
 Map	Peta
 Options	Opsi
-Steps	Langkah
-Press plays once, Hold repeats while held, Toggle starts and stops.	Tekan menjalankan sekali, Tahan mengulang selama ditahan, Sakelar menyalakan dan mematikan.
+Steps, in Order	Langkah, Berurutan
+Once: runs one time per tap. Repeat While Held: keeps going while your finger is on it. On / Off: first tap starts it, next tap stops it.	Sekali: jalan satu kali tiap disentuh. Ulang Selama Ditahan: terus berulang selama jarimu menempel. Nyala / Mati: sentuh pertama mulai, sentuh berikutnya berhenti.
 Add Step	Tambah Langkah
 Delete Macro	Hapus Makro
-Buttons (multi-select)	Tombol (pilih banyak)
-App Action	Aksi Aplikasi
-Cycle Laser Color	Ganti Warna Laser
+Buttons to Press (pick one or more)	Tombol yang Ditekan (boleh lebih dari satu)
+Extra	Tambahan
+Change Laser Color	Ganti Warna Laser
 Laser	Laser
-Wait	Tunggu
-Hold Frames (game frames)	Frame Tahan (frame game)
-Gap Frames (release after)	Frame Jeda (lepas setelahnya)
+Nothing (wait)	Tidak ada (tunggu)
+Press For (30 = 1 second)	Lama Ditekan (30 = 1 detik)
+Then Let Go For (30 = 1 second)	Lalu Lepas Selama (30 = 1 detik)
 Step	Langkah
-Macro Buttons (Settings > Controls > Macro Buttons, off by default): create up to 12 custom on-screen buttons with up to 32 game-frame steps (Classic buttons, 8-way sticks, hold/gap frames, Press/Hold/Toggle, optional 10 s touch recording) and place them with Edit Layout. Disabled in Netplay and Speedrun Mode.	Tombol Makro (Pengaturan > Kontrol > Tombol Makro, mati secara bawaan): buat hingga 12 tombol layar kustom dengan hingga 32 langkah frame game (tombol Classic, stik 8 arah, frame tahan/jeda, Tekan/Tahan/Sakelar, opsional rekam sentuh 10 dtk) dan atur posisinya lewat Ubah Tata Letak. Dinonaktifkan di Netplay dan Mode Speedrun.
+Macro (Settings > Controls > Macro, off by default): make up to 12 of your own on-screen buttons that press game buttons for you in order (for example aim + fire, or three knife slashes). Pick how long each press lasts, record your own touches for up to 10 s, and place them with Layout. Not available in Netplay and Speedrun Mode.	Makro (Pengaturan > Kontrol > Makro, mati secara bawaan): buat hingga 12 tombol layar sendiri yang menekan tombol game untukmu secara berurutan (misalnya bidik + tembak, atau tebas pisau tiga kali). Atur lama tiap tekanan, rekam sentuhanmu sendiri hingga 10 dtk, dan atur letaknya lewat Tata Letak. Tidak tersedia di Netplay dan Mode Speedrun.
+Starts with one A press.	Berisi satu tekan A.
+Aim, wait for the sight, fire once.	Bidik, tunggu bidikan siap, tembak sekali.
+Ready the knife and slash three times.	Siapkan pisau dan tebas tiga kali.
+Quick turn, then run forward.	Balik badan cepat, lalu lari ke depan.
+Reload, then keep aiming.	Isi ulang, lalu tetap membidik.
+Once	Sekali
+Repeat While Held	Ulang Selama Ditahan
+L knife · R aim · A fire / action · B run · X partner · Y case · ZL / ZR map	L pisau · R bidik · A tembak / aksi · B lari · X partner · Y koper · ZL / ZR peta
+None	Tidak ada
+Move	Gerak
+let go	lepas

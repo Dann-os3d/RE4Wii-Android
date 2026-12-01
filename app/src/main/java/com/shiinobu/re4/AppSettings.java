@@ -863,7 +863,7 @@ final class AppSettings {
     boolean dynamicResolution() { return prefs.getBoolean("dynamic_resolution", false); }
     void setDynamicResolution(boolean on) { edit().putBoolean("dynamic_resolution", on).commit(); }
 
-    /** Macro Buttons gate (Settings > Controls > Macro Buttons, default Off). */
+    /** Macro gate (Settings > Controls > Macro, default Off). */
     boolean macroButtons() { return prefs.getBoolean("macro_buttons", false); }
     void setMacroButtons(boolean on) { edit().putBoolean("macro_buttons", on).commit(); }
     /** Serialized JSON of up to 12 player macros (MacroStore). */

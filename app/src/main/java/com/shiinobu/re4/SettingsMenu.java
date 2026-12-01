@@ -1813,9 +1813,9 @@ final class SettingsMenu {
                 new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller"), Tr.t("Off")},
                 settings.gameVibration(), true, which -> settings.setGameVibration(which));
 
-        group(Tr.t("Macro Buttons"));
-        toggleRow(Tr.t("Macro Buttons"),
-                Tr.t("Player-made on-screen buttons that combine Classic Controller inputs in game-frame steps (for example aim + fire or knife x3). Off by default. Disabled in Netplay and Speedrun Mode."),
+        group(Tr.t("Macro"));
+        toggleRow(Tr.t("Macro"),
+                Tr.t("Your own on-screen buttons that press several game buttons for you, in order (for example aim + fire, or three knife slashes). Off by default. Not available in Netplay and Speedrun Mode."),
                 settings.macroButtons(), true, on -> {
                     settings.setMacroButtons(on);
                     changed();

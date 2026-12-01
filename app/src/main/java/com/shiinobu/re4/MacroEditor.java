@@ -16,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Settings > Controls > Macro Buttons editor: create/rename/delete up to 12 macros, edit up to 32
+ * Settings > Controls > Macro editor: create/rename/delete up to 12 macros, edit up to 32
  * game-frame steps (multi-select Classic buttons, 8-way sticks + strength, hold/gap frames, trigger
  * mode), and optionally record live touch input for up to 10 seconds.
  */
@@ -47,7 +47,7 @@ final class MacroEditor {
 
     static String summary(AppSettings settings) {
         final List<MacroStore.MacroDef> list = MacroStore.parse(settings.macroJson());
-        if (list.isEmpty()) return Tr.t("No macros yet. Create up to 12 custom buttons.");
+        if (list.isEmpty()) return Tr.t("No macros yet (up to 12).");
         return list.size() + " / " + MacroStore.MAX_MACROS + " " + Tr.t("macros");
     }
 
@@ -58,11 +58,11 @@ final class MacroEditor {
 
     void show() {
         final List<MacroStore.MacroDef> list = MacroStore.parse(settings.macroJson());
-        final Sheet sheet = new Sheet(activity, Tr.t("Macro Buttons"),
-                Tr.t("Create on-screen buttons that run Classic Controller steps in game frames. Place them with Edit Layout."))
+        final Sheet sheet = new Sheet(activity, Tr.t("Macro"),
+                Tr.t("Make your own buttons that press game buttons for you, one after another. Move them on screen with Layout."))
                 .pinActions();
         if (list.isEmpty()) {
-            sheet.note(Tr.t("No macros yet. Tap Add Macro to create one or pick a preset."));
+            sheet.note(Tr.t("No macros yet. Tap Add Macro to make one."));
         } else {
             for (int i = 0; i < list.size(); ++i) {
                 final int idx = i;
@@ -75,7 +75,7 @@ final class MacroEditor {
         if (list.size() < MacroStore.MAX_MACROS) {
             sheet.action(Tr.t("Add Macro"), null, true, false, () -> showAddChoices(list));
             if (recorderHost != null) {
-                sheet.action(Tr.t("Record Touch (10 s)"), null, false, false, () -> beginRecord(list));
+                sheet.action(Tr.t("Record My Touches (10 s)"), null, false, false, () -> beginRecord(list));
             }
         }
         sheet.action(Tr.t("Done"), null, false, false, null);
@@ -86,15 +86,21 @@ final class MacroEditor {
         final int id = MacroStore.nextFreeId(list);
         if (id < 0) return;
         final Sheet sheet = new Sheet(activity, Tr.t("Add Macro"),
-                Tr.t("Start blank or pick a ready-made combo to customise."));
+                Tr.t("Start empty, or pick a ready-made one and change it as you like."));
         final int[] kinds = {0, 1, 2, 3, 4};
         final String[] names = {
-            Tr.t("Blank Macro"), Tr.t("Aim + Fire"), Tr.t("Knife x3"),
+            Tr.t("Empty Macro"), Tr.t("Aim + Fire"), Tr.t("Knife x3"),
             Tr.t("Turn 180 + Run"), Tr.t("Reload + Aim")
+        };
+        // A line under each makes it a full-width row: five short buttons in one bar ran off the dialog.
+        final String[] abouts = {
+            Tr.t("Starts with one A press."), Tr.t("Aim, wait for the sight, fire once."),
+            Tr.t("Ready the knife and slash three times."), Tr.t("Quick turn, then run forward."),
+            Tr.t("Reload, then keep aiming.")
         };
         for (int i = 0; i < kinds.length; ++i) {
             final int kind = kinds[i];
-            sheet.action(names[i], null, i == 0, false, () -> {
+            sheet.action(names[i], abouts[i], i == 0, false, () -> {
                 final MacroStore.MacroDef m = MacroStore.preset(kind, id);
                 list.add(m);
                 save(list);
@@ -108,10 +114,10 @@ final class MacroEditor {
     private void beginRecord(List<MacroStore.MacroDef> list) {
         final int id = MacroStore.nextFreeId(list);
         if (id < 0 || recorderHost == null) return;
-        Toast.makeText(activity, Tr.t("Recording touch input for up to 10 s..."), Toast.LENGTH_SHORT).show();
+        Toast.makeText(activity, Tr.t("Recording: press the on-screen buttons now (up to 10 s)..."), Toast.LENGTH_SHORT).show();
         recorderHost.startMacroRecord(steps -> {
             if (steps == null || steps.isEmpty()) {
-                Toast.makeText(activity, Tr.t("No touch input recorded."), Toast.LENGTH_SHORT).show();
+                Toast.makeText(activity, Tr.t("Nothing was recorded."), Toast.LENGTH_SHORT).show();
                 show();
                 return;
             }
@@ -141,7 +147,7 @@ final class MacroEditor {
 
         form.addView(Ui.caption(activity, Tr.t("Name")), Ui.matchWidth(dp(4)));
         form.addView(nameInput, Ui.matchWidth(dp(2)));
-        form.addView(Ui.caption(activity, Tr.t("Button Label (max 6)")), Ui.matchWidth(dp(8)));
+        form.addView(Ui.caption(activity, Tr.t("Text on the Button (up to 6 letters)")), Ui.matchWidth(dp(8)));
         form.addView(labelInput, Ui.matchWidth(dp(2)));
 
         final Runnable persistMeta = () -> {
@@ -153,10 +159,10 @@ final class MacroEditor {
         };
 
         // Trigger mode chips
-        form.addView(Ui.caption(activity, Tr.t("Trigger Mode")), Ui.matchWidth(dp(8)));
+        form.addView(Ui.caption(activity, Tr.t("When You Touch It")), Ui.matchWidth(dp(8)));
         final LinearLayout trigRow = new LinearLayout(activity);
         trigRow.setOrientation(LinearLayout.HORIZONTAL);
-        final String[] trigNames = {Tr.t("Press"), Tr.t("Hold"), Tr.t("Toggle")};
+        final String[] trigNames = {Tr.t("Once"), Tr.t("Repeat While Held"), Tr.t("On / Off")};
         final TextView[] trigChips = new TextView[3];
         for (int t = 0; t < 3; ++t) {
             final int mode = t;
@@ -174,7 +180,7 @@ final class MacroEditor {
         form.addView(trigRow, Ui.matchWidth(dp(4)));
 
         // Icon chips (2 rows)
-        form.addView(Ui.caption(activity, Tr.t("Button Icon")), Ui.matchWidth(dp(8)));
+        form.addView(Ui.caption(activity, Tr.t("Picture on the Button")), Ui.matchWidth(dp(8)));
         final TextView[] iconChips = new TextView[MacroStore.ICON_NAMES.length];
         for (int rowIdx = 0; rowIdx < 2; ++rowIdx) {
             final LinearLayout row = new LinearLayout(activity);
@@ -198,11 +204,12 @@ final class MacroEditor {
         }
 
         // Steps section
-        form.addView(Ui.caption(activity, Tr.t("Steps") + " (" + m.steps.size() + "/" + MacroStore.MAX_STEPS + ")"),
+        form.addView(Ui.caption(activity, Tr.t("Steps, in Order") + " (" + m.steps.size() + "/" + MacroStore.MAX_STEPS + ")"),
                 Ui.matchWidth(dp(10)));
 
         final Sheet sheet = new Sheet(activity, m.name,
-                Tr.t("Press plays once, Hold repeats while held, Toggle starts and stops."))
+                Tr.t("Once: runs one time per tap. Repeat While Held: keeps going while your finger is on it. "
+                        + "On / Off: first tap starts it, next tap stops it."))
                 .pinActions()
                 .view(form);
 
@@ -290,7 +297,10 @@ final class MacroEditor {
         form.setOrientation(LinearLayout.VERTICAL);
 
         // Multi-select Classic buttons (rows of 5)
-        form.addView(Ui.caption(activity, Tr.t("Buttons (multi-select)")), Ui.matchWidth(dp(4)));
+        form.addView(Ui.caption(activity, Tr.t("Buttons to Press (pick one or more)")), Ui.matchWidth(dp(4)));
+        form.addView(Ui.caption(activity,
+                Tr.t("L knife · R aim · A fire / action · B run · X partner · Y case · ZL / ZR map")),
+                Ui.matchWidth(dp(2)));
         for (int base = 0; base < MacroStore.BUTTON_BITS.length; base += 5) {
             final LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -312,15 +322,15 @@ final class MacroEditor {
         }
 
         // Left Stick 8-way + strength
-        addStickPicker(form, Tr.t("Left Stick"), true, st, list);
+        addStickPicker(form, Tr.t("Move (Left Stick)"), true, st, list);
         // Right Stick 8-way + strength
-        addStickPicker(form, Tr.t("Right Stick"), false, st, list);
+        addStickPicker(form, Tr.t("Camera (Right Stick)"), false, st, list);
 
         // App Action
-        form.addView(Ui.caption(activity, Tr.t("App Action")), Ui.matchWidth(dp(8)));
+        form.addView(Ui.caption(activity, Tr.t("Extra")), Ui.matchWidth(dp(8)));
         final LinearLayout actRow = new LinearLayout(activity);
         actRow.setOrientation(LinearLayout.HORIZONTAL);
-        final String[] actNames = {Tr.t("None"), Tr.t("Cycle Laser Color")};
+        final String[] actNames = {Tr.t("None"), Tr.t("Change Laser Color")};
         final TextView[] actChips = new TextView[2];
         for (int a = 0; a < 2; ++a) {
             final int val = a;
@@ -338,11 +348,11 @@ final class MacroEditor {
         form.addView(actRow, Ui.matchWidth(dp(3)));
 
         // Hold frames and Gap frames
-        addFrameStepper(form, Tr.t("Hold Frames (game frames)"), st.holdFrames, 1, MacroStore.MAX_FRAMES, val -> {
+        addFrameStepper(form, Tr.t("Press For (30 = 1 second)"), st.holdFrames, 1, MacroStore.MAX_FRAMES, val -> {
             st.holdFrames = val;
             save(list);
         });
-        addFrameStepper(form, Tr.t("Gap Frames (release after)"), st.gapFrames, 0, MacroStore.MAX_FRAMES, val -> {
+        addFrameStepper(form, Tr.t("Then Let Go For (30 = 1 second)"), st.gapFrames, 0, MacroStore.MAX_FRAMES, val -> {
             st.gapFrames = val;
             save(list);
         });
@@ -380,7 +390,7 @@ final class MacroEditor {
             final int end = rowIdx == 0 ? 5 : MacroStore.DIR_NAMES.length;
             for (int d = start; d < end; ++d) {
                 final int pick = d;
-                dirChips[d] = Ui.chip(activity, MacroStore.DIR_NAMES[d], dirState[0] == pick, true, v -> {
+                dirChips[d] = Ui.chip(activity, d == 0 ? Tr.t("None") : MacroStore.DIR_NAMES[d], dirState[0] == pick, true, v -> {
                     dirState[0] = pick;
                     for (int k = 0; k < dirChips.length; ++k) {
                         dirChips[k].setBackground(Ui.touchBox(activity, k == pick ? Ui.BUTTON_ON : Ui.BUTTON, 0, 0));
@@ -419,12 +429,13 @@ final class MacroEditor {
         final LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        final TextView valView = Ui.text(activity, cur[0] + "f", 14, Ui.TEXT);
+        final TextView valView = Ui.text(activity, MacroStore.frames(cur[0]), 14, Ui.TEXT);
         valView.setTypeface(Ui.MONO);
         valView.setGravity(Gravity.CENTER);
+        valView.setSingleLine(true);
         final java.util.function.IntConsumer step = delta -> {
             cur[0] = Math.max(min, Math.min(max, cur[0] + delta));
-            valView.setText(cur[0] + "f");
+            valView.setText(MacroStore.frames(cur[0]));
             onValue.accept(cur[0]);
         };
         final int[] deltas = {-10, -1, 1, 10};
@@ -436,7 +447,7 @@ final class MacroEditor {
             if (i > 0) lp.leftMargin = dp(3);
             row.addView(c, lp);
         }
-        row.addView(valView, new LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT));
+        row.addView(valView, new LinearLayout.LayoutParams(dp(112), LinearLayout.LayoutParams.WRAP_CONTENT));
         for (int i = 2; i < 4; ++i) {
             final int d = deltas[i];
             final TextView c = Ui.chip(activity, signs[i], false, true, v -> step.accept(d));

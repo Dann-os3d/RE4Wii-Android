@@ -2947,10 +2947,10 @@ void ComfortRows() {
         RowEnd("Rumble for shots and hits on connected controllers (applies to every port).");
     }
 #endif
-    Group("Macro Buttons");
-    OptSwitch("Macro Buttons", "macro_buttons",
-              "Player-made buttons that combine inputs in game-frame steps (for example aim + fire or knife x3). "
-              "Default Off. Disabled in Netplay and Speedrun Mode.");
+    Group("Macro");
+    OptSwitch("Macro", "macro_buttons",
+              "Your own buttons that press several game buttons for you, in order (for example aim + fire, "
+              "or three knife slashes). Off by default. Not available in Netplay and Speedrun Mode.");
 #if !defined(__ANDROID__)
     if (OptB("macro_buttons")) {
         static std::vector<Macro::MacroDef> s_macros;

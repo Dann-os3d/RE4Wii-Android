@@ -57,7 +57,7 @@ final class ReleaseNotes {
                     "Gamepad Buttons now accepts the C and Z keys some cheap pads send for A and R1 (SHANWAN / Retro-bit), so those buttons can be set.",
                     "Closing the game by swiping it from Recents on Infinix phones no longer shows \"The game closed unexpectedly\" in the launcher.",
                     "Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes, plus an optional Gecko ASM Codes switch (default Off) that runs C0/C2/C6/F2/F4/F6 and code-patching codes through a PowerPC interpreter with per-code fault isolation; automatically turned off after a crash.",
-                    "Macro Buttons (Settings > Controls > Macro Buttons, off by default): create up to 12 custom on-screen buttons with up to 32 game-frame steps (Classic buttons, 8-way sticks, hold/gap frames, Press/Hold/Toggle, optional 10 s touch recording) and place them with Edit Layout. Disabled in Netplay and Speedrun Mode.",
+                    "Macro (Settings > Controls > Macro, off by default): make up to 12 of your own on-screen buttons that press game buttons for you in order (for example aim + fire, or three knife slashes). Pick how long each press lasts, record your own touches for up to 10 s, and place them with Layout. Not available in Netplay and Speedrun Mode.",
                     "Game Vibration moved to Controls > Comfort (in both Android Settings and F10).",
                     "Sensitivity sliders (Touch, Gyro, Gamepad, Keyboard, and Mouse) now go up to 6x (25%–200%, then 3x, 4x, 5x, 6x).",
                     "Cheats: the Weapons and Items group is now called Inventory.",

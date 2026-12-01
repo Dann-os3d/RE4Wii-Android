@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Data model and JSON codec for Macro Buttons (up to 12 macros, up to 32 steps each).
+ * Data model and JSON codec for Macro (up to 12 macros, up to 32 steps each).
  * Matches runtime/src/macro/macro_player.cpp schema (v=1) and TouchControlsView bit encoding.
  */
 final class MacroStore {
@@ -42,7 +42,7 @@ final class MacroStore {
         "Label", "Fire", "Aim", "Knife", "Run", "Case", "Map", "Ashley", "Options"
     };
 
-    static final String[] DIR_NAMES = {"Off", "N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    static final String[] DIR_NAMES = {"", "↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
     private static final float DIAG = 0.7071068f;
     static final float[] DIR_X = {0f, 0f, DIAG, 1f, DIAG, 0f, -DIAG, -1f, -DIAG};
     static final float[] DIR_Y = {0f, 1f, DIAG, 0f, -DIAG, -1f, -DIAG, 0f, DIAG};
@@ -97,9 +97,9 @@ final class MacroStore {
 
     static String triggerName(int trigger) {
         switch (trigger) {
-            case TRIGGER_HOLD: return Tr.t("Hold");
-            case TRIGGER_TOGGLE: return Tr.t("Toggle");
-            default: return Tr.t("Press");
+            case TRIGGER_HOLD: return Tr.t("Repeat While Held");
+            case TRIGGER_TOGGLE: return Tr.t("On / Off");
+            default: return Tr.t("Once");
         }
     }
 
@@ -146,14 +146,14 @@ final class MacroStore {
         final int ld = nearestDir(s.lx, s.ly);
         if (ld != 0) {
             if (sb.length() > 0) sb.append(' ');
-            sb.append("LS:").append(DIR_NAMES[ld]);
+            sb.append(Tr.t("Move")).append(' ').append(DIR_NAMES[ld]);
             final int st = nearestStrength(s.lx, s.ly);
             if (st < 100) sb.append(st).append('%');
         }
         final int rd = nearestDir(s.rx, s.ry);
         if (rd != 0) {
             if (sb.length() > 0) sb.append(' ');
-            sb.append("RS:").append(DIR_NAMES[rd]);
+            sb.append(Tr.t("Camera")).append(' ').append(DIR_NAMES[rd]);
             final int st = nearestStrength(s.rx, s.ry);
             if (st < 100) sb.append(st).append('%');
         }
@@ -161,10 +161,20 @@ final class MacroStore {
             if (sb.length() > 0) sb.append(' ');
             sb.append(Tr.t("Laser"));
         }
-        if (sb.length() == 0) sb.append(Tr.t("Wait"));
-        sb.append(" · ").append(s.holdFrames).append("f");
-        if (s.gapFrames > 0) sb.append(" + ").append(s.gapFrames).append("f");
+        if (sb.length() == 0) sb.append(Tr.t("Nothing (wait)"));
+        sb.append(" · ").append(seconds(s.holdFrames));
+        if (s.gapFrames > 0) sb.append(", ").append(Tr.t("let go")).append(' ').append(seconds(s.gapFrames));
         return sb.toString();
+    }
+
+    /** Game frames as seconds: the game runs 30 logic frames a second, also in the 60 FPS modes. */
+    static String seconds(int frames) {
+        return String.format(java.util.Locale.ROOT, "%.2f s", frames / 30f);
+    }
+
+    /** A frame count with its length in seconds, for the step editor. */
+    static String frames(int frames) {
+        return frames + " · " + seconds(frames);
     }
 
     static int nextFreeId(List<MacroDef> list) {
@@ -190,28 +200,39 @@ final class MacroStore {
             m.icon = 2;
             m.trigger = TRIGGER_PRESS;
             final Step s1 = new Step();
+            // The aim takes ~10 frames to come up: a shot sooner is dropped (phone test 2026-12-02).
             s1.buttons = TouchControlsView.R;
-            s1.holdFrames = 8;
+            s1.holdFrames = 15;
             final Step s2 = new Step();
             s2.buttons = TouchControlsView.R | TouchControlsView.A;
             s2.holdFrames = 4;
-            s2.gapFrames = 2;
+            final Step s3 = new Step();
+            s3.buttons = TouchControlsView.R;
+            s3.holdFrames = 6;
             m.steps.add(s1);
             m.steps.add(s2);
+            m.steps.add(s3);
         } else if (kind == 2) {
             m.name = Tr.t("Knife x3");
             m.label = "KN3";
             m.icon = 3;
-            m.trigger = TRIGGER_HOLD;
-            final Step s1 = new Step();
-            s1.buttons = TouchControlsView.L;
-            s1.holdFrames = 4;
-            final Step s2 = new Step();
-            s2.buttons = TouchControlsView.L | TouchControlsView.A;
-            s2.holdFrames = 6;
-            s2.gapFrames = 6;
-            m.steps.add(s1);
-            m.steps.add(s2);
+            m.trigger = TRIGGER_PRESS;
+            // The knife needs L held well over 4 frames before A slashes (phone test 2026-12-02), and
+            // releasing L puts it away: hold L through all three slashes.
+            final Step ready = new Step();
+            ready.buttons = TouchControlsView.L;
+            ready.holdFrames = 18;
+            m.steps.add(ready);
+            for (int i = 0; i < 3; ++i) {
+                final Step slash = new Step();
+                slash.buttons = TouchControlsView.L | TouchControlsView.A;
+                slash.holdFrames = 4;
+                final Step recover = new Step();
+                recover.buttons = TouchControlsView.L;
+                recover.holdFrames = 20;
+                m.steps.add(slash);
+                m.steps.add(recover);
+            }
         } else if (kind == 3) {
             m.name = Tr.t("Turn 180 + Run");
             m.label = "180";
