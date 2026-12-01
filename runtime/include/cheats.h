@@ -45,6 +45,17 @@ bool InfiniteAmmo();
 void SetInfiniteAmmo(bool on);
 void SetItemStack(bool on);
 
+// Play As skeleton bone-map & face-still guard around MotionMove (0x8011CCD8).
+// Stack-allocated with zero heap allocations; no-op when Play As is Off.
+struct PlayAsMotionGuard {
+    static constexpr int kMaxSaved = 96;
+    uint32_t addr[kMaxSaved] = {};
+    uint32_t orig[kMaxSaved] = {};
+    int count = 0;
+};
+void PlayAsBeforeMotionMove(CpuContext* ctx, uint32_t model, PlayAsMotionGuard& guard);
+void PlayAsAfterMotionMove(const PlayAsMotionGuard& guard);
+
 // Auto QTE: the buttons (kQte*) to press on player 1 at time nowNs, 0 when off, with no prompt up, or
 // between two presses. `active` is set while a prompt Auto QTE answers is up, presses or not: the
 // caller then drops the player's own buttons. Called on the guest thread by the input reads

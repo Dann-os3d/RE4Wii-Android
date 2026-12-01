@@ -9,6 +9,7 @@
 
 #include "memory.h"
 #include "netplay_session.h"
+#include "play_as_bonemap.h"
 #include "remake_gate.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -3023,9 +3024,9 @@ extern "C" void func_96DD0A40(CpuContext* ctx);
 extern "C" void PlayAs_AdaFace_96DD0A40(CpuContext* ctx) {
     static int s_loggedRoom = -1;
     const uint32_t face = ctx->gpr[4];
-    if ((face == 1u || face == 2u) && StandInPlaying() != 0) {
+    if (face != 0u && StandInPlaying() != 0 && PlayAsBoneMap::FaceStillOn()) {
         const int room = GameTweaks::CurrentRoom();
-        if (room != s_loggedRoom) {
+        if (room != s_loggedRoom || PlayAsBoneMap::BoneLogOn()) {
             s_loggedRoom = room;
             RT_LOGF(RT_TAG_OS, "cheats: play as: Ada's face shape %u skipped (room %X)\n", face, room);
         }
@@ -3045,9 +3046,9 @@ extern "C" void func_96DDA8E4(CpuContext* ctx);
 extern "C" void PlayAs_WeskerFace_96DDA8E4(CpuContext* ctx) {
     static int s_loggedRoom = -1;
     const uint32_t face = ctx->gpr[4];
-    if ((face == 1u || face == 2u) && StandInPlaying() != 0) {
+    if (face != 0u && StandInPlaying() != 0 && PlayAsBoneMap::FaceStillOn()) {
         const int room = GameTweaks::CurrentRoom();
-        if (room != s_loggedRoom) {
+        if (room != s_loggedRoom || PlayAsBoneMap::BoneLogOn()) {
             s_loggedRoom = room;
             RT_LOGF(RT_TAG_OS, "cheats: play as: Wesker's face shape %u skipped (room %X)\n", face, room);
         }
@@ -3056,6 +3057,45 @@ extern "C" void PlayAs_WeskerFace_96DDA8E4(CpuContext* ctx) {
     func_96DDA8E4(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x96DDA8E4, PlayAs_WeskerFace_96DDA8E4, "PlayAs_WeskerFace_96DDA8E4");
+
+// Play As procedural eye updates: cPlayer virtual eye moves (0x80134230, 0x801345CC) drive parts 0x20 / 0x21
+// every frame. While a stand-in plays, FaceStillOn() keeps stand-in eyes still (and for HUNK, BoneMapOn()
+// protects bone 0x20, which is his left hip pouch, parent=17). Leon (StandInPlaying() == 0) is untouched.
+extern "C" void func_80134230(CpuContext* ctx);
+extern "C" void PlayAs_EyeMove_80134230(CpuContext* ctx) {
+    const int who = StandInPlaying();
+    if (who != 0 && (PlayAsBoneMap::FaceStillOn() || (who == 3 && PlayAsBoneMap::BoneMapOn()))) {
+        if (PlayAsBoneMap::BoneLogOn()) {
+            static int s_logged = 0;
+            if ((s_logged & (1 << who)) == 0) {
+                s_logged |= 1 << who;
+                RT_LOGF(RT_TAG_OS, "cheats: play as: bone-log: blocked eyeMove 0x80134230 (pl=%d room=%X)\n", who,
+                        GameTweaks::CurrentRoom());
+            }
+        }
+        return;
+    }
+    func_80134230(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80134230, PlayAs_EyeMove_80134230, "PlayAs_EyeMove_80134230");
+
+extern "C" void func_801345CC(CpuContext* ctx);
+extern "C" void PlayAs_EyeCopy_801345CC(CpuContext* ctx) {
+    const int who = StandInPlaying();
+    if (who != 0 && (PlayAsBoneMap::FaceStillOn() || (who == 3 && PlayAsBoneMap::BoneMapOn()))) {
+        if (PlayAsBoneMap::BoneLogOn()) {
+            static int s_logged = 0;
+            if ((s_logged & (1 << who)) == 0) {
+                s_logged |= 1 << who;
+                RT_LOGF(RT_TAG_OS, "cheats: play as: bone-log: blocked eyeCopy 0x801345CC (pl=%d room=%X)\n", who,
+                        GameTweaks::CurrentRoom());
+            }
+        }
+        return;
+    }
+    func_801345CC(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x801345CC, PlayAs_EyeCopy_801345CC, "PlayAs_EyeCopy_801345CC");
 
 // Play As Krauser: endless arrows, as in The Mercenaries. cItemMgr::trigger(cItem*) (0x80035D58, r3 the
 // item manager, r4 the armed item, id u16 at +0) spends one shot; for the bow (0x52) that is one arrow
@@ -3229,16 +3269,47 @@ static bool IsRoomPlayer(uint32_t obj) {
     return Memory::TryRead32(0x8043DEA0u, pl) && pl != 0 && pl == obj;
 }
 
+// True when `ptr` is a guest pointer (>= 0x80000000) that does NOT lie inside the active stand-in's own
+// player archive (pG->pPlayer, +0x50): e.g. a Leon hand BIN passed by pointer from a Leon weapon archive.
+static bool IsExternalHandPtr(uint32_t ptr) {
+    if (ptr < 0x80000000u) return false;
+    uint32_t pG = 0, arc = 0, relOfs = 0;
+    if (!Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
+        !Memory::TryRead32(pG + 0x50u, arc) || !Cheats::GuestPointer(arc)) {
+        return true;
+    }
+    const uint32_t len = (Memory::TryRead32(arc + 4u, relOfs) && relOfs >= 0x400u && relOfs <= 0x400000u)
+                             ? relOfs
+                             : 0x160000u;
+    return ptr < arc || ptr >= arc + len;
+}
+
+// Body nParts of the active stand-in's player archive (entry 4), 0 when unavailable.
+static uint32_t StandInBodyNParts() {
+    uint32_t pG = 0, arc = 0, ofs = 0;
+    if (!Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
+        !Memory::TryRead32(pG + 0x50u, arc) || !Cheats::GuestPointer(arc) ||
+        !Memory::TryRead32(arc + 16u, ofs) || ofs == 0) {
+        return 0;
+    }
+    const uint32_t body = arc + ofs;
+    return Memory::Contains(body + 0x19u, 1) ? Memory::Read8(body + 0x19u) : 0u;
+}
+
 // Ada's setRightHand(r3 this, r4 no) (module 82 pl02, 0x96DD0778): 1 = Body(+0x7B8)->pWepHand(+0xC),
 // 0 and 2..9 her open hand (archive entry 0x11), 10 entry 0x19, 12 and up a model pointer.
 extern "C" void func_96DD0778(CpuContext* ctx);
 extern "C" void PlayAs_AdaRightHand_96DD0778(CpuContext* ctx) {
-    if (ctx->gpr[4] == 1 && g_standInHoldsLeonWeapon && StandInPlaying() == 2 && IsRoomPlayer(ctx->gpr[3])) {
+    const uint32_t no = ctx->gpr[4];
+    const bool extPtr = PlayAsBoneMap::BoneMapOn() && IsExternalHandPtr(no);
+    if (StandInPlaying() == 2 && IsRoomPlayer(ctx->gpr[3]) &&
+        ((no == 1u && g_standInHoldsLeonWeapon) || extPtr)) {
         ctx->gpr[4] = 0;
         static bool s_logged = false;
-        if (!s_logged) {
+        if (!s_logged || PlayAsBoneMap::BoneLogOn()) {
             s_logged = true;
-            RT_LOGF(RT_TAG_OS, "cheats: play as: Ada's grip of Leon's weapon %u -> her open hand\n", g_standInWeaponNo);
+            RT_LOGF(RT_TAG_OS, "cheats: play as: Ada's right hand %X (weapon %u) -> her open hand\n", no,
+                    g_standInWeaponNo);
         }
     }
     func_96DD0778(ctx);
@@ -3248,22 +3319,27 @@ REGISTER_NATIVE_FUNCTION_AS(0x96DD0778, PlayAs_AdaRightHand_96DD0778, "PlayAs_Ad
 // Ada's setLeftHand(r3 this, r4 no; 0x63 restores the previous one) (0x96DD089C) knows 0, 1, 2 and 4..8;
 // any other number is taken as the part itself. Leon's support hands (past 5, his handguns pass a model
 // pointer) become her own left hand for the kind of weapon; with her own weapons Leon's hand 3 (the TMP
-// grip) becomes her grip 1 and a value past her table her hand 4. Each number is logged once.
+// grip) becomes her grip 1 and a value past her table her hand 4. On pl02 (nParts=225), entries 0x14..0x17
+// are empty so only 0 (0x12) and 1 (0x13) are valid. Each number is logged once.
 extern "C" void func_96DD089C(CpuContext* ctx);
 extern "C" void PlayAs_AdaLeftHand_96DD089C(CpuContext* ctx) {
     const uint32_t no = ctx->gpr[4];
     if (StandInPlaying() == 2 && no != 0x63u) {
         uint32_t mapped = no;
-        if (g_standInHoldsLeonWeapon && no > 5 && IsRoomPlayer(ctx->gpr[3])) {
+        const bool extPtr = PlayAsBoneMap::BoneMapOn() && IsExternalHandPtr(no);
+        if ((extPtr || (g_standInHoldsLeonWeapon && no > 5u)) && IsRoomPlayer(ctx->gpr[3])) {
             mapped = kAdaLeftHand[AdaGripKind(g_standInWeaponNo)];
-        } else if (no == 3) {
-            mapped = 1;
-        } else if (no > 8) {
-            mapped = 4;
+        } else if (no == 3u) {
+            mapped = 1u;
+        } else if (no > 8u) {
+            mapped = 4u;
+        }
+        if (PlayAsBoneMap::BoneMapOn() && mapped > 1u && StandInBodyNParts() == 225u) {
+            mapped = 1u;  // pl02.drs has left hand at 0x13 only (0x14..0x17 empty)
         }
         static uint32_t s_seen = 0;
-        const uint32_t bit = 1u << (no > 8 ? 9 : no);
-        if ((s_seen & bit) == 0) {
+        const uint32_t bit = 1u << (no > 8u ? 9u : no);
+        if ((s_seen & bit) == 0 || (PlayAsBoneMap::BoneLogOn() && mapped != no)) {
             s_seen |= bit;
             RT_LOGF(RT_TAG_OS, "cheats: play as: Ada left hand %X -> %u\n", no, mapped);
         }
@@ -3273,20 +3349,26 @@ extern "C" void PlayAs_AdaLeftHand_96DD089C(CpuContext* ctx) {
 }
 REGISTER_NATIVE_FUNCTION_AS(0x96DD089C, PlayAs_AdaLeftHand_96DD089C, "PlayAs_AdaLeftHand_96DD089C");
 
-// HUNK's setLeftHand (pl06, 0x96DD353C) knows 0, 1 and 3, Wesker's (pl0d, 0x96DDA7B8) 0, 2 and 4; any
-// other value is taken as the part itself (Krauser's, 0x96DD58F8, knows 0..9). Leon's weapons ask for
-// hands they lack (the shotgun module wep07 asks 2: HUNK read a part at address 2 and crashed), which
-// become their gripping hand (HUNK 1, Wesker 2); part pointers and 0x63 (restore) pass.
+// HUNK's setLeftHand (pl06, 0x96DD353C) knows 0, 1 and 3, Krauser's (pl0a, 0x96DD58F8) 0..9, Wesker's
+// (pl0d, 0x96DDA7B8) 0, 2 and 4; any other value (including a raw Leon weapon hand pointer >= 0x80000000)
+// is taken as the model pointer itself. Under BoneMapOn(), external Leon hand pointers are also mapped to
+// the stand-in's own gripping left hand (HUNK 1, Krauser 0, Wesker 2) so Leon's hand never replaces theirs.
 namespace {
 void StandInLeftHand(int who, CpuContext* ctx, void (*fn)(CpuContext*)) {
     const uint32_t no = ctx->gpr[4];
-    if (no != 0x63u && no < 0x80000000u && StandInPlaying() == who) {
+    if (no != 0x63u && StandInPlaying() == who) {
         uint32_t mapped = no;
-        if (who == 3 && no != 0 && no != 1 && no != 3) mapped = 1;
-        if (who == 5 && no != 0 && no != 2 && no != 4) mapped = 2;
+        const bool extPtr = PlayAsBoneMap::BoneMapOn() && IsExternalHandPtr(no) && IsRoomPlayer(ctx->gpr[3]);
+        if (extPtr) {
+            mapped = (who == 3) ? 1u : (who == 4) ? 0u : 2u;
+        } else if (no < 0x80000000u) {
+            if (who == 3 && no != 0u && no != 1u && no != 3u) mapped = 1u;
+            if (who == 4 && PlayAsBoneMap::BoneMapOn() && no > 9u) mapped = 0u;
+            if (who == 5 && no != 0u && no != 2u && no != 4u) mapped = 2u;
+        }
         static uint32_t s_seen[6] = {};
-        const uint32_t bit = 1u << (no > 30 ? 31 : no);
-        if (mapped != no && (s_seen[who] & bit) == 0) {
+        const uint32_t bit = 1u << (no > 30u ? 31u : no);
+        if (mapped != no && ((s_seen[who] & bit) == 0 || PlayAsBoneMap::BoneLogOn())) {
             s_seen[who] |= bit;
             RT_LOGF(RT_TAG_OS, "cheats: play as: character %d left hand %X -> %u\n", who, no, mapped);
         }
@@ -3295,16 +3377,19 @@ void StandInLeftHand(int who, CpuContext* ctx, void (*fn)(CpuContext*)) {
     fn(ctx);
 }
 // Their setRightHand (HUNK 0x96DD3464, Krauser 0x96DD5810, Wesker 0x96DDA6E0): 1 = Body(+0x7B8)->pWepHand
-// (+0xC), the grip the weapon file brings. Leon's grips are made for his skeleton (on Ada a third hand);
-// HUNK switched in holding Leon's Striker crashed in the skinning (0x80162E28). While one of Leon's weapons
-// is held the room's player keeps the open hand (0).
+// (+0xC), the grip the weapon file brings; values past the switch (including raw Leon hand pointers) are
+// taken as the model pointer itself. While holding Leon's weapon or given an external hand pointer, the
+// room's player keeps its own open hand (0).
 void StandInRightHand(int who, CpuContext* ctx, void (*fn)(CpuContext*)) {
-    if (ctx->gpr[4] == 1 && g_standInHoldsLeonWeapon && StandInPlaying() == who && IsRoomPlayer(ctx->gpr[3])) {
+    const uint32_t no = ctx->gpr[4];
+    const bool extPtr = PlayAsBoneMap::BoneMapOn() && IsExternalHandPtr(no);
+    if (StandInPlaying() == who && IsRoomPlayer(ctx->gpr[3]) &&
+        ((no == 1u && g_standInHoldsLeonWeapon) || extPtr)) {
         ctx->gpr[4] = 0;
         static bool s_logged[6] = {};
-        if (!s_logged[who]) {
+        if (!s_logged[who] || PlayAsBoneMap::BoneLogOn()) {
             s_logged[who] = true;
-            RT_LOGF(RT_TAG_OS, "cheats: play as: character %d grip of Leon's weapon %u -> open hand\n", who,
+            RT_LOGF(RT_TAG_OS, "cheats: play as: character %d right hand %X (weapon %u) -> open hand\n", who, no,
                     g_standInWeaponNo);
         }
     }
@@ -3321,10 +3406,13 @@ REGISTER_NATIVE_FUNCTION_AS(0x96DD3464, PlayAs_HunkRightHand_96DD3464, "PlayAs_H
 REGISTER_NATIVE_FUNCTION_AS(0x96DD5810, PlayAs_KrauserRightHand_96DD5810, "PlayAs_KrauserRightHand_96DD5810");
 REGISTER_NATIVE_FUNCTION_AS(0x96DDA6E0, PlayAs_WeskerRightHand_96DDA6E0, "PlayAs_WeskerRightHand_96DDA6E0");
 extern "C" void func_96DD353C(CpuContext* ctx);
+extern "C" void func_96DD58F8(CpuContext* ctx);
 extern "C" void func_96DDA7B8(CpuContext* ctx);
 extern "C" void PlayAs_HunkLeftHand_96DD353C(CpuContext* ctx) { StandInLeftHand(3, ctx, func_96DD353C); }
+extern "C" void PlayAs_KrauserLeftHand_96DD58F8(CpuContext* ctx) { StandInLeftHand(4, ctx, func_96DD58F8); }
 extern "C" void PlayAs_WeskerLeftHand_96DDA7B8(CpuContext* ctx) { StandInLeftHand(5, ctx, func_96DDA7B8); }
 REGISTER_NATIVE_FUNCTION_AS(0x96DD353C, PlayAs_HunkLeftHand_96DD353C, "PlayAs_HunkLeftHand_96DD353C");
+REGISTER_NATIVE_FUNCTION_AS(0x96DD58F8, PlayAs_KrauserLeftHand_96DD58F8, "PlayAs_KrauserLeftHand_96DD58F8");
 REGISTER_NATIVE_FUNCTION_AS(0x96DDA7B8, PlayAs_WeskerLeftHand_96DDA7B8, "PlayAs_WeskerLeftHand_96DDA7B8");
 
 // Play As room cameras: CameraControl::areaHitCheck (0x8001B4EC) picks a room's camera areas (their cuts
@@ -3580,6 +3668,7 @@ constexpr uint32_t kPlayerPtr = 0x8043DEA0u;
 const char* const kLeonPartSlots[] = {"pl000d", "ev0001", "ev0003", "ev000e", "ev0002"};
 constexpr int kMaxOwnParts = 24;
 bool g_ownBodyScene = false;  // the running event shows the stand-in's own body
+uint32_t g_ownBodyBin = 0;    // guest address of the stand-in's body BIN during g_ownBodyScene
 int g_ownPartCount = 0;       // parts registered for it
 uint32_t g_ownModel[24] = {}; // their model and texture, named in the bin table only while hung
 uint32_t g_ownTex[24] = {};
@@ -3618,7 +3707,35 @@ void RestoreSceneWeights() {
     g_weightUndo.clear();
 }
 
-// Moves the weights of `bin` (skinned on the stand-in's skeleton `own`) off the bones that are not Leon's.
+// Moves the weights of `bin` off bones that are not valid Leon bones on the stand-in's skeleton.
+// Under PlayAsBoneMap::BoneMapOn(), uses the shared Step 1 bone-map table (covers child parts with
+// nParts < 26 such as Ada's hair 0x09 and head 0x06); when RE4_PLAYAS_BONEMAP=0, falls back to legacy.
+int RetargetWeightsWithProfile(uint32_t bin, const PlayAsBoneMap::Profile* profile) {
+    if (profile == nullptr || !IsBin(bin)) return 0;
+    const uint32_t nParts = Memory::Read8(bin + 0x19u);
+    const uint32_t ext = Memory::Read16(bin + 0x2Au);
+    const uint32_t count = ext > 0xFFu ? ext : Memory::Read8(bin + 0x18u);
+    if (count <= 1u && nParts <= 1u) return 0;  // rigid 1-part prop
+    const uint32_t weights = BinField(bin, 0x14u);
+    const bool faceStill = PlayAsBoneMap::FaceStillOn();
+    int moved = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t e = weights + j * 8u;
+        const uint32_t n = std::min<uint32_t>(Memory::Read8(e + 3u), 3u);
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint8_t id = Memory::Read8(e + k);
+            if (id < 26u) continue;
+            if (PlayAsBoneMap::AllowLeonBone(profile, id, faceStill)) continue;
+            const uint8_t target = PlayAsBoneMap::NearestValidParent(profile, id);
+            if (target == id) continue;
+            g_weightUndo.emplace_back(e + k, id);
+            Memory::Write8(e + k, target);
+            ++moved;
+        }
+    }
+    return moved;
+}
+
 int RetargetWeights(uint32_t bin, const std::vector<uint8_t>& own, const std::vector<uint8_t>& leon) {
     std::vector<int8_t> ok(own.size(), -1);  // -1 not known yet, 0 no, 1 Leon's bone too (and its parents)
     std::function<bool(size_t, int)> isOk = [&](size_t i, int depth) -> bool {
@@ -3765,6 +3882,7 @@ void CopyGlow() {
 
 void EndOwnBodyScene() {
     g_ownBodyScene = false;
+    g_ownBodyBin = 0;
     g_glowLive = g_glowModel = g_glowScene = 0;
     g_glowCatch = false;
     RestoreSceneWeights();
@@ -3880,8 +3998,13 @@ extern "C" void PlayAs_ExeBeginEvt_800F4F2C(CpuContext* ctx) {
     Memory::TryWrite32(kLeonArcAddr + 4u * 4u, leon4);
     Memory::TryWrite32(kLeonArcAddr + 5u * 4u, leon5);
     g_ownBodyScene = true;
+    g_ownBodyBin = body;
+    const PlayAsBoneMap::Profile* profile =
+        PlayAsBoneMap::BoneMapOn() ? PlayAsBoneMap::FindProfile(static_cast<int>(who), Memory::Read8(body + 0x19u))
+                                   : nullptr;
     const std::vector<uint8_t> leonTree = BinParents(leonBody), ownTree = BinParents(body);
-    int moved = RetargetWeights(body, ownTree, leonTree);
+    int moved = profile != nullptr ? RetargetWeightsWithProfile(body, profile)
+                                   : RetargetWeights(body, ownTree, leonTree);
     uint32_t glow = 0;
     const std::vector<std::pair<uint32_t, uint32_t>> live = LiveParts(body, &glow);
     g_glowLive = glow;
@@ -3895,11 +4018,14 @@ extern "C" void PlayAs_ExeBeginEvt_800F4F2C(CpuContext* ctx) {
         WriteGuestString(OwnPartName(i), "pxprt" + std::to_string(i));
         g_ownModel[i] = model;
         g_ownTex[i] = tex;
-        // A part skinned on the whole skeleton (Krauser's head and arms, Wesker's coat, Ada's other body) has
-        // the same bones in its own list; the small ones (hands, faces) have bones of their own.
-        const std::vector<uint8_t> tree = BinParents(model);
-        if (tree.size() >= 26 && std::equal(tree.begin(), tree.begin() + 26, leonTree.begin())) {
-            moved += RetargetWeights(model, tree, leonTree);
+        if (profile != nullptr) {
+            moved += RetargetWeightsWithProfile(model, profile);
+        } else {
+            // Legacy path (RE4_PLAYAS_BONEMAP=0).
+            const std::vector<uint8_t> tree = BinParents(model);
+            if (tree.size() >= 26 && std::equal(tree.begin(), tree.begin() + 26, leonTree.begin())) {
+                moved += RetargetWeights(model, tree, leonTree);
+            }
         }
         ++g_ownPartCount;
     }
@@ -3960,6 +4086,40 @@ extern "C" void PlayAs_EvtSetParts_800F3D94(CpuContext* ctx) {
     ctx->gpr[3] = 1;
 }
 REGISTER_NATIVE_FUNCTION_AS(0x800F3D94, PlayAs_EvtSetParts_800F3D94, "PlayAs_EvtSetParts_800F3D94");
+
+// Event::ExePacket_Shp 0x800F4780 (r3 Event*): executes Shp (0x0C) facial morph packets (751 packets across
+// 133 scenes targeting Leon's ev0001). While a stand-in plays with FaceStillOn(), skip any Shp packet targeting
+// the player's event face/body/parts (ev0001, pl0000, pxprt*). Leon (StandInPlaying() == 0) is untouched.
+extern "C" void func_800F4780(CpuContext* ctx);
+extern "C" void PlayAs_EvtShp_800F4780(CpuContext* ctx) {
+    if (g_ownBodyScene && StandInPlaying() != 0 && PlayAsBoneMap::FaceStillOn()) {
+        uint32_t pac = 0;
+        if (Cheats::GuestPointer(ctx->gpr[3]) && Memory::TryRead32(ctx->gpr[3] + 0x3Cu, pac) &&
+            Cheats::GuestPointer(pac)) {
+            char target[12] = {};
+            for (uint32_t i = 0; i < 11u; ++i) {
+                target[i] = static_cast<char>(Memory::Read8(pac + 16u + i));
+                if (target[i] == 0) break;
+            }
+            if (std::strcmp(target, "ev0001") == 0 || std::strcmp(target, "pl0000") == 0 ||
+                std::strncmp(target, "pxprt", 5) == 0) {
+                if (PlayAsBoneMap::BoneLogOn()) {
+                    static std::string s_lastEvt;
+                    const std::string ev = EventName(ctx->gpr[3]);
+                    if (ev != s_lastEvt) {
+                        s_lastEvt = ev;
+                        RT_LOGF(RT_TAG_OS, "cheats: play as: bone-log: blocked event Shp on %s (%s)\n", target,
+                                ev.c_str());
+                    }
+                }
+                ctx->gpr[3] = 1;
+                return;
+            }
+        }
+    }
+    func_800F4780(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x800F4780, PlayAs_EvtShp_800F4780, "PlayAs_EvtShp_800F4780");
 
 // SetObj18 0x8012869C (r3 bin, r4 tpl, r5 pos, r6 rot, r7 type; returns the obj): a scene's body "pl0000"
 // (type 1, Leon's) gets light mask 1, the player's lights, only while pl_type is 0 (Leon); otherwise 0x40,
@@ -4055,13 +4215,21 @@ extern "C" void PlayAs_RadioModel_96DA2768(CpuContext* ctx) {
         RT_LOGF(RT_TAG_OS, "cheats: play as: the radio model is not on the stand-in's body, Leon's parts kept\n");
         return;
     }
+    const PlayAsBoneMap::Profile* profile =
+        PlayAsBoneMap::BoneMapOn() ? PlayAsBoneMap::FindProfile(StandInPlaying(), Memory::Read8(body + 0x19u))
+                                   : nullptr;
     const std::vector<uint8_t> leonTree = BinParents(leonBody);
-    int moved = RetargetWeights(body, BinParents(body), leonTree);
+    int moved = profile != nullptr ? RetargetWeightsWithProfile(body, profile)
+                                   : RetargetWeights(body, BinParents(body), leonTree);
     const std::vector<std::pair<uint32_t, uint32_t>> live = LiveParts(body);
     for (const auto& part : live) {
-        const std::vector<uint8_t> tree = BinParents(part.first);
-        if (tree.size() >= 26 && std::equal(tree.begin(), tree.begin() + 26, leonTree.begin())) {
-            moved += RetargetWeights(part.first, tree, leonTree);
+        if (profile != nullptr) {
+            moved += RetargetWeightsWithProfile(part.first, profile);
+        } else {
+            const std::vector<uint8_t> tree = BinParents(part.first);
+            if (tree.size() >= 26 && std::equal(tree.begin(), tree.begin() + 26, leonTree.begin())) {
+                moved += RetargetWeights(part.first, tree, leonTree);
+            }
         }
     }
     g_radioUndo.swap(g_weightUndo);  // no event runs: the event watch would put g_weightUndo back at once
@@ -4571,9 +4739,28 @@ void UpdateStandInProps() {
             !Memory::TryRead32(kLeonArcAddr + n * 4u, leonOfs) || leonOfs == 0) {
             continue;
         }
-        if (part && (who == 2 || !IsModelAt(kLeonArcAddr + leonOfs) ||
-                     (IsModelAt(arc + own) && SameBoneCount(arc + own, kLeonArcAddr + leonOfs)))) {
-            continue;
+        if (part) {
+            if (who == 2 || !IsModelAt(kLeonArcAddr + leonOfs)) continue;
+            if (PlayAsBoneMap::BoneMapOn()) {
+                // Never overwrite a stand-in's own valid BIN (Krauser nParts=10, Wesker nParts=12 vs Leon 2).
+                if (IsModelAt(arc + own)) continue;
+                // Empty hand slots (0x12..0x19) point to the stand-in's own open hand instead of Leon's.
+                if (n >= 0x12u && n <= 0x19u) {
+                    const uint32_t ownHandSlot = (n <= 0x13u) ? 0x12u : 0x14u;
+                    uint32_t ownHandOfs = 0;
+                    if (Memory::TryRead32(arc + ownHandSlot * 4u, ownHandOfs) && ownHandOfs != 0 &&
+                        IsModelAt(arc + ownHandOfs)) {
+                        ++parts;
+                        g_props.original[k] = own;
+                        g_props.written[k] = ownHandOfs;
+                        Memory::TryWrite32(arc + n * 4u, ownHandOfs);
+                        ++patched;
+                        continue;
+                    }
+                }
+            } else if (IsModelAt(arc + own) && SameBoneCount(arc + own, kLeonArcAddr + leonOfs)) {
+                continue;
+            }
         }
         if (part) ++parts;
         g_props.original[k] = own;
@@ -4590,5 +4777,133 @@ void UpdateStandInProps() {
                 g_standInWeaponNo, patched, parts, count, leonCount);
     }
 }
+
+namespace Cheats {
+
+void PlayAsBeforeMotionMove(CpuContext* ctx, uint32_t model, PlayAsMotionGuard& guard) {
+    guard.count = 0;
+    const int who = StandInPlaying();
+    if (who == 0) return;  // Leon: zero guest reads or writes.
+    const bool boneMap = PlayAsBoneMap::BoneMapOn();
+    const bool faceStill = PlayAsBoneMap::FaceStillOn();
+    if (!boneMap && !faceStill) return;
+    if (!GuestPointer(model)) return;
+
+    uint32_t pl = 0;
+    const bool isPlayer = Memory::TryRead32(kPlayerPtr, pl) && pl == model;
+    bool isCutsceneBody = false;
+    uint32_t bodyBin = 0;
+    if (!isPlayer) {
+        if (!g_ownBodyScene || g_ownBodyBin == 0) return;
+        uint32_t info = 0;
+        if (!Memory::TryRead32(model + 0x15Cu, info) || !GuestPointer(info) ||
+            !Memory::TryRead32(info + 0x0Cu, bodyBin) || bodyBin != g_ownBodyBin) {
+            return;
+        }
+        isCutsceneBody = true;
+    } else {
+        uint32_t info = 0;
+        if (Memory::TryRead32(model + 0x15Cu, info) && GuestPointer(info)) {
+            Memory::TryRead32(info + 0x0Cu, bodyBin);
+        }
+    }
+
+    const uint32_t bodyNParts =
+        (bodyBin != 0 && Memory::Contains(bodyBin + 0x19u, 1)) ? Memory::Read8(bodyBin + 0x19u) : StandInBodyNParts();
+    const PlayAsBoneMap::Profile* profile = PlayAsBoneMap::FindProfile(who, bodyNParts);
+    if (profile == nullptr) return;
+
+    // Determine the stand-in's own archive range so stand-in-authored motions keep animating hair/coat.
+    uint32_t pG = 0, ownArc = 0, ownArcEnd = 0, wepArc = 0, wepArcEnd = 0;
+    if (Memory::TryRead32(kPGAddress, pG) && GuestPointer(pG)) {
+        if (Memory::TryRead32(pG + 0x50u, ownArc) && GuestPointer(ownArc)) {
+            uint32_t relOfs = 0;
+            const uint32_t len = (Memory::TryRead32(ownArc + 4u, relOfs) && relOfs >= 0x400u && relOfs <= 0x400000u)
+                                     ? relOfs
+                                     : 0x160000u;
+            ownArcEnd = ownArc + len;
+        }
+        if (Memory::TryRead32(pG + 0x44u, wepArc) && GuestPointer(wepArc)) {
+            uint32_t relOfs = 0;
+            const uint32_t len = (Memory::TryRead32(wepArc + 4u, relOfs) && relOfs >= 0x400u && relOfs <= 0x400000u)
+                                     ? relOfs
+                                     : 0x100000u;
+            wepArcEnd = wepArc + len;
+        }
+    }
+
+    auto lockMotion = [&](uint32_t mot) {
+        if (!GuestPointer(mot) || !Memory::Contains(mot, 4)) return;
+        const uint32_t nTracks = Memory::Read8(mot + 2u);
+        if (nTracks == 0u || nTracks > 140u || !Memory::Contains(mot, 3u + nTracks * 3u)) return;
+        const bool inOwnPlayer = (ownArc != 0u && mot >= ownArc && mot < ownArcEnd);
+        const bool inOwnWep = (!g_standInHoldsLeonWeapon && wepArc != 0u && mot >= wepArc && mot < wepArcEnd);
+        const bool isLeonMot = isCutsceneBody || (!inOwnPlayer && !inOwnWep);
+        for (uint32_t j = 0; j < nTracks; ++j) {
+            const uint16_t info = Memory::Read16(mot + 3u + j * 2u);
+            const uint8_t kind = static_cast<uint8_t>(info & 0xFFu);
+            const uint8_t ch = static_cast<uint8_t>((info >> 8) & 0x0Fu);
+            if (kind == 1u || kind == 0x40u || ch == 6u || ch == 7u) continue;
+            const uint8_t pno = Memory::Read8(mot + 3u + nTracks * 2u + j);
+            const bool isEye = PlayAsBoneMap::IsEyeBone(profile, pno);
+            const bool blockEye = faceStill && isEye;
+            const bool blockBone = boneMap && isLeonMot && !PlayAsBoneMap::AllowLeonBone(profile, pno, faceStill);
+            if (!blockEye && !blockBone) continue;
+            const uint32_t part = PartsPtr(ctx, model, pno);
+            if (part == 0u || !Memory::Contains(part + 0x1C0u, 4)) continue;
+            if (blockEye && Memory::Contains(part + 0xA0u, 12)) {
+                Memory::Write32(part + 0xA0u, 0u);
+                Memory::Write32(part + 0xA4u, 0u);
+                Memory::Write32(part + 0xA8u, 0u);
+            }
+            const uint32_t flagAddr = part + 0x1C0u;
+            bool already = false;
+            for (int k = 0; k < guard.count; ++k) {
+                if (guard.addr[k] == flagAddr) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already && guard.count < PlayAsMotionGuard::kMaxSaved) {
+                const uint32_t orig = Memory::Read32(flagAddr);
+                guard.addr[guard.count] = flagAddr;
+                guard.orig[guard.count] = orig;
+                ++guard.count;
+                Memory::Write32(flagAddr, orig | 0x20000000u);
+            }
+            if (PlayAsBoneMap::BoneLogOn()) {
+                static uint64_t s_seenLo[6] = {}, s_seenHi[6] = {};
+                const uint32_t idx = pno & 0x7Fu;
+                uint64_t& mask = (idx < 64u) ? s_seenLo[who] : s_seenHi[who];
+                const uint64_t bit = 1ull << (idx & 63u);
+                if ((mask & bit) == 0u) {
+                    mask |= bit;
+                    RT_LOGF(RT_TAG_OS, "cheats: play as: bone-log: blocked %s bone %u (0x%02X) on %s (room=%X %s)\n",
+                            blockEye ? "eye" : "unmapped", pno, pno, profile->name, GameTweaks::CurrentRoom(),
+                            isCutsceneBody ? "cutscene" : "gameplay");
+                }
+            }
+        }
+    };
+
+    uint32_t primaryMot = 0;
+    if (Memory::TryRead32(model + 0x1D8u, primaryMot)) lockMotion(primaryMot);
+    uint32_t blendInfo = 0, blendMot = 0;
+    if (Memory::TryRead32(model + 0x2A8u, blendInfo) && GuestPointer(blendInfo) &&
+        Memory::TryRead32(blendInfo, blendMot)) {
+        lockMotion(blendMot);
+    }
+}
+
+void PlayAsAfterMotionMove(const PlayAsMotionGuard& guard) {
+    // Clear only the bit we set: MotionMove may change the part's other flag bits, keep those.
+    for (int i = guard.count - 1; i >= 0; --i) {
+        if ((guard.orig[i] & 0x20000000u) == 0u) {
+            Memory::Write32(guard.addr[i], Memory::Read32(guard.addr[i]) & ~0x20000000u);
+        }
+    }
+}
+
+} // namespace Cheats
 
 

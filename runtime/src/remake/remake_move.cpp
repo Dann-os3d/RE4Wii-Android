@@ -19,6 +19,7 @@
 // region above the big-player archive slot (0x95000000..0x95E00000); the game turns a motion's offsets
 // into pointers the first time it plays it, so the data never moves. Gated by Remake::On() (RE4_REMAKE=0).
 #include "abi_bridge.h"
+#include "cheats.h"
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "remake_gate.h"
@@ -481,11 +482,14 @@ REGISTER_NATIVE_FUNCTION_AS(0x8011C310, RemakeMove_MotionSetCore_8011C310, "Rema
 
 // One of the remake's movements plays on Leon: no blend with a game's variant (the fork's watch()).
 extern "C" void RemakeMove_MotionMove_8011CCD8(CpuContext* ctx) {
+    const uint32_t model = static_cast<uint32_t>(ctx->gpr[3]);
+    Cheats::PlayAsMotionGuard playAsGuard;
+    Cheats::PlayAsBeforeMotionMove(ctx, model, playAsGuard);
     if (!Remake::On()) {
         func_8011CCD8(ctx);
+        Cheats::PlayAsAfterMotionMove(playAsGuard);
         return;
     }
-    const uint32_t model = static_cast<uint32_t>(ctx->gpr[3]);
     uint32_t pl = 0, mot = 0, blend = 0;
     if (RemakeMove::g_count != 0 && Memory::TryRead32(RemakeMove::kPPL, pl) && pl == model && RemakeMove::Active() &&
         Memory::TryRead32(pl + RemakeMove::kMotionOffset, mot) && RemakeMove::IsOurs(mot) && RemakeMove::IsLeon() &&
@@ -503,6 +507,7 @@ extern "C" void RemakeMove_MotionMove_8011CCD8(CpuContext* ctx) {
         }
     }
     func_8011CCD8(ctx);
+    Cheats::PlayAsAfterMotionMove(playAsGuard);
     if (Remake::HasFinishDat() && model >= Memory::kMem1CachedBase) {
         RemakeFinish::OnEnemyMotionMove(ctx, model);
     }
