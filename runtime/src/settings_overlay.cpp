@@ -15,6 +15,8 @@
 #include "custom_cheats.h"
 #include "game_tweaks.h"
 #include "gecko/gecko_gate.h"
+#include "macro/macro_gate.h"
+#include "macro/macro_player.h"
 #include "music_attenuation.h"
 #include "runtime_config.h"
 #include "display_settings.h"
@@ -2027,7 +2029,7 @@ struct GameOptionDefault {
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
-    {"remake_features", 0},   {"quick_slots", 0},         {"gecko_asm", 0},
+    {"remake_features", 0},   {"quick_slots", 0},         {"gecko_asm", 0},         {"macro_buttons", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
@@ -2139,6 +2141,9 @@ void ApplyGameOptions(std::string_view changed = {}) {
     if (want("gecko_asm")) {
         Gecko::SetAsmSetting(OptB("gecko_asm"));
         CustomCheats::OnGeckoAsmChanged();
+    }
+    if (want("macro_buttons")) {
+        Macro::SetSetting(OptB("macro_buttons"));
     }
     if (want("speedrun")) {
         GameTweaks::SetSpeedrunMode(OptB("speedrun_mode"));
@@ -2940,6 +2945,84 @@ void ComfortRows() {
             }
         }
         RowEnd("Rumble for shots and hits on connected controllers (applies to every port).");
+    }
+#endif
+    Group("Macro Buttons");
+    OptSwitch("Macro Buttons", "macro_buttons",
+              "Player-made buttons that combine inputs in game-frame steps (for example aim + fire or knife x3). "
+              "Default Off. Disabled in Netplay and Speedrun Mode.");
+#if !defined(__ANDROID__)
+    if (OptB("macro_buttons")) {
+        static std::vector<Macro::MacroDef> s_macros;
+        static bool s_loaded = false;
+        static int s_selected = -1;
+        if (!s_loaded) {
+            Macro::LoadMacrosFromDisk();
+            s_macros = Macro::GetMacrosCopy();
+            s_loaded = true;
+        }
+        const auto commit = [&]() {
+            Macro::SetMacros(s_macros);
+            Macro::SaveMacrosToDisk();
+        };
+        {
+            const float width = RowBegin("Macros");
+            ButtonColors(true);
+            ImGui::BeginDisabled(static_cast<int>(s_macros.size()) >= Macro::kMaxMacros);
+            if (ImGui::Button("Add Macro", ImVec2(width, 0.0f))) {
+                int nextId = 0;
+                for (; nextId < Macro::kMaxMacros; ++nextId) {
+                    bool used = false;
+                    for (const auto& m : s_macros) if (m.id == nextId) used = true;
+                    if (!used) break;
+                }
+                Macro::MacroDef m;
+                m.id = nextId;
+                m.name = "Macro " + std::to_string(nextId + 1);
+                m.label = "M" + std::to_string(nextId + 1);
+                m.trigger = Macro::kTriggerPress;
+                Macro::Step st;
+                st.touchBits = VirtualRemote::kTouchR | VirtualRemote::kTouchA;
+                st.holdFrames = 6;
+                st.gapFrames = 2;
+                m.steps.push_back(st);
+                s_macros.push_back(std::move(m));
+                s_selected = static_cast<int>(s_macros.size()) - 1;
+                commit();
+            }
+            ImGui::EndDisabled();
+            ImGui::PopStyleColor(3);
+            RowEnd("Saved to macros.json next to Config.toml (up to 12 macros, 32 steps each).");
+        }
+        static constexpr const char* kTriggers[] = {"Press", "Hold", "Toggle"};
+        for (int i = 0; i < static_cast<int>(s_macros.size()); ++i) {
+            auto& m = s_macros[i];
+            ImGui::PushID(i);
+            const std::string title = m.name + " [" + m.label + "] (" + std::to_string(m.steps.size()) + " st)";
+            const float width = RowBegin(title.c_str());
+            const float gap = 6.0f * Scale();
+            const float delW = ImGui::CalcTextSize("Delete").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            const float mainW = std::max(60.0f * Scale(), width - delW - gap);
+            int trig = std::clamp(m.trigger, 0, 2);
+            if (Segments(kTriggers, 3, trig, mainW)) {
+                m.trigger = trig;
+                commit();
+            }
+            ImGui::SameLine(0.0f, gap);
+            ButtonColors(false);
+            if (ImGui::Button("Delete", ImVec2(delW, 0.0f))) {
+                s_macros.erase(s_macros.begin() + i);
+                if (s_selected >= static_cast<int>(s_macros.size())) s_selected = -1;
+                commit();
+                ImGui::PopStyleColor(3);
+                RowEnd(nullptr);
+                ImGui::PopID();
+                break;
+            }
+            ImGui::PopStyleColor(3);
+            RowEnd("Press plays once, Hold repeats while held, Toggle starts and stops.");
+            ImGui::PopID();
+        }
     }
 #endif
 }

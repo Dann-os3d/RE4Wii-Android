@@ -25,12 +25,26 @@ import org.libsdl.app.SDLActivity;
 // Adapted from CubeEvil4-Android (https://github.com/Andiweli/CubeEvil4-Android), port/android-decomp/app/src/main/java/com/ast/re4decomp/CoreActivity.java, commit 4e13b97b,
 // GPL-3.0-or-later. Changes: unbuffered joystick dispatch and InputDelay logging wired into SDLActivity.
 public final class GameActivity extends SDLActivity
-        implements TouchControlsView.Listener, GyroAim.Listener {
+        implements TouchControlsView.Listener, GyroAim.Listener, MacroEditor.RecorderHost {
     private static final String TAG = "RE4";
 
     /** Player 1's on-screen Classic Controller (runtime/src/android/android_bridge.cpp); RE4 reads no remote motion. */
     static native void nativeSetTouchState(int buttons);
     static native void nativeSetTouchSticks(float leftX, float leftY, float rightX, float rightY);
+    static native void nativeSetMacroEnabled(boolean on);
+    static native void nativeSetMacros(String json);
+    static native void nativeMacroButton(int id, boolean down);
+    static native int nativeActiveMacro();
+    private static boolean macroBridge = true;
+    static int activeMacroId() {
+        if (!macroBridge) return -1;
+        try {
+            return nativeActiveMacro();
+        } catch (UnsatisfiedLinkError e) {
+            macroBridge = false;
+            return -1;
+        }
+    }
     static native void nativeSetGyroAim(float x, float y);
     /** A gamepad key of a pad Android lists only as buttons (dispatchKeyEvent): SDL_GamepadButton, 30/31 = L2/R2. */
     static native void nativeButtonsPad(int sdlButton, boolean down, String name);
@@ -751,6 +765,24 @@ public final class GameActivity extends SDLActivity
         if (nativeReady) nativePointer(x, y, held);
     }
 
+    private final MacroEditor.TouchRecorder macroRecorder = new MacroEditor.TouchRecorder();
+
+    @Override
+    public void onMacroButton(int id, boolean down) {
+        if (!nativeReady || !macroBridge) return;
+        try {
+            nativeMacroButton(id, down);
+        } catch (UnsatisfiedLinkError e) {
+            macroBridge = false;
+            Log.e(TAG, "macro bridge missing from libmain.so", e);
+        }
+    }
+
+    @Override
+    public void startMacroRecord(MacroEditor.RecordCallback callback) {
+        macroRecorder.start(callback);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -798,6 +830,10 @@ public final class GameActivity extends SDLActivity
         menuPoll.removeCallbacks(pollMenu);
         if (gyro != null) gyro.stop();
         if (touch != null) touch.release();
+        macroRecorder.stop();
+        if (nativeReady && macroBridge) {
+            try { nativeMacroButton(-1, false); } catch (UnsatisfiedLinkError ignored) {}
+        }
         super.onPause();
     }
 
@@ -848,6 +884,9 @@ public final class GameActivity extends SDLActivity
             startRumbleLoop();
         } else {
             stopRumbleLoop();
+            if (nativeReady && macroBridge) {
+                try { nativeMacroButton(-1, false); } catch (UnsatisfiedLinkError ignored) {}
+            }
             if (touch != null) touch.release();  // a dialog or the shade took the screen: let go of every button
         }
     }
@@ -1357,6 +1396,9 @@ public final class GameActivity extends SDLActivity
 
     /** The touch sticks (plus fallback gyro only when nativeSetGyroAim is missing in an older .so). */
     private void pushSticks() {
+        if (macroRecorder.isRunning()) {
+            macroRecorder.update(touchButtons, touchSticks[0], touchSticks[1], touchSticks[2], touchSticks[3]);
+        }
         if (!nativeReady) return;
         final boolean aim = touch != null && touch.aiming();
         final boolean addGyro = !gyroBridge && aim;
@@ -1377,6 +1419,9 @@ public final class GameActivity extends SDLActivity
 
 
     private void pushInput() {
+        if (macroRecorder.isRunning()) {
+            macroRecorder.update(touchButtons, touchSticks[0], touchSticks[1], touchSticks[2], touchSticks[3]);
+        }
         if (!nativeReady) return;
         try {
             nativeSetTouchState(touchButtons);
@@ -1399,6 +1444,7 @@ public final class GameActivity extends SDLActivity
         touch.setInvertCameraY(settings.touchInvertCameraY());
         touch.setCameraSensitivity(settings.touchCameraSensitivity());
         touch.setAimSensitivity(settings.touchAimSensitivity());
+        touch.setMacros(settings.macroButtons(), MacroStore.parse(settings.macroJson()));
         if (layoutEditor != null && layoutEditor.isOpen()) return;  // the editor holds unsaved changes
         touch.setOpacity(settings.touchOpacity());
         touch.setFixedStick(settings.fixedStick());
@@ -1444,6 +1490,15 @@ public final class GameActivity extends SDLActivity
             nativeSetRemakeFeatures(settings.remakeFeatures());
             nativeSetQuickSlots(settings.quickSlotsOn());
             nativeSetGeckoAsm(settings.geckoAsmOn());
+            if (macroBridge) {
+                try {
+                    nativeSetMacroEnabled(settings.macroButtons());
+                    nativeSetMacros(settings.macroJson());
+                } catch (UnsatisfiedLinkError e) {
+                    macroBridge = false;
+                    Log.e(TAG, "macro bridge missing from libmain.so", e);
+                }
+            }
             nativeSetSpeedrunMode(settings.speedrunMode());
             nativeSetSpeedrunOverlay(settings.speedrunCorner(), settings.speedrunSize(), settings.speedrunOpacity(),
                     settings.speedrunShows());

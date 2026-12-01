@@ -863,6 +863,13 @@ final class AppSettings {
     boolean dynamicResolution() { return prefs.getBoolean("dynamic_resolution", false); }
     void setDynamicResolution(boolean on) { edit().putBoolean("dynamic_resolution", on).commit(); }
 
+    /** Macro Buttons gate (Settings > Controls > Macro Buttons, default Off). */
+    boolean macroButtons() { return prefs.getBoolean("macro_buttons", false); }
+    void setMacroButtons(boolean on) { edit().putBoolean("macro_buttons", on).commit(); }
+    /** Serialized JSON of up to 12 player macros (MacroStore). */
+    String macroJson() { return prefs.getString("macro_json", ""); }
+    void setMacroJson(String json) { edit().putString("macro_json", json == null ? "" : json).commit(); }
+
     /** Beta only: why the Beta ended, once BetaGate has seen it end (kept, so going offline won't reopen it). */
     /**
      * Why this Beta ended, or null. Kept with the versionCode it was seen on: an update installed over

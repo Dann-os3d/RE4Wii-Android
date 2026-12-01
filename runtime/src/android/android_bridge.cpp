@@ -8,6 +8,8 @@
 #include "custom_cheats.h"
 #include "game_tweaks.h"
 #include "gecko/gecko_gate.h"
+#include "macro/macro_gate.h"
+#include "macro/macro_player.h"
 #include "remake_gate.h"
 #include "minimap.h"
 #include "crosshair.h"
@@ -96,6 +98,32 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetTouchSticks(
     JNIEnv*, jclass, jfloat leftX, jfloat leftY, jfloat rightX, jfloat rightY)
 {
     VirtualRemote::SetTouchSticks(leftX, leftY, rightX, rightY);
+}
+
+// GameActivity.nativeSetMacroEnabled: Settings > Controls > Macro Buttons gate (default Off).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetMacroEnabled(JNIEnv*, jclass, jboolean on)
+{
+    Macro::SetSetting(on == JNI_TRUE);
+}
+
+// GameActivity.nativeSetMacros: JSON definition of up to 12 macros (Macro::SetMacrosJson).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetMacros(JNIEnv* env, jclass, jstring json)
+{
+    const char* text = json != nullptr ? env->GetStringUTFChars(json, nullptr) : nullptr;
+    Macro::SetMacrosJson(text != nullptr ? text : "");
+    if (text != nullptr) env->ReleaseStringUTFChars(json, text);
+}
+
+// GameActivity.nativeMacroButton: macro button press/release (id 0..11, or < 0 to stop all).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeMacroButton(JNIEnv*, jclass, jint id, jboolean down)
+{
+    Macro::SetButtonState(static_cast<int>(id), down == JNI_TRUE);
+}
+
+// GameActivity.nativeActiveMacro: currently active macro id (0..11) or -1.
+JNIEXPORT jint JNICALL Java_com_shiinobu_re4_GameActivity_nativeActiveMacro(JNIEnv*, jclass)
+{
+    return static_cast<jint>(Macro::ActiveMacroId());
 }
 
 // GameActivity.nativeSetGyroAim: gyro aiming tilt (-1..1, +y up), gated natively on aiming from any source.

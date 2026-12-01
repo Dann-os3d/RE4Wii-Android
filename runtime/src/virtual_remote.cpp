@@ -2,6 +2,9 @@
 
 #include "cheats.h"
 #include "game_tweaks.h"
+#include "host_suspend.h"
+#include "macro/macro_gate.h"
+#include "macro/macro_player.h"
 
 #include "input_bindings.h"
 #include "keybinds.h"
@@ -1489,6 +1492,42 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         plusFrom(2, "the touch controls", touch);
         merge(touch);
         merge(AutomationIntent());
+        if (Macro::On()) {
+            static bool s_macroWasActive = false;
+            const bool allowPlay = GameTweaks::FreePlay() && !GameTweaks::MenuScreen() &&
+                                   !GameTweaks::EventRunning() && !InputBindings::InputBlocked() &&
+                                   !HostSuspend::Paused();
+            const bool homePressed = (intent.cl & kClHome) != 0;
+            const Macro::Output m = Macro::SampleAndAdvance(allowPlay, homePressed);
+            if (m.active) {
+                const uint32_t realCl = intent.cl;
+                intent.cl |= m.cl;
+                intent.triggerL = std::max(intent.triggerL, m.triggerL);
+                intent.triggerR = std::max(intent.triggerR, m.triggerR);
+                if (m.hasLStick) {
+                    intent.lStick[0] = m.lStick[0];
+                    intent.lStick[1] = m.lStick[1];
+                }
+                if (m.hasRStick) {
+                    intent.rStick[0] = m.rStick[0];
+                    intent.rStick[1] = m.rStick[1];
+                }
+                if (Macro::LogEnabled()) {
+                    static uint64_t s_logFrame = 0;
+                    RT_LOGF(RT_TAG_RUNTIME,
+                            "[macro] f=%llu id=%d step=%d sf=%d gap=%d real=0x%04x macro=0x%04x merged=0x%04x ls=(%.2f,%.2f)\n",
+                            static_cast<unsigned long long>(++s_logFrame), m.activeId, m.stepIndex, m.frameInStep,
+                            m.inGap ? 1 : 0, realCl, m.cl, intent.cl, intent.lStick[0], intent.lStick[1]);
+                }
+                s_macroWasActive = true;
+            } else if (s_macroWasActive) {
+                s_macroWasActive = false;
+                if (Macro::LogEnabled()) {
+                    RT_LOGF(RT_TAG_RUNTIME, "[macro] idle after stop: real=0x%04x merged=0x%04x\n", intent.cl,
+                            intent.cl);
+                }
+            }
+        }
         const Intent mouse = MouseButtonsLocked();
         plusFrom(3, "the mouse", mouse);
         merge(mouse);

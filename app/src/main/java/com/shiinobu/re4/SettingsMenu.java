@@ -1812,6 +1812,20 @@ final class SettingsMenu {
                 Tr.t("Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), otherwise the phone."),
                 new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller"), Tr.t("Off")},
                 settings.gameVibration(), true, which -> settings.setGameVibration(which));
+
+        group(Tr.t("Macro Buttons"));
+        toggleRow(Tr.t("Macro Buttons"),
+                Tr.t("Player-made on-screen buttons that combine Classic Controller inputs in game-frame steps (for example aim + fire or knife x3). Off by default. Disabled in Netplay and Speedrun Mode."),
+                settings.macroButtons(), true, on -> {
+                    settings.setMacroButtons(on);
+                    changed();
+                    show(section);
+                }, false);
+        actionRow(Tr.t("Edit Macros"), MacroEditor.summary(settings), Tr.t("Edit"),
+                () -> new MacroEditor(activity, settings, () -> {
+                    changed();
+                    show(section);
+                }, activity instanceof MacroEditor.RecorderHost ? (MacroEditor.RecorderHost) activity : null).show());
     }
 
     static final float[] SENSITIVITIES = AppSettings.SENS_STEPS;

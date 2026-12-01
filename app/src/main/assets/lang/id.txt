@@ -1039,3 +1039,53 @@ invalid ASM payload length	panjang payload ASM tidak valid
 invalid XOR patch length	panjang patch XOR tidak valid
 invalid F6 search length	panjang pencarian F6 tidak valid
 Custom Codes (Settings > Cheats > Custom Codes and F10): paste your own Dolphin Gecko data codes, plus an optional Gecko ASM Codes switch (default Off) that runs C0/C2/C6/F2/F4/F6 and code-patching codes through a PowerPC interpreter with per-code fault isolation; automatically turned off after a crash.	Kode Kustom (Pengaturan > Cheat > Kode Kustom dan F10): tempel kode data Gecko Dolphin Anda sendiri, ditambah sakelar opsional Kode ASM Gecko (bawaan Mati) yang menjalankan C0/C2/C6/F2/F4/F6 dan patch kode melalui interpreter PowerPC dengan isolasi kesalahan per kode; otomatis dimatikan setelah crash.
+
+Macro Buttons	Tombol Makro
+Player-made on-screen buttons that combine Classic Controller inputs in game-frame steps (for example aim + fire or knife x3). Off by default. Disabled in Netplay and Speedrun Mode.	Tombol layar buatan pemain yang menggabungkan input Classic Controller dalam langkah frame game (misalnya bidik + tembak atau pisau x3). Mati secara bawaan. Dinonaktifkan di Netplay dan Mode Speedrun.
+Edit Macros	Ubah Makro
+Edit	Ubah
+No macros yet. Create up to 12 custom buttons.	Belum ada makro. Buat hingga 12 tombol kustom.
+macros	makro
+Create on-screen buttons that run Classic Controller steps in game frames. Place them with Edit Layout.	Buat tombol layar yang menjalankan langkah Classic Controller dalam frame game. Atur posisinya di Ubah Tata Letak.
+No macros yet. Tap Add Macro to create one or pick a preset.	Belum ada makro. Ketuk Tambah Makro untuk membuat baru atau pilih preset.
+steps	langkah
+Add Macro	Tambah Makro
+Record Touch (10 s)	Rekam Sentuh (10 dtk)
+Start blank or pick a ready-made combo to customise.	Mulai kosong atau pilih kombo siap pakai untuk diubah.
+Blank Macro	Makro Kosong
+Aim + Fire	Bidik + Tembak
+Knife x3	Pisau x3
+Turn 180 + Run	Putar 180 + Lari
+Reload + Aim	Isi Ulang + Bidik
+Macro	Makro
+Recording touch input for up to 10 s...	Merekam input sentuh hingga 10 dtk...
+No touch input recorded.	Tidak ada input sentuh yang terekam.
+Recorded	Rekaman
+Macro name	Nama makro
+Button Label (max 6)	Label Tombol (maks 6)
+Trigger Mode	Mode Pemicu
+Press	Tekan
+Hold	Tahan
+Toggle	Sakelar
+Button Icon	Ikon Tombol
+Label	Label
+Fire	Tembak
+Aim	Bidik
+Knife	Pisau
+Run	Lari
+Case	Koper
+Map	Peta
+Options	Opsi
+Steps	Langkah
+Press plays once, Hold repeats while held, Toggle starts and stops.	Tekan menjalankan sekali, Tahan mengulang selama ditahan, Sakelar menyalakan dan mematikan.
+Add Step	Tambah Langkah
+Delete Macro	Hapus Makro
+Buttons (multi-select)	Tombol (pilih banyak)
+App Action	Aksi Aplikasi
+Cycle Laser Color	Ganti Warna Laser
+Laser	Laser
+Wait	Tunggu
+Hold Frames (game frames)	Frame Tahan (frame game)
+Gap Frames (release after)	Frame Jeda (lepas setelahnya)
+Step	Langkah
+Macro Buttons (Settings > Controls > Macro Buttons, off by default): create up to 12 custom on-screen buttons with up to 32 game-frame steps (Classic buttons, 8-way sticks, hold/gap frames, Press/Hold/Toggle, optional 10 s touch recording) and place them with Edit Layout. Disabled in Netplay and Speedrun Mode.	Tombol Makro (Pengaturan > Kontrol > Tombol Makro, mati secara bawaan): buat hingga 12 tombol layar kustom dengan hingga 32 langkah frame game (tombol Classic, stik 8 arah, frame tahan/jeda, Tekan/Tahan/Sakelar, opsional rekam sentuh 10 dtk) dan atur posisinya lewat Ubah Tata Letak. Dinonaktifkan di Netplay dan Mode Speedrun.

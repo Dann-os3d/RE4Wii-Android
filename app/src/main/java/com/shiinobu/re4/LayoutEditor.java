@@ -70,7 +70,7 @@ final class LayoutEditor implements TouchControlsView.EditListener {
         // Hide or show the selected control (beside its name; the bottom row is full).
         hideChip = chip(Tr.t("Hide"), v -> {
             final String key = touch.selected();
-            if (!TouchControlsView.canHide(key)) return;
+            if (!touch.canHideElement(key)) return;
             touch.setHidden(key, !touch.isHidden(key));
             refresh();
         });
@@ -223,7 +223,7 @@ final class LayoutEditor implements TouchControlsView.EditListener {
 
     private void refresh() {
         final String key = touch.selected();
-        selection.setText(key != null ? TouchControlsView.nameOf(key) : Tr.t("All Controls"));
+        selection.setText(key != null ? touch.nameOfElement(key) : Tr.t("All Controls"));
         showSize(key != null ? Math.round(touch.scaleOf(key) * 100) : 100);
         quiet = true;
         opacity.setProgress((Math.round(touch.opacity() * 100) - OPACITY_MIN) / STEP);
@@ -231,7 +231,7 @@ final class LayoutEditor implements TouchControlsView.EditListener {
         stickChip.setText(touch.fixedStick() ? Tr.t("Left Stick: Fixed") : Tr.t("Left Stick: Floating"));
         resetChip.setEnabled(key != null);
         resetChip.setAlpha(key != null ? 1f : 0.4f);
-        final boolean hideable = TouchControlsView.canHide(key);
+        final boolean hideable = touch.canHideElement(key);
         hideChip.setText(hideable && touch.isHidden(key) ? Tr.t("Show") : Tr.t("Hide"));
         hideChip.setVisibility(hideable ? View.VISIBLE : View.GONE);
         touch.invalidate();  // the selected control's tag says whether it is hidden

@@ -102,6 +102,7 @@ final class F10Options {
         add("auto_run", s -> s.autoRun() ? 1 : 0, (s, v) -> s.setAutoRun(asBool(v)));
         add("toggle_aim", s -> s.toggleAim() ? 1 : 0, (s, v) -> s.setToggleAim(asBool(v)));
         add("toggle_run", s -> s.toggleRun() ? 1 : 0, (s, v) -> s.setToggleRun(asBool(v)));
+        add("macro_buttons", s -> s.macroButtons() ? 1 : 0, (s, v) -> s.setMacroButtons(asBool(v)));
         add("game_vibration", AppSettings::gameVibration, (s, v) -> s.setGameVibration(asInt(v)));
         add("stick_dead_zone", AppSettings::stickDeadZone, (s, v) -> s.setStickDeadZone(asInt(v)));
         add("stick_range", AppSettings::stickRange, (s, v) -> s.setStickRange(asInt(v)));

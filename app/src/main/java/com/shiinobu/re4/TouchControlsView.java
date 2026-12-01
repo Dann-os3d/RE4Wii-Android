@@ -49,6 +49,7 @@ final class TouchControlsView extends View {
     private static final int MODE_STICK_L = 3;  // the finger holds the left stick until lifted
     private static final int MODE_STICK_R = 4;  // the same for the right stick
     private static final int MODE_CAMERA = 5;   // a drag on the empty right side turns the camera
+    private static final int MODE_MACRO = 6;    // the finger holds a macro button until lifted
 
     /** Aiming drag: finger speed (screen heights a second) that gives a full sight tilt. */
     private static final float CAMERA_FULL_SPEED = 0.35f;
@@ -91,6 +92,8 @@ final class TouchControlsView extends View {
         void onPointer(float x, float y, boolean held);
         /** Knife by Swipe: a quick swipe on the picture, +1 up (high), -1 down (low), 0 sideways. */
         void onKnifeSwipe(int dir);
+        /** Macro button pressed (down=true) or released (down=false). */
+        default void onMacroButton(int id, boolean down) {}
     }
 
     /** What the layout editor's panel follows. */
@@ -138,6 +141,27 @@ final class TouchControlsView extends View {
     }
 
     private final Button[] buttons;
+    private static final class MacroBtn {
+        final int id;
+        final String key, name, label;
+        final Path glyph;
+        float x, y, r;
+        MacroBtn(int id, String name, String label, Path glyph) {
+            this.id = id;
+            this.key = "macro_" + id;
+            this.name = name;
+            this.label = label;
+            this.glyph = glyph;
+        }
+        boolean hit(float px, float py) {
+            final float reach = r * 1.22f;
+            final float dx = px - x, dy = py - y;
+            return dx * dx + dy * dy <= reach * reach;
+        }
+    }
+    private final java.util.ArrayList<MacroBtn> macroButtons = new java.util.ArrayList<>();
+    private final SparseIntArray pointerMacroIds = new SparseIntArray();
+    private final java.util.HashSet<Integer> heldMacroIds = new java.util.HashSet<>();
     private int gearFinger = -1;  // the finger on the gear, or -1
     private final Stick leftStick = new Stick(), rightStick = new Stick();
     private float padX, padY, padR;
@@ -387,6 +411,46 @@ final class TouchControlsView extends View {
     }
     boolean overlayOpen() { return overlayOpen; }
 
+    /** Configures on-screen macro buttons; when disabled, clears them so nothing is drawn or hit. */
+    void setMacros(boolean enabled, java.util.List<MacroStore.MacroDef> defs) {
+        macroButtons.clear();
+        if (enabled && defs != null) {
+            for (MacroStore.MacroDef d : defs) {
+                if (macroButtons.size() >= MacroStore.MAX_MACROS) break;
+                final Path g = MacroStore.iconGlyph(d.icon);
+                final String lbl = d.label != null && !d.label.isEmpty() ? d.label : ("M" + (d.id + 1));
+                final String nm = d.name != null && !d.name.isEmpty() ? d.name : lbl;
+                macroButtons.add(new MacroBtn(d.id, nm, lbl, g));
+            }
+        }
+        if (macroButtons.isEmpty()) releaseMacros();
+        layoutControls(getWidth(), getHeight());
+    }
+
+    private void releaseMacros() {
+        if (heldMacroIds.isEmpty() && pointerMacroIds.size() == 0) return;
+        pointerMacroIds.clear();
+        if (listener != null) {
+            for (int id : heldMacroIds) listener.onMacroButton(id, false);
+        }
+        heldMacroIds.clear();
+    }
+
+    private MacroBtn macroByKey(String key) {
+        if (key == null || !key.startsWith("macro_")) return null;
+        for (MacroBtn m : macroButtons) {
+            if (m.key.equals(key)) return m;
+        }
+        return null;
+    }
+
+    private java.util.List<String> allElementKeys() {
+        final java.util.ArrayList<String> keys = new java.util.ArrayList<>(ELEMENTS.length + macroButtons.size());
+        java.util.Collections.addAll(keys, ELEMENTS);
+        for (MacroBtn m : macroButtons) keys.add(m.key);
+        return keys;
+    }
+
     /** Restores a layout saved from the editor ("" or garbage: the default one). */
     void setLayout(String layout) {
         custom.clear();
@@ -398,7 +462,7 @@ final class TouchControlsView extends View {
                 if (kv[0].equals("hide")) {
                     // "hide=A|minus": older builds skip this entry (not three numbers).
                     for (String key : kv[1].split("\\|")) {
-                        if (canHide(key)) hidden.add(key);
+                        if (canHide(key) || key.startsWith("macro_")) hidden.add(key);
                     }
                     continue;
                 }
@@ -436,10 +500,14 @@ final class TouchControlsView extends View {
         return key != null && !key.equals("menu") && java.util.Arrays.asList(ELEMENTS).contains(key);
     }
 
+    boolean canHideElement(String key) {
+        return canHide(key) || macroByKey(key) != null;
+    }
+
     boolean isHidden(String key) { return hidden.contains(key); }
 
     void setHidden(String key, boolean hide) {
-        if (!canHide(key)) return;
+        if (!canHideElement(key)) return;
         if (hide) hidden.add(key);
         else hidden.remove(key);
         dropSprites();
@@ -485,6 +553,7 @@ final class TouchControlsView extends View {
     void release() {
         pointerModes.clear();
         pointerBits.clear();
+        releaseMacros();
         cameraId = -1;
         removeCallbacks(cameraIdle);
         releaseStick(leftStick);
@@ -567,6 +636,20 @@ final class TouchControlsView extends View {
         place(HOME, w / 2f + 0.5f * centreGap, centreY, centreR);
         place(PLUS, w / 2f + 1.5f * centreGap, centreY, centreR);
 
+        // Default positions for enabled macro buttons: a clean row along the upper centre.
+        if (!macroButtons.isEmpty()) {
+            final float mr = 0.058f * u, gap = 0.14f * u;
+            final int cols = Math.min(6, macroButtons.size());
+            for (int i = 0; i < macroButtons.size(); ++i) {
+                final MacroBtn m = macroButtons.get(i);
+                final int row = i / 6, col = i % 6;
+                final int rowCols = row == 0 ? cols : Math.min(6, macroButtons.size() - row * 6);
+                m.r = mr;
+                m.x = w / 2f + (col - (rowCols - 1) / 2f) * gap;
+                m.y = (0.14f + row * 0.14f) * u;
+            }
+        }
+
         final float[] group = custom.get("face");
         if (group != null) transformFace(group[0] * w, group[1] * h, group[2], fx, fy);
         for (java.util.Map.Entry<String, float[]> e : custom.entrySet()) {
@@ -641,6 +724,8 @@ final class TouchControlsView extends View {
 
     /** {centre x, centre y, radius} of an element as laid out now. */
     float[] bounds(String key) {
+        final MacroBtn mb = macroByKey(key);
+        if (mb != null) return new float[] {mb.x, mb.y, mb.r};
         switch (key) {
             case "lstick": return new float[] {leftStick.homeX, leftStick.homeY, leftStick.r};
             case "rstick": return new float[] {rightStick.homeX, rightStick.homeY, rightStick.r};
@@ -650,6 +735,12 @@ final class TouchControlsView extends View {
                 return new float[] {b.x, b.y, Math.max(b.r, b.halfWidth)};
             }
         }
+    }
+
+    String nameOfElement(String key) {
+        final MacroBtn mb = macroByKey(key);
+        if (mb != null) return mb.name;
+        return nameOf(key);
     }
 
     /** The name the editor shows for an element. */
@@ -675,6 +766,13 @@ final class TouchControlsView extends View {
 
     /** Moves an element's centre to (x, y) and multiplies its size by scale (from the default). */
     private void transform(String key, float x, float y, float scale) {
+        final MacroBtn mb = macroByKey(key);
+        if (mb != null) {
+            mb.x = x;
+            mb.y = y;
+            mb.r *= scale;
+            return;
+        }
         switch (key) {
             case "lstick": leftStick.x = x; leftStick.y = y; leftStick.r *= scale; break;
             case "rstick": rightStick.x = x; rightStick.y = y; rightStick.r *= scale; break;
@@ -705,7 +803,7 @@ final class TouchControlsView extends View {
     private String elementAt(float x, float y) {
         String best = null;
         float bestDistance = Float.MAX_VALUE;
-        for (String key : ELEMENTS) {
+        for (String key : allElementKeys()) {
             if (key.equals("rstick") && !rightStickShown()) continue;
             final float[] b = bounds(key);
             final float reach = Math.max(b[2] * 1.15f, 0.06f * getHeight());  // small ones stay easy to grab
@@ -735,15 +833,17 @@ final class TouchControlsView extends View {
     /** Remembers every size, so scaleAll can scale them together from there. */
     void beginScaleAll() {
         scaleSnapshot.clear();
-        for (String key : ELEMENTS) scaleSnapshot.put(key, scaleOf(key));
+        for (String key : allElementKeys()) scaleSnapshot.put(key, scaleOf(key));
     }
 
     /** Every element at its size from beginScaleAll times `factor`, each kept within the limits. */
     void scaleAll(float factor) {
         if (scaleSnapshot.isEmpty()) beginScaleAll();
-        for (String key : ELEMENTS) {
+        for (String key : allElementKeys()) {
             final float[] b = bounds(key);
-            custom.put(key, new float[] {b[0] / getWidth(), b[1] / getHeight(), clampScale(scaleSnapshot.get(key) * factor)});
+            final Float base = scaleSnapshot.get(key);
+            custom.put(key, new float[] {b[0] / getWidth(), b[1] / getHeight(),
+                    clampScale((base != null ? base : 1f) * factor)});
         }
         layoutControls(getWidth(), getHeight());
     }
@@ -813,7 +913,7 @@ final class TouchControlsView extends View {
             float bestX = snap, bestY = snap;
             if (Math.abs(x - getWidth() / 2f) < bestX) { bestX = Math.abs(x - getWidth() / 2f); guideX = getWidth() / 2f; }
             if (Math.abs(y - getHeight() / 2f) < bestY) { bestY = Math.abs(y - getHeight() / 2f); guideY = getHeight() / 2f; }
-            for (String key : ELEMENTS) {
+            for (String key : allElementKeys()) {
                 if (key.equals(selected)) continue;
                 final float[] o = bounds(key);
                 if (Math.abs(x - o[0]) < bestX) { bestX = Math.abs(x - o[0]); guideX = o[0]; }
@@ -926,6 +1026,22 @@ final class TouchControlsView extends View {
                 releaseStick(mode == MODE_STICK_L ? leftStick : rightStick);
                 sendSticks();
                 invalidate();
+            } else if (mode == MODE_MACRO) {
+                final int macroId = pointerMacroIds.get(id, -1);
+                pointerMacroIds.delete(id);
+                if (macroId >= 0) {
+                    boolean stillHeld = false;
+                    for (int k = 0; k < pointerMacroIds.size(); ++k) {
+                        if (pointerMacroIds.valueAt(k) == macroId) {
+                            stillHeld = true;
+                            break;
+                        }
+                    }
+                    if (!stillHeld && heldMacroIds.remove(macroId)) {
+                        if (listener != null) listener.onMacroButton(macroId, false);
+                        invalidate();
+                    }
+                }
             }
             pointerModes.delete(id);
             pointerBits.delete(id);
@@ -951,7 +1067,26 @@ final class TouchControlsView extends View {
         }
     }
 
+    private MacroBtn macroAt(float x, float y) {
+        if (!showsControls() || macroButtons.isEmpty()) return null;
+        for (MacroBtn m : macroButtons) {
+            if (live(m.key) && m.hit(x, y)) return m;
+        }
+        return null;
+    }
+
     private void press(int id, float x, float y) {
+        final MacroBtn hitMacro = macroAt(x, y);
+        if (hitMacro != null) {
+            pointerModes.put(id, MODE_MACRO);
+            pointerMacroIds.put(id, hitMacro.id);
+            if (heldMacroIds.add(hitMacro.id)) {
+                if (haptics) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                if (listener != null) listener.onMacroButton(hitMacro.id, true);
+                invalidate();
+            }
+            return;
+        }
         if (live("lstick") && onStick(leftStick, x, y)) {
             pointerModes.put(id, MODE_STICK_L);
             leftStick.finger = id;
@@ -1308,6 +1443,18 @@ final class TouchControlsView extends View {
             sprite(canvas, key(1, b.bit, down ? 1 : 0), b.x, b.y, halfW, 42f * unit, true,
                     (c, x, y) -> drawButton(c, b, x, y));
         }
+        if (!macroButtons.isEmpty()) {
+            final int runningMacro = editing ? -1 : GameActivity.activeMacroId();
+            for (MacroBtn m : macroButtons) {
+                if (!drawsControl(m.key)) continue;
+                final boolean down = heldMacroIds.contains(m.id) || runningMacro == m.id;
+                final float unit = m.r / 38f;
+                final float halfW = 42f * unit;
+                sprite(canvas, key(5, m.id, down ? 1 : 0), m.x, m.y, halfW, halfW, true,
+                        (c, x, y) -> icons.button(c, 0x10000 + m.id, m.glyph, m.glyph == null ? m.label : null,
+                                m.glyph != null ? m.label : null, x, y, m.r, down, true, false));
+            }
+        }
         icons.setOpacity(opacity);
         if (editing) drawEditMarks(canvas);
     }
@@ -1408,7 +1555,7 @@ final class TouchControlsView extends View {
         stroke.setPathEffect(dash);
         stroke.setStrokeWidth(1.2f * density);
         stroke.setColor(Color.argb(90, 255, 255, 255));
-        for (String key : ELEMENTS) {
+        for (String key : allElementKeys()) {
             if (key.equals(selected) || (key.equals("rstick") && !rightStickShown())) continue;
             final float[] b = bounds(key);
             canvas.drawCircle(b[0], b[1], b[2] * 1.12f, stroke);
@@ -1424,7 +1571,7 @@ final class TouchControlsView extends View {
         stroke.setStrokeWidth(2.5f * density);
         canvas.drawCircle(b[0], b[1], b[2] * 1.12f, stroke);
         // Its name and size in a tag above it (below it when it sits at the top).
-        final String tag = nameOf(selected) + "  " + Math.round(scaleOf(selected) * 100) + "%"
+        final String tag = nameOfElement(selected) + "  " + Math.round(scaleOf(selected) * 100) + "%"
                 + (hidden.contains(selected) ? " · " + Tr.t("Hidden") : "");
         text.setTextSize(12f * density);
         final float tw = text.measureText(tag) + 16f * density, th = 22f * density;

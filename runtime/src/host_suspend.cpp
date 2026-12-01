@@ -2,6 +2,7 @@
 
 #include "det_clock.h"
 #include "guest_interrupt_context.h"
+#include "macro/macro_player.h"
 #include "memory.h"
 #include "runtime_log.h"
 
@@ -93,6 +94,7 @@ void TestSchedule() {
 } // namespace
 
 void RequestPause(bool backup) {
+    Macro::StopAll("pause");
     std::lock_guard<std::mutex> lock(g_mutex);
     g_pauseWanted = true;
     g_backupWanted = g_backupWanted || backup;
@@ -100,6 +102,7 @@ void RequestPause(bool backup) {
 }
 
 void RequestPauseWithTick(void (*tick)()) {
+    Macro::StopAll("pause");
     std::lock_guard<std::mutex> lock(g_mutex);
     g_pauseWanted = true;
     g_pausedTick = tick;
