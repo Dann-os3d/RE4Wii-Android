@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cmath>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -85,10 +86,58 @@ void create_context() noexcept {
   add_overlay_fonts(io);
 }
 
+// ImGui reports text-input (IME) changes from EndFrame, which runs on the frame worker. On Windows
+// SDL_Start/StopTextInput call ImmAssociateContext, which SendMessage()s the window thread; that thread
+// may be waiting for the frame worker (F10 paused tick), so the call deadlocked. Queue the request here
+// and apply it from poll_events() on the window thread.
+struct PendingIme {
+  bool dirty = false;
+  bool wantVisible = false;
+  SDL_Rect rect{};
+};
+static std::mutex g_imeMutex;
+static PendingIme g_pendingIme;
+static SDL_Window* g_imeWindow = nullptr;  // window thread only
+
+static void queue_ime_data(ImGuiContext*, ImGuiViewport* viewport, ImGuiPlatformImeData* data) {
+  std::lock_guard lock(g_imeMutex);
+  g_pendingIme.dirty = true;
+  g_pendingIme.wantVisible = data->WantVisible;
+  g_pendingIme.rect = SDL_Rect{
+      static_cast<int>(data->InputPos.x - viewport->Pos.x),
+      static_cast<int>(data->InputPos.y - viewport->Pos.y + data->InputLineHeight),
+      1,
+      static_cast<int>(data->InputLineHeight),
+  };
+}
+
+void apply_pending_ime() noexcept {
+  PendingIme ime;
+  {
+    std::lock_guard lock(g_imeMutex);
+    if (!g_pendingIme.dirty) {
+      return;
+    }
+    ime = g_pendingIme;
+    g_pendingIme.dirty = false;
+  }
+  SDL_Window* window = window::get_sdl_window();
+  if ((!ime.wantVisible || g_imeWindow != window) && g_imeWindow != nullptr) {
+    SDL_StopTextInput(g_imeWindow);
+    g_imeWindow = nullptr;
+  }
+  if (ime.wantVisible && window != nullptr) {
+    SDL_SetTextInputArea(window, &ime.rect, 0);
+    SDL_StartTextInput(window);
+    g_imeWindow = window;
+  }
+}
+
 void initialize() noexcept {
   ZoneScoped;
   SDL_Renderer* renderer = window::get_sdl_renderer();
   ImGui_ImplSDL3_InitForSDLRenderer(window::get_sdl_window(), renderer);
+  ImGui::GetPlatformIO().Platform_SetImeDataFn = queue_ime_data;
   g_useSdlRenderer = renderer != nullptr;
   if (g_useSdlRenderer) {
     ImGui_ImplSDLRenderer3_Init(renderer);

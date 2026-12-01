@@ -375,6 +375,7 @@ void process_event(SDL_Event& event) {
 
 const AuroraEvent* poll_events() {
   g_events.clear();
+  imgui::apply_pending_ime();
   SDL_Event event;
   // Clear out the previous scroll values to prevent ghost input
   input::set_mouse_scroll(0, 0);

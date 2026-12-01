@@ -14,6 +14,8 @@ void initialize() noexcept;
 void shutdown() noexcept;
 
 void process_event(const SDL_Event& event) noexcept;
+// Window thread only: applies the text-input (IME) state ImGui queued from the frame worker.
+void apply_pending_ime() noexcept;
 bool wants_capture_event(const SDL_Event& event) noexcept;
 void new_frame(const AuroraWindowSize& size) noexcept;
 // Build this frame's ImGui draw data. Idempotent for the rest of the frame: the lists are built

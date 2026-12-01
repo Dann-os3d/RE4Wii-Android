@@ -3922,6 +3922,8 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         // Escape is the game's + (its pause menus, Keybinds); here it only closes the F10 bar
         // or the quit prompt.
         if (!g_rebind.active && !f10::ModalOpen() && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
+            // Only swallow the press when it closed something; otherwise it must reach the game as +.
+            bool consumed = true;
             if (g_exitPromptOpen) {
                 g_exitPromptOpen = false;
             } else if (g_topBarVisible) {
@@ -3930,9 +3932,13 @@ void HandleEvents(const AuroraEvent* events) noexcept {
                     f10::g_customCrashNoticeShown = false;
                     CustomCheats::ClearDisabledAfterCrash();
                 }
+            } else {
+                consumed = false;
             }
-            Keybinds::SuppressUntilReleased();
-            ApplyInputBlockState();
+            if (consumed) {
+                Keybinds::SuppressUntilReleased();
+                ApplyInputBlockState();
+            }
         }
         if (IsMouseActivity(ev->sdl)) {
             g_lastMouseActivity = Clock::now();
