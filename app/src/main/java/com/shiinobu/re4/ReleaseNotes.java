@@ -35,10 +35,8 @@ final class ReleaseNotes {
     }
 
     private static final Entry[] ALL = {
-        new Entry("2.0", "Settings redesign, Stable and Experimental builds, smoother 60 FPS", "2026-11-26",
+        new Entry("2.0", "Settings redesign, mods, smoother 60 FPS", "2026-12-02",
                 new String[] {
-                    "Two downloads: Stable (re4wii-2.0-android-arm64.apk, recommended) and Experimental (re4wii-2.0-android-arm64-experimental.apk, built with a newer code translator; not proven faster yet). Experimental shows \"Experimental\" next to the version.",
-                    "Updates from inside the app always install Stable. On Experimental, a notice asks first: Install Stable, or Download Experimental to get the new Experimental yourself.",
                     "Settings redesigned with tabs on the left, sub-tabs per section, and an info button (i) on every setting explaining what it does.",
                     "Controls reorganised into Touch, Gyro, Gamepad, Keyboard & Mouse, and Comfort; Camera by Touch combines the touch camera choices into Off, Turn Leon, and Look Around.",
                     "Separate Camera Sensitivity, Aim Sensitivity, and vertical invert options for Touch, Gyro, Gamepad, Keyboard, and Mouse (default 100% keeps the same feel; existing values carry over automatically).",
