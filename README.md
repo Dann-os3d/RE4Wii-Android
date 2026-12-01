@@ -204,7 +204,6 @@ This project is built on WiiCompiled. It came here through our Sengoku Basara 2 
 - **[WiiCompiled](https://github.com/patchzyy/Wiicompiled)** by patchzyy and contributors: the static recompiler and runtime underneath this port.
 - **b2hwii-android**: our Sengoku Basara 2 Heroes port, the direct base of this code.
 - **WitherBlitz**: parts of the runtime and the Android app (GPLv3).
-- **datfooldive**: the touch button design.
 - **[Jude (@YlPorts)](https://github.com/YlPorts)**: the Android draw-count and Mali GPU changes.
 - **[KartPad](https://github.com/chrissotraidis/kartpad)**: WiiCompiled on Android, whose approach and game-file import steps this port follows.
 - **[aurora](https://github.com/encounter/aurora)** by Luke Street: the GX rendering and windowing backend.

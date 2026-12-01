@@ -1919,7 +1919,7 @@ final class SettingsMenu {
     }
 
     // --- rows ------------------------------------------------------------------------------------
-    // Dear ImGui rows, as hikki's DefJam menu: the name on the left in capitals, the control on the
+    // Dear ImGui rows: the name on the left in capitals, the control on the
     // right (a stepper, a checkbox, a slider or a button). The lines about each setting are not shown
     // in the game: the menu stays short and calm.
 

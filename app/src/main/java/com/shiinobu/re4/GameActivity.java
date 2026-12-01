@@ -1253,10 +1253,9 @@ public final class GameActivity extends SDLActivity
                         if (closeMenu != null) closeMenu.run();
                     }));
         }
-        rows.valueRow(Tr.t("Credits"), "xu@shiinobu · hikki@datfooldive", Tr.t("Open"), () ->
+        rows.valueRow(Tr.t("Credits"), "xu@shiinobu", Tr.t("Open"), () ->
                 new Sheet(this, Tr.t("Credits"), null)
                         .paragraph(Tr.t("Port by xu@shiinobu, with the help of WiiCompiled's code."))
-                        .paragraph(Tr.t("Menu and touch button design, and the Unlock All idea, by hikki@datfooldive."))
                         .paragraph(Tr.t("Methods and ideas (the minimap above all, Play As and 60 FPS) from CubeEvil4-Android by Andiweli "
                                 + "(github.com/Andiweli/CubeEvil4-Android)."))
                         .paragraph(Tr.t("Function and structure names from the adonis-singh/re4 decompilation "
@@ -1900,7 +1899,7 @@ public final class GameActivity extends SDLActivity
     }
 
     /**
-     * The in-game menu, as an ImGui window over the dimmed game (the look hikki made for DefJam): a
+     * The in-game menu, as an ImGui window over the dimmed game (Dear ImGui look): a
      * title bar, the sections as a row of tabs, their settings, and the actions in the footer. What the
      * game can change while playing applies at once; settings read only at start carry a "*".
      */
@@ -1947,7 +1946,7 @@ public final class GameActivity extends SDLActivity
             window.setBackground(Ui.box(a, Ui.WINDOW, Ui.BORDER, 0));
             window.setPadding(1, 1, 1, 1);
             window.addView(Ui.titleBar(a, Tr.t("Settings"),
-                    "port by xu@shiinobu · designed by hikki@datfooldive"), Ui.matchWidth(0));
+                    "port by xu@shiinobu"), Ui.matchWidth(0));
 
             final android.widget.LinearLayout root = new android.widget.LinearLayout(a);
             root.setOrientation(android.widget.LinearLayout.VERTICAL);

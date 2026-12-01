@@ -22,8 +22,7 @@ import android.widget.TextView;
 
 /**
  * The app's look, shared by the start screen, the in-game menu and every dialog: Dear ImGui's default
- * dark style (square corners, one pixel borders, blue frames and grabs), after the menu hikki
- * (datfooldive) made for DefJam-FFNY-Android. Every view is built in code.
+ * dark style (square corners, one pixel borders, blue frames and grabs). Every view is built in code.
  */
 final class Ui {
     private Ui() {}
