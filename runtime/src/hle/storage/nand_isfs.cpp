@@ -707,14 +707,16 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             
             case ISFS_IOCTL_GETSTATS: {
                 // Return filesystem stats (fake values)
+                // IOS layout (Dolphin NandStats): cluster size, free / used / bad / reserved
+                // clusters, free / used inodes. A roomy NAND, so NANDCheck never runs short.
                 if (outBufPtr && outLen >= 0x1c) {
-                    Memory::Write32(outBufPtr + 0x00, 0x200000);  // Total blocks
-                    Memory::Write32(outBufPtr + 0x04, 0x100000);  // Free blocks
-                    Memory::Write32(outBufPtr + 0x08, 0);         // Used blocks
-                    Memory::Write32(outBufPtr + 0x0C, 0);         // Bad blocks
-                    Memory::Write32(outBufPtr + 0x10, 0);         // Reserved blocks
-                    Memory::Write32(outBufPtr + 0x14, 0x20);      // Block size
-                    Memory::Write32(outBufPtr + 0x18, 0);         // Free inodes
+                    Memory::Write32(outBufPtr + 0x00, 0x4000);  // cluster size
+                    Memory::Write32(outBufPtr + 0x04, 0x6000);  // free clusters
+                    Memory::Write32(outBufPtr + 0x08, 0x1000);  // used clusters
+                    Memory::Write32(outBufPtr + 0x0C, 0);       // bad clusters
+                    Memory::Write32(outBufPtr + 0x10, 0);       // reserved clusters
+                    Memory::Write32(outBufPtr + 0x14, 0x1000);  // free inodes
+                    Memory::Write32(outBufPtr + 0x18, 0x400);   // used inodes
                 }
                 return ISFS_OK;
             }
@@ -1056,6 +1058,68 @@ static int32_t HandleIsfsReadDir(uint32_t numIn, uint32_t numOut, uint32_t vecto
     return ISFS_OK;
 }
 
+// ISFS_GetUsage: in = a directory path, out = the 16 KiB clusters and the inodes used under it
+// (the directory itself counts, as on IOS). The SDK's NANDCheck adds what a save is about to write
+// to these and compares the sum with the title's quota. This used to return OK without writing
+// either output, so NANDCheck read stack leftovers and the game refused a new save slot after two
+// or three ("free up space", GitHub #46 / #54).
+static constexpr uint64_t kIsfsClusterSize = 0x4000;
+static constexpr size_t kIsfsMaxNameLength = 12;
+
+static void CountIsfsUsage(const std::filesystem::path& dir, uint32_t& clusters, uint32_t& inodes,
+                           int depth) {
+    ++inodes;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = HostPathText(entry.path().filename());
+        if (name.empty() || name.size() > kIsfsMaxNameLength) {
+            continue;  // host-only files (write shadows) do not exist on a real NAND
+        }
+        std::error_code typeError;
+        if (entry.is_directory(typeError)) {
+            if (depth < 8) {
+                CountIsfsUsage(entry.path(), clusters, inodes, depth + 1);
+            }
+            continue;
+        }
+        ++inodes;
+        std::error_code sizeError;
+        const uint64_t size = entry.file_size(sizeError);
+        if (!sizeError) {
+            clusters += static_cast<uint32_t>((size + kIsfsClusterSize - 1) / kIsfsClusterSize);
+        }
+    }
+}
+
+static int32_t HandleIsfsGetUsage(uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
+    if (numIn != 1 || numOut != 2) {
+        LogNandWarning("IOS_Ioctlv", "GETUSAGE unsupported vector shape numIn=%u numOut=%u", numIn, numOut);
+        return ISFS_EINVAL;
+    }
+    const IosVector pathVec = ReadIosVector(vectorPtr, 0);
+    const IosVector clustersOut = ReadIosVector(vectorPtr, 1);
+    const IosVector inodesOut = ReadIosVector(vectorPtr, 2);
+    if (clustersOut.size < 4 || !Memory::Contains(clustersOut.address, 4) ||
+        inodesOut.size < 4 || !Memory::Contains(inodesOut.address, 4)) {
+        return ISFS_EINVAL;
+    }
+    const std::string wiiPath = ReadGuestCString(pathVec.address, 64);
+    if (wiiPath.empty()) {
+        return ISFS_EINVAL;
+    }
+    const std::filesystem::path hostPath = TranslateNandPath(wiiPath.c_str());
+    if (!IsDirectory(hostPath)) {
+        return ISFS_ENOENT;
+    }
+    uint32_t clusters = 0;
+    uint32_t inodes = 0;
+    CountIsfsUsage(hostPath, clusters, inodes, 0);
+    Memory::Write32(clustersOut.address, clusters);
+    Memory::Write32(inodesOut.address, inodes);
+    LogNandWarning("IOS_Ioctlv", "GETUSAGE %s: %u clusters, %u inodes", wiiPath.c_str(), clusters, inodes);
+    return ISFS_OK;
+}
+
 extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     uint32_t fd,
     uint32_t cmd,
@@ -1083,6 +1147,10 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
         if (cmd == ISFS_IOCTL_READDIR) {
             return HandleIsfsReadDir(numIn, numOut, vectorPtr);
         }
+        if (cmd == ISFS_IOCTL_GETUSAGE) {
+            return HandleIsfsGetUsage(numIn, numOut, vectorPtr);
+        }
+        LogNandWarning("IOS_Ioctlv", "unhandled ISFS cmd=%u numIn=%u numOut=%u", cmd, numIn, numOut);
         return ISFS_OK;
     }
 
