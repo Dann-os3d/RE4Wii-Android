@@ -580,11 +580,10 @@ final class AppSettings {
     boolean haptics() { return prefs.getBoolean("haptics", true); }
     void setHaptics(boolean on) { edit().putBoolean("haptics", on).commit(); }
     boolean touchCamera() { return prefs.getBoolean("touch_camera", false); }
-    /** TouchControlsView.STYLE_MODERN, STYLE_CLASSIC or STYLE_ITEM_LIQUID. */
-    // Defaults to Modern (matching upstream); players can optionally switch to Classic or Item Liquid.
+    /** TouchControlsView.STYLE_MODERN (default) or STYLE_ITEM_LIQUID; anything else (Classic) is Modern. */
     int touchStyle() {
-        final int s = prefs.getInt("touch_style_re4", TouchControlsView.STYLE_MODERN);
-        return s >= 0 && s <= TouchControlsView.STYLE_ITEM_LIQUID ? s : TouchControlsView.STYLE_MODERN;
+        return prefs.getInt("touch_style_re4", TouchControlsView.STYLE_MODERN) == TouchControlsView.STYLE_ITEM_LIQUID
+                ? TouchControlsView.STYLE_ITEM_LIQUID : TouchControlsView.STYLE_MODERN;
     }
     void setTouchStyle(int style) { edit().putInt("touch_style_re4", style).commit(); }
     /** TouchIcons.COLOR_*: gold, red, blue or white; A, B, X and Y keep their own colours. */
