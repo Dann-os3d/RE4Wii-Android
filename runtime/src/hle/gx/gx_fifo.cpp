@@ -226,8 +226,9 @@ void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
         const int step = GetCompSizeBytes(fmt.type);
         uint32_t addr = baseAddr;
         for (int i = 0; i < count; ++i, addr += step) {
-            comps[i] = ReadArrayComp(addr, fmt.type, fmt.frac);
+            // Ported from SB3Utage commit a8223f5: single guest read.
             rawComps[i] = ReadArrayRawComp(addr, fmt.type);
+            comps[i] = ConvertCompToFloat(rawComps[i], fmt.type, fmt.frac);
         }
         if (fmt.type == GX_F32 && VPosDiagEnabled()) {
             VPosDiagRecord(arr.base, arr.stride, index, comps, count, false);
@@ -240,8 +241,8 @@ void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
         const int step = GetCompSizeBytes(fmt.type);
         uint32_t addr = baseAddr;
         for (int i = 0; i < count; ++i, addr += step) {
-            comps[i] = ReadArrayComp(addr, fmt.type, fmt.frac);
             rawComps[i] = ReadArrayRawComp(addr, fmt.type);
+            comps[i] = ConvertCompToFloat(rawComps[i], fmt.type, fmt.frac);
         }
         SubmitAttribute(attr, comps, fmt, rawComps);
         break;
@@ -265,8 +266,8 @@ void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
         const int step = GetCompSizeBytes(fmt.type);
         uint32_t addr = baseAddr;
         for (int i = 0; i < count; ++i, addr += step) {
-            comps[i] = ReadArrayComp(addr, fmt.type, fmt.frac);
             rawComps[i] = ReadArrayRawComp(addr, fmt.type);
+            comps[i] = ConvertCompToFloat(rawComps[i], fmt.type, fmt.frac);
         }
         SubmitAttribute(attr, comps, fmt, rawComps);
         break;
@@ -454,6 +455,18 @@ void HleFifoWrite(u32 val, uint32_t sizeBytes) {
     HleFifoWriteGeneral(val, sizeBytes);
 }
 
+// Ported from SB3Utage commit a8223f5: latch the full byte size of an incomplete raw direct draw
+// packet so subsequent gather-pipe writes only append until the packet completes.
+static bool RawPacketLatchEnabled() {
+    static const bool s_on = [] {
+        const char* env = std::getenv("RE4_GX_RAW_PENDING");
+        const bool on = env == nullptr || env[0] != '0';
+        RT_LOGF(RT_TAG_GX, "raw FIFO draw latch %s\n", on ? "on" : "off");
+        return on;
+    }();
+    return s_on;
+}
+
 static void HleFifoWriteGeneral(u32 val, uint32_t sizeBytes) {
     const bool recordOnly = IsDisplayListActive();
     if (recordOnly) {
@@ -464,6 +477,7 @@ static void HleFifoWriteGeneral(u32 val, uint32_t sizeBytes) {
     auto resetFifoBuffer = [&]() {
         g_hleGxState.fifoReadOffset = 0;
         g_hleGxState.fifoByteCount = 0;
+        g_hleGxState.rawPacketBytesPending = 0;
     };
 
     auto compactFifoBuffer = [&]() {
@@ -527,6 +541,14 @@ static void HleFifoWriteGeneral(u32 val, uint32_t sizeBytes) {
     };
 
     pushBytes(val, sizeBytes == 0 ? 4 : sizeBytes);
+
+    if (g_hleGxState.rawPacketBytesPending != 0) {
+        if (!g_hleGxState.inBegin && g_hleGxState.fifoByteCount < g_hleGxState.rawPacketBytesPending &&
+            g_hleGxState.rawPacketGeneration == g_hleGxState.vtxStateGeneration) {
+            return;
+        }
+        g_hleGxState.rawPacketBytesPending = 0;
+    }
 
     // Parse raw FIFO command packets written directly to the gather pipe
     // (e.g. NW4R/G3D paths that do not call the GXBegin wrapper function).
@@ -611,6 +633,10 @@ static void HleFifoWriteGeneral(u32 val, uint32_t sizeBytes) {
             if (TryGetRawDirectFifoVertexSize(vtxFmt, rawVertexSize)) {
                 const uint32_t packetBytes = 3u + static_cast<uint32_t>(vtxCount) * rawVertexSize;
                 if (g_hleGxState.fifoByteCount < packetBytes) {
+                    if (RawPacketLatchEnabled()) {
+                        g_hleGxState.rawPacketBytesPending = packetBytes;
+                        g_hleGxState.rawPacketGeneration = g_hleGxState.vtxStateGeneration;
+                    }
                     break;
                 }
                 if (TrySubmitRawDirectFifoDraw(data, packetBytes, prim, vtxFmt, vtxCount)) {

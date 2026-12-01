@@ -297,7 +297,7 @@ extern "C" void GX__Begin_8016f0f0(uint32_t t, uint32_t vf, uint32_t nv) {
     g_hleGxState.currentVtxFmt=(GXVtxFmt)vf; g_hleGxState.currentPrim=(GXPrimitive)t;
     g_hleGxState.vertsRemaining=nv; g_hleGxState.inBegin=true; g_hleGxState.auroraBeginCalled=false;
     g_hleGxState.fifoReadOffset = 0;
-    g_hleGxState.fifoByteCount=0; g_hleGxState.ResetVertex();
+    g_hleGxState.fifoByteCount=0; g_hleGxState.rawPacketBytesPending = 0; g_hleGxState.ResetVertex();
 }
 PPC_NATIVE_OVERRIDE_VOID(801a2e94, GX__Begin_8016f0f0, (uint32_t t, uint32_t vf, uint32_t nv), (t, vf, nv));
 

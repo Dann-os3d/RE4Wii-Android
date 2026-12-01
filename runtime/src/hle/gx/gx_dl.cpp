@@ -425,6 +425,9 @@ struct DlCpWrite {
     uint32_t value = 0;
 };
 
+// Ported from SB3Utage commit 8778557: scan read-order flags.
+constexpr uint8_t kDlScanSawStateRead = 1;
+constexpr uint8_t kDlScanCpWriteAfterRead = 2;
 
 static HleGxVertexStateSnapshot CaptureGxVertexStateForCpWrites(const std::vector<DlCpWrite>& writes) {
     HleGxVertexStateSnapshot snapshot;
@@ -499,7 +502,28 @@ struct DlScanCacheRecord {
     std::vector<uint8_t> flattened{};
 };
 
+// Ported from SB3Utage commits 4bc6920 and 8778557: register-only display-list cache + scan-cache
+// slot constants shared with gx_dl_scan_v2.inc.
+constexpr unsigned kDlScanCacheSlotBits = 14;
+constexpr size_t kDlScanCacheSlots = size_t{1} << kDlScanCacheSlotBits;
+static_assert(kDlScanCacheSlots >= 2 * kDlScanCacheMaxEntries, "keep the table at most half full");
+
+struct DlRegisterOnlyEntry {
+    uint32_t listAddr = 0;
+    uint32_t nbytes = 0;
+    uint64_t writeGeneration = kDlWriteGenerationUntracked;
+};
+static_assert(sizeof(DlRegisterOnlyEntry) == 16, "four entries a cache line");
+
+constexpr unsigned kDlRegisterOnlySlotBits = 14;
+constexpr size_t kDlRegisterOnlySlots = size_t{1} << kDlRegisterOnlySlotBits;
+constexpr size_t kDlRegisterOnlyMaxEntries = kDlRegisterOnlySlots / 2;
+
 struct DlScanCacheState {
+    struct Slot {
+        uint32_t tag = 0;
+        uint32_t index = 0;
+    };
     std::unordered_map<uint64_t, DlScanCacheRecord> entries{};
     size_t storedCommandBytes = 0;
     // Direct-mapped front of `entries`: the map's find chased bucket nodes on every call, a third of
@@ -510,7 +534,15 @@ struct DlScanCacheState {
         DlScanCacheRecord* record = nullptr;
     };
     std::array<Front, 256> front{};
+    std::vector<DlRegisterOnlyEntry> registerOnly = std::vector<DlRegisterOnlyEntry>(kDlRegisterOnlySlots);
+    std::vector<uint64_t> registerOnlyDigests = std::vector<uint64_t>(kDlRegisterOnlySlots);
+    size_t registerOnlyCount = 0;
+    uint64_t registerOnlyClears = 0;
 };
+
+static size_t DlScanCacheSlot(uint64_t key) {
+    return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> (64 - kDlScanCacheSlotBits));
+}
 
 static uint64_t HashScanLayoutState() {
     if (!g_hleGxState.vtxLayoutHashDirty) {
@@ -553,6 +585,35 @@ static uint64_t DlContentDigest(const uint8_t* list, uint32_t nbytes) {
     return static_cast<uint64_t>(XXH3_64bits(list, static_cast<size_t>(nbytes)));
 }
 
+static size_t DlRegisterOnlyHome(uint32_t canonicalAddr, uint32_t nbytes) {
+    const uint64_t key = (static_cast<uint64_t>(canonicalAddr) << 32) | nbytes;
+    return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> (64 - kDlRegisterOnlySlotBits));
+}
+
+static size_t DlRegisterOnlyLocate(const DlScanCacheState& cache, uint32_t canonicalAddr, uint32_t nbytes) {
+    for (size_t i = DlRegisterOnlyHome(canonicalAddr, nbytes);; i = (i + 1) & (kDlRegisterOnlySlots - 1)) {
+        const DlRegisterOnlyEntry& entry = cache.registerOnly[i];
+        if (entry.nbytes == 0 || (entry.listAddr == canonicalAddr && entry.nbytes == nbytes)) {
+            return i;
+        }
+    }
+}
+
+static void EraseDlRegisterOnly(DlScanCacheState& cache, size_t i) {
+    constexpr size_t kMask = kDlRegisterOnlySlots - 1;
+    size_t hole = i;
+    for (size_t j = (i + 1) & kMask; cache.registerOnly[j].nbytes != 0; j = (j + 1) & kMask) {
+        const DlRegisterOnlyEntry& entry = cache.registerOnly[j];
+        const size_t home = DlRegisterOnlyHome(entry.listAddr, entry.nbytes);
+        if (((j - home) & kMask) >= ((j - hole) & kMask)) {
+            cache.registerOnly[hole] = entry;
+            cache.registerOnlyDigests[hole] = cache.registerOnlyDigests[j];
+            hole = j;
+        }
+    }
+    cache.registerOnly[hole] = DlRegisterOnlyEntry{};
+    --cache.registerOnlyCount;
+}
 
 struct DlScanCacheProbe {
     const DlScanCacheRecord* record = nullptr;
@@ -560,6 +621,50 @@ struct DlScanCacheProbe {
     bool digestValid = false;
     uint64_t writeGeneration = kDlWriteGenerationUntracked;
 };
+
+static bool ProbeDlRegisterOnlyCache(const uint8_t* list, uint32_t listAddr, uint32_t nbytes,
+                                     DlScanCacheProbe& probe) {
+    auto& cache = DlScanCache();
+    const size_t i = DlRegisterOnlyLocate(cache, CanonicalizeGxMainRamAddress(listAddr), nbytes);
+    DlRegisterOnlyEntry& entry = cache.registerOnly[i];
+    if (entry.nbytes == 0) {
+        return false;
+    }
+    if (GxGuestWrite::CanSkipDigest(entry.writeGeneration, probe.writeGeneration)) {
+        return true;
+    }
+    if (!probe.digestValid) {
+        probe.contentDigest = DlContentDigest(list, nbytes);
+        probe.digestValid = true;
+    }
+    if (cache.registerOnlyDigests[i] != probe.contentDigest) {
+        EraseDlRegisterOnly(cache, i);
+        return false;
+    }
+    entry.writeGeneration = probe.writeGeneration;
+    return true;
+}
+
+static void StoreDlRegisterOnly(uint32_t listAddr, uint32_t nbytes, uint64_t contentDigest,
+                                uint64_t writeGeneration) {
+    auto& cache = DlScanCache();
+    const uint32_t canonicalAddr = CanonicalizeGxMainRamAddress(listAddr);
+    size_t i = DlRegisterOnlyLocate(cache, canonicalAddr, nbytes);
+    if (cache.registerOnly[i].nbytes == 0) {
+        if (cache.registerOnlyCount >= kDlRegisterOnlyMaxEntries) {
+            if (++cache.registerOnlyClears <= 3 || cache.registerOnlyClears % 50 == 0) {
+                RT_LOGF(RT_TAG_GX, "dl register-only cache full (%zu lists): cleared, %llu times so far\n",
+                        cache.registerOnlyCount, static_cast<unsigned long long>(cache.registerOnlyClears));
+            }
+            std::fill(cache.registerOnly.begin(), cache.registerOnly.end(), DlRegisterOnlyEntry{});
+            cache.registerOnlyCount = 0;
+            i = DlRegisterOnlyHome(canonicalAddr, nbytes);
+        }
+        ++cache.registerOnlyCount;
+    }
+    cache.registerOnly[i] = DlRegisterOnlyEntry{canonicalAddr, nbytes, writeGeneration};
+    cache.registerOnlyDigests[i] = contentDigest;
+}
 
 static DlScanCacheProbe ProbeDlScanCache(const uint8_t* list, uint32_t listAddr, uint32_t nbytes,
                                          uint64_t layoutHash) {
@@ -822,6 +927,7 @@ struct DlMayContainDrawVisitor {
     static constexpr int kMaxDepth = 8;
     static constexpr bool kHandlesDraw = false;
 
+    bool* outHasNestedDl = nullptr;
     bool OnNop(uint8_t) { return true; }
     bool OnBpReg(const uint8_t*, uint32_t) { return true; }
     // An array base/stride write means the list is setting up indexed geometry.
@@ -834,6 +940,7 @@ struct DlMayContainDrawVisitor {
     bool OnUnknownCommand(uint8_t) { return false; }
     bool OnCallDisplayList(uint32_t addr, uint32_t size, int depth) {
         if (addr == 0 || size == 0) return true;
+        if (outHasNestedDl != nullptr) *outHasNestedDl = true;
         const uint8_t* nested = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
         if (!nested) return false;
         DlMayContainDrawVisitor child;
@@ -841,8 +948,9 @@ struct DlMayContainDrawVisitor {
     }
 };
 
-static bool DisplayListMayContainDraw(const uint8_t* data, uint32_t nbytes) {
+static bool DisplayListMayContainDraw(const uint8_t* data, uint32_t nbytes, bool* outHasNestedDl = nullptr) {
     DlMayContainDrawVisitor visitor;
+    visitor.outHasNestedDl = outHasNestedDl;
     return !WalkDisplayList(data, nbytes, visitor, 0);
 }
 
@@ -936,6 +1044,7 @@ struct DlIndexScanVisitor {
     uint32_t layoutVersion = 1;
     uint32_t layoutGeneration = NextLayoutGeneration();
     const ScanLayoutCacheEntry* pendingLayout = nullptr;
+    uint8_t* outReadOrder = nullptr;
 
     bool OnNop(uint8_t) { return true; }
     bool OnBpReg(const uint8_t*, uint32_t) { return true; }
@@ -943,6 +1052,7 @@ struct DlIndexScanVisitor {
     bool OnInvalidateVertexCache(uint8_t) { return true; }
     bool OnUnknownCommand(uint8_t) { return false; }
     bool OnCpReg(const uint8_t*, uint8_t reg, uint32_t value) {
+        if (outReadOrder && (*outReadOrder & kDlScanSawStateRead)) *outReadOrder |= kDlScanCpWriteAfterRead;
         if (outHasCpWrites) *outHasCpWrites = true;
         if (reg >= 0xA0 && reg <= 0xBF && outHasArrayStateWrites) *outHasArrayStateWrites = true;
         if (outCpWrites != nullptr) outCpWrites->push_back(DlCpWrite{reg, value});
@@ -951,6 +1061,7 @@ struct DlIndexScanVisitor {
         return true;
     }
     bool OnIndexedXf(const uint8_t*, uint8_t cmd, uint32_t value) {
+        if (outReadOrder) *outReadOrder |= kDlScanSawStateRead;
         const int attr =
             GX_POS_MTX_ARRAY + (((cmd & GX_OPCODE_MASK_CMD) - GX_LOAD_INDX_A_CMD) / 0x08);
         const uint32_t index = value >> 16;
@@ -972,6 +1083,7 @@ struct DlIndexScanVisitor {
                                          maxXfBytes,     sawXfIdx,       outFmt,
                                          outFmtMixed,    outHasNestedDl, outHasArrayStateWrites,
                                          outHasCpWrites, outCpWrites};
+                child.outReadOrder = outReadOrder;
                 if (!WalkDisplayList(nested, size, child, depth + 1)) return false;
             }
             ++layoutVersion;
@@ -990,6 +1102,7 @@ struct DlIndexScanVisitor {
     }
     bool OnDraw(const uint8_t*, uint8_t, GXVtxFmt, uint16_t vtxCount, const uint8_t* vertices,
                 uint32_t&) {
+        if (outReadOrder) *outReadOrder |= kDlScanSawStateRead;
         ScanDLVerticesMaxIndices(vertices, vtxCount, pendingLayout->indexedSteps,
                                  pendingLayout->indexedStepCount, pendingLayout->vertexSize, maxIdx,
                                  sawIdx);
@@ -1005,11 +1118,12 @@ static bool ScanDisplayListMaxIndices(const uint8_t* data, uint32_t nbytes,
                                       std::array<bool, GX_VA_MAX_ATTR>& sawXfIdx,
                                       GXVtxFmt* outFmt, bool* outFmtMixed, bool* outHasNestedDl,
                                       bool* outHasArrayStateWrites, bool* outHasCpWrites,
-                                      std::vector<DlCpWrite>* outCpWrites) {
+                                      std::vector<DlCpWrite>* outCpWrites, uint8_t* outReadOrder = nullptr) {
     DlIndexScanVisitor visitor{maxIdx,         sawIdx,         maxXfIdx,
                                maxXfBytes,     sawXfIdx,       outFmt,
                                outFmtMixed,    outHasNestedDl, outHasArrayStateWrites,
                                outHasCpWrites, outCpWrites};
+    visitor.outReadOrder = outReadOrder;
     return WalkDisplayList(data, nbytes, visitor, 0);
 }
 
@@ -1163,14 +1277,24 @@ static bool AuroraVtxDescMatchesLive(GXAttr attr, GXAttrType expected) {
 
 
 static void ApplyAuroraVtxDesc() {
+    // Ported from SB3Utage commit bcacd4f: aurora keeps sourceVtxDesc only for its own FIFO tests.
+    // Kill switch: RE4_GX_SKIP_SOURCE_DESC=0 sends it again.
+    static const bool s_skipSourceDesc = [] {
+        const char* env = std::getenv("RE4_GX_SKIP_SOURCE_DESC");
+        const bool on = env == nullptr || env[0] != '0';
+        RT_LOGF(RT_TAG_GX, "GXSetSourceVtxDesc %s\n", on ? "skipped (state nothing reads)" : "sent");
+        return on;
+    }();
     if (s_vtxDescFast && s_appliedVtxDescValid && s_vtxDescFastGen == g_hleGxState.vtxStateGeneration &&
         s_vtxDescFastStamp == AuroraGxVtxDescStamp()) {
+        ++g_gxHleCounters.vtxDescSkipped;
         return;
     }
     const bool hadValidState = s_appliedVtxDescValid;
     if (!hadValidState) {
         s_appliedVtxStateMatchesHle = false;
     }
+    bool sent = false;
     for (int attr = 0; attr < 26; ++attr) {
         if (attr == GX_VA_NBT) continue;
         const GXAttr gxAttr = static_cast<GXAttr>(attr);
@@ -1186,11 +1310,18 @@ static void ApplyAuroraVtxDesc() {
         if (needsPublish) {
             GXSetVtxDesc(gxAttr, type);
             s_appliedVtxDesc[attr] = type;
+            sent = true;
         }
-        if (!hadValidState || s_appliedSourceVtxDesc[attr] != type) {
+        if (!s_skipSourceDesc && (!hadValidState || s_appliedSourceVtxDesc[attr] != type)) {
             GXSetSourceVtxDesc(gxAttr, type);
             s_appliedSourceVtxDesc[attr] = type;
+            sent = true;
         }
+    }
+    if (sent) {
+        ++g_gxHleCounters.vtxDescApplied;
+    } else {
+        ++g_gxHleCounters.vtxDescSkipped;
     }
     s_appliedVtxDescValid = true;
     s_vtxDescFast = true;
@@ -1294,6 +1425,69 @@ static const uint8_t* ResolveDisplayListArray(uint32_t base, uint32_t span) {
     return static_cast<const uint8_t*>(GuestToHostPtr(base, span));
 }
 
+// Ported from SB3Utage commits 8778557 and 0120981: shared diag helper + apply every seen indexed array.
+static void RecordIndexedArrayDiag(GXAttr gxAttr, const VtxAttrFmt& fmt, const HleGxState::VtxArray& arr,
+                                   uint32_t count) {
+    if (gxAttr == GX_VA_POS && fmt.type == GX_F32) {
+        const int n = fmt.cnt == GX_POS_XY ? 2 : 3;
+        for (uint32_t i = 0; i < count; ++i) {
+            float comps[3]{};
+            for (int c = 0; c < n; ++c) {
+                comps[c] = ReadArrayComp(arr.base + i * arr.stride + c * 4u, GX_F32, 0);
+            }
+            VPosDiagRecord(arr.base, arr.stride, i, comps, n, true);
+        }
+    }
+    if (gxAttr == GX_VA_NRM || gxAttr == GX_VA_CLR0) {
+        struct AttrStat { uint64_t n = 0; double len = 0, rgba[4]{}; uint64_t shortLen = 0; uint32_t base = 0, stride = 0, type = 0; };
+        static AttrStat s_stat[2][2];
+        static auto s_last = std::chrono::steady_clock::now();
+        const uint32_t posBase = g_hleGxState.vtxArray[GX_VA_POS].base;
+        const int isChar = (posBase >= 0x81200000u && posBase < 0x81400000u) ? 1 : 0;
+        AttrStat& st = s_stat[gxAttr == GX_VA_NRM ? 0 : 1][isChar];
+        st.base = arr.base;
+        st.stride = arr.stride;
+        st.type = static_cast<uint32_t>(fmt.type) | (static_cast<uint32_t>(fmt.cnt) << 4) | (static_cast<uint32_t>(fmt.frac) << 8);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t a = arr.base + i * arr.stride;
+            if (gxAttr == GX_VA_NRM) {
+                const float x = ReadArrayComp(a, fmt.type, fmt.frac);
+                const float y = ReadArrayComp(a + GetCompSizeBytes(fmt.type), fmt.type, fmt.frac);
+                const float z = ReadArrayComp(a + 2 * GetCompSizeBytes(fmt.type), fmt.type, fmt.frac);
+                const double l = std::sqrt(double(x) * x + double(y) * y + double(z) * z);
+                st.len += l;
+                st.shortLen += l < 0.5 ? 1 : 0;
+            } else {
+                for (int c = 0; c < 4; ++c) st.rgba[c] += Memory::Read8(a + c);
+            }
+            ++st.n;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s_last >= std::chrono::seconds(2)) {
+            s_last = now;
+            for (int k = 0; k < 2; ++k) {
+                const AttrStat& s = s_stat[0][k];
+                const AttrStat& c = s_stat[1][k];
+                RT_LOGF(RT_TAG_GX,
+                        "vattr %s nrm n=%llu avgLen=%.3f short=%llu base=%08X str=%u fmt=%X | clr0 n=%llu avg=(%.0f %.0f %.0f %.0f) base=%08X str=%u fmt=%X\n",
+                        k ? "CHAR" : "other", (unsigned long long)s.n, s.n ? s.len / s.n : 0.0,
+                        (unsigned long long)s.shortLen, s.base, s.stride, s.type, (unsigned long long)c.n,
+                        c.n ? c.rgba[0] / c.n : 0.0, c.n ? c.rgba[1] / c.n : 0.0, c.n ? c.rgba[2] / c.n : 0.0,
+                        c.n ? c.rgba[3] / c.n : 0.0, c.base, c.stride, c.type);
+            }
+            for (auto& row : s_stat) for (auto& s : row) s = AttrStat{};
+        }
+    }
+}
+
+static bool ApplySeenIndexedArrays() {
+    static const bool s_on = [] {
+        const char* env = std::getenv("RE4_GX_APPLY_SEEN");
+        return env == nullptr || env[0] != '0';
+    }();
+    return s_on;
+}
+
 static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX_ATTR>& maxIdx,
                                             const std::array<bool, GX_VA_MAX_ATTR>& sawIdx,
                                             GXVtxFmt vtxfmt,
@@ -1331,8 +1525,9 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
     }
     for (uint32_t remaining = sawIdxMask & 0x03FFFFFFu; remaining != 0; remaining &= remaining - 1u) {
         const int attr = __builtin_ctz(remaining);
-        const GXAttrType type = g_hleGxState.vtxDesc[attr]; if (type != GX_INDEX8 && type != GX_INDEX16) continue;
+        const GXAttrType type = g_hleGxState.vtxDesc[attr];
         if (!sawIdx[attr]) continue;
+        if (type != GX_INDEX8 && type != GX_INDEX16 && !ApplySeenIndexedArrays()) continue;
         const auto& arr = g_hleGxState.vtxArray[attr];
         if (arr.base == 0 || arr.stride == 0) { ok = false; continue; }
         const uint32_t count = maxIdx[attr] + 1u;
@@ -1603,27 +1798,62 @@ static void LogDlWalkOnce(uint32_t listAddr, const uint8_t* data, uint32_t nbyte
             data[11]);
 }
 
+// Ported from SB3Utage commits 8778557, 6835da5, 0120981: split scan-cache v2 + packed arrays arena.
+#include "gx_dl_scan_v2.inc"
+
 extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+    ++g_gxHleCounters.dlCalls;
     if (nbytes == 0 || listAddr == 0) return;
+    CheckGxHleThread();
     try {
         const uint8_t* list = static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes));
         if (!list) return;
+        if (DlScanV2Enabled()) {
+            CallDisplayListV2(list, listAddr, nbytes);
+            return;
+        }
 
         const bool allowScanCache = nbytes <= kDlScanCacheMaxEntryBytes;
         const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
         // The digest is computed lazily inside the probe: an entry whose covering
         // write-tracking granules have not moved since it was stored keeps its
         // recorded digest and skips the XXH3 pass over the whole list entirely.
-        const DlScanCacheProbe probe =
+        DlScanCacheProbe probe =
             allowScanCache ? ProbeDlScanCache(list, listAddr, nbytes, scanLayoutHash)
                            : DlScanCacheProbe{};
         const DlScanCacheRecord* cached = probe.record;
+        g_gxHleCounters.dlCacheHits += cached != nullptr;
+
+        // Ported from SB3Utage commit 4bc6920: cache register-only display lists.
+        static const bool s_cacheRegisterOnly = [] {
+            const char* env = std::getenv("RE4_DL_CACHE_REGONLY");
+            const bool on = (env == nullptr || env[0] != '0') && std::getenv("RE4_DL_SOFT") == nullptr;
+            RT_LOGF(RT_TAG_GX, "register-only display-list cache %s\n", on ? "on" : "off");
+            return on;
+        }();
+        const bool useRegisterOnlyCache = s_cacheRegisterOnly && allowScanCache && cached == nullptr;
+        const bool registerOnlyHit =
+            useRegisterOnlyCache && ProbeDlRegisterOnlyCache(list, listAddr, nbytes, probe);
 
         // The scan a cached record came from already walked the list for this,
         // so only a miss pays for DisplayListMayContainDraw.
-        const bool mayContainDraw =
-            (cached != nullptr) ? cached->mayContainDraw : DisplayListMayContainDraw(list, nbytes);
+        bool hasNestedDl = false;
+        const bool mayContainDraw = (cached != nullptr) ? cached->mayContainDraw
+                                    : registerOnlyHit   ? false
+                                                        : DisplayListMayContainDraw(list, nbytes, &hasNestedDl);
         if (!mayContainDraw) {
+            if (registerOnlyHit) {
+                ++g_gxHleCounters.dlRegisterOnlyHits;
+            } else if (cached == nullptr) {
+                ++g_gxHleCounters.dlRegisterOnlyWalks;
+                const bool cacheable = allowScanCache && !hasNestedDl;
+                g_gxHleCounters.dlRegisterOnlyUncacheable += !cacheable;
+                if (useRegisterOnlyCache && cacheable) {
+                    StoreDlRegisterOnly(listAddr, nbytes,
+                                        probe.digestValid ? probe.contentDigest : DlContentDigest(list, nbytes),
+                                        probe.writeGeneration);
+                }
+            }
             EnsureAuroraFrameActive();
             GXMarkFrameWork();
             GXCallDisplayList(list, nbytes);

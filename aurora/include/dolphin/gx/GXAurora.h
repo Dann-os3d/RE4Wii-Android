@@ -65,6 +65,15 @@ extern "C" {
 
 #define GX_LOAD_AURORA_DRAW_OWNER 0x0036
 
+/*
+ * Ported from SB3Utage commit 12f6601: GX state changes streamed through the FIFO instead of posted
+ * closures (RE4_GX_STREAM_STATE=0 restores posted closures).
+ */
+#define GX_LOAD_AURORA_CALL 0x0040
+#define GX_LOAD_AURORA_TEX_COPY_SRC 0x0041
+#define GX_LOAD_AURORA_TEX_COPY_DST 0x0042
+#define GX_LOAD_AURORA_SCISSOR_OFFSET 0x0043
+
 
 /*
  * Debug marker stuff

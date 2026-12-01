@@ -124,6 +124,9 @@ void aurora_set_pipeline_loading_boost(bool enabled);
 bool aurora_gpu_is_powervr();
 // True on a PowerVR Rogue GPU (device name has "Rogue": GE8320, GM9446, ...), not B-Series (BXM).
 bool aurora_gpu_is_powervr_rogue();
+// True on PowerVR B-Series (Vulkan 1.1/1.2) where boot prewarm is skipped and crashed pipelines
+// are never rebuilt (ported from SB3Utage 32757c8/e26e64b/93f3a69).
+bool aurora_no_background_pipeline_builds();
 // True once the GPU driver ran out of memory making a pipeline (Vulkan backend): the boot prewarm and
 // shader wait stop, and the game goes on with that pipeline's draws skipped.
 bool aurora_pipelines_out_of_memory();

@@ -481,6 +481,44 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
     static uint32_t s_metaLookupLogCount = 0;
     static uint32_t s_unknownFormatLogCount = 0;
     static uint32_t s_invalidDataLogCount = 0;
+    ++g_gxHleCounters.loadTexObj;
+    // Ported from SB3Utage commit 3eafc00: direct-mapped 1024-entry fast path (avoids unordered_map
+    // lookup & mutex on unchanged texture objects). Kill switch: RE4_GX_TEXOBJ_FAST=0.
+    if (tid < g_boundTexMaps.size() && TexObjFastEnabled()) {
+        if (const TexObjFastEntry* fast = FindTexObjFast(oa)) {
+            ++g_gxHleCounters.loadTexObjFast;
+            const BoundTexInfo bound = fast->bound;
+            const bool canSkipHostLoad = GxTextureBindingContract::SameBinding(g_boundTexMaps[tid], bound);
+            g_boundTexMaps[tid] = bound;
+            if (!canSkipHostLoad) {
+                ++g_gxHleCounters.loadTexObjHost;
+                try {
+                    GXLoadTexObj(fast->hostObj, (GXTexMapID)tid);
+                } catch (const std::exception& ex) {
+                    std::lock_guard<std::mutex> errGuard(g_texObjMutex);
+                    if (s_hostExceptionLogCount++ < 64) {
+                        RT_LOGF(RT_TAG_GX,
+                                "GXLoadTexObj rejected reason=host-exception (%s) oa=0x%08X tid=%u fmt=0x%X %ux%u data=0x%08X\n",
+                                ex.what(), oa, tid, bound.format, bound.width, bound.height, bound.dataAddr);
+                    }
+                    BindUnloadableTexturePlaceholder(tid);
+                    return;
+                } catch (...) {
+                    std::lock_guard<std::mutex> errGuard(g_texObjMutex);
+                    if (s_hostExceptionLogCount++ < 64) {
+                        RT_LOGF(RT_TAG_GX,
+                                "GXLoadTexObj rejected reason=host-exception-unknown oa=0x%08X tid=%u fmt=0x%X %ux%u data=0x%08X\n",
+                                oa, tid, bound.format, bound.width, bound.height, bound.dataAddr);
+                    }
+                    BindUnloadableTexturePlaceholder(tid);
+                    return;
+                }
+            }
+            TexStatRecord(bound.format, true, false);
+            try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) { Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 1u); Memory::Write16(gd + 2, 0); } } catch (...) {}
+            return;
+        }
+    }
     const bool fastPath = GxFastPathEnabled();
     std::unique_lock<std::mutex> guard(g_texObjMutex, std::defer_lock);
     if (!fastPath) {
@@ -673,12 +711,17 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
         g_boundTexMaps[tid] = newBound;
         if (!fastPath || needsInit || tlutChanged || textureDataUploaded ||
             metaSlot == nullptr || !TexObjMetaEquals(*metaSlot, meta)) {
-            GetTexObjMeta(oa) = meta;
+            StoreLoadedTexObjMeta(oa, meta, size);
         }
         if (dp != nullptr) {
             MarkTexObjValidatedForLoad(oa);
+            if (TexObjFastEnabled() && GXGetTexObjWidth(obj) == meta.width &&
+                GXGetTexObjHeight(obj) == meta.height && static_cast<uint32_t>(GXGetTexObjFmt(obj)) == meta.format) {
+                RememberLoadedTexObj(oa, obj, newBound);
+            }
         }
         if (!canSkipHostLoad) {
+            ++g_gxHleCounters.loadTexObjHost;
             GXLoadTexObj(obj, (GXTexMapID)tid);
         }
         TexStatRecord(meta.format, dp != nullptr, textureDataUploaded);

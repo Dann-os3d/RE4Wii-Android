@@ -986,6 +986,9 @@ struct WGPUDeviceImpl : Object {
   // PowerVR's libufwriter (BILParseStream, Imagination forum #7) crashed with concurrent compile
   // threads (1.1 reports, GitHub #17 / #19).
   bool serialPipelines = false;
+  // PowerVR B-Series on Vulkan 1.1/1.2: skip boot prewarm and never rebuild crashed pipelines
+  // (ported from SB3Utage 32757c8/93f3a69; Rogue keeps boot prewarm).
+  bool noBackgroundBuilds = false;
   std::mutex compileMutex;
   std::unordered_map<uint64_t, std::pair<VkPipeline, uint32_t>> sharedPipelines;
   // Retired pool (PowerVR): the prewarm's let-go (gfx/pipeline_cache.cpp) drops each pipeline as soon as
@@ -1039,6 +1042,16 @@ struct WGPUDeviceImpl : Object {
   bool legacy = false;
   // Tier 0 on PowerVR Rogue: no CLEAR load op in any pass; clears go through vkCmdClearAttachments.
   bool clearByAttachments = false;
+  // What an attachment the pass clears in full loads before that clear (AURORA_VK_PVR_LOADOP;
+  // ported from SB3Utage 065a677). Default Load; DontCare skips the read; Clear restores CLEAR.
+  enum class ClearLoad : uint8_t { Load, DontCare, Clear };
+  ClearLoad clearLoad = ClearLoad::Load;
+  // Tier 0 pass traffic (BeginRenderPass, logged every 5 s; SB3Utage 065a677).
+  struct PassTraffic {
+    std::mutex mutex;
+    std::chrono::steady_clock::time_point windowStart{};
+    uint64_t passes = 0, frames = 0, loadBytes = 0, storeBytes = 0, clears = 0;
+  } traffic;
   // VK_EXT_memory_budget is on: VMA tracks the driver's budget, logged when an allocation fails.
   bool hasMemoryBudget = false;
   std::mutex renderPassMutex;
@@ -3095,6 +3108,32 @@ VkRenderPass LegacyCompatiblePass(WGPUDeviceImpl* dev, const std::vector<VkForma
   return LegacyRenderPass(dev, colors, {}, depth);
 }
 
+// Adds one tier 0 pass to the traffic log and writes the log line every 5 s (SB3Utage 065a677).
+void NoteLegacyPassTraffic(WGPUDeviceImpl* dev, uint64_t loadBytes, uint64_t storeBytes, uint64_t cleared,
+                           bool presents) {
+  auto& t = dev->traffic;
+  std::lock_guard lock(t.mutex);
+  const auto now = std::chrono::steady_clock::now();
+  if (t.windowStart.time_since_epoch().count() == 0) {
+    t.windowStart = now;
+  }
+  ++t.passes;
+  t.frames += presents ? 1 : 0;
+  t.loadBytes += loadBytes;
+  t.storeBytes += storeBytes;
+  t.clears += cleared;
+  if (now - t.windowStart < std::chrono::seconds(5) || t.frames == 0) {
+    return;
+  }
+  const double frames = static_cast<double>(t.frames);
+  constexpr double kMiB = 1024.0 * 1024.0;
+  Log("tier 0 passes: %.1f a frame, loads %.1f MB, stores %.1f MB, %.1f attachments cleared a frame (%llu frames)",
+      t.passes / frames, t.loadBytes / kMiB / frames, t.storeBytes / kMiB / frames, t.clears / frames,
+      static_cast<unsigned long long>(t.frames));
+  t.windowStart = now;
+  t.passes = t.frames = t.loadBytes = t.storeBytes = t.clears = 0;
+}
+
 // A tier 0 pass's framebuffer, cached on the device and evicted when any of its views is destroyed.
 VkFramebuffer GetCachedFramebuffer(WGPUDeviceImpl* dev, VkRenderPass renderPass, const std::vector<VkImageView>& views,
                                    uint32_t width, uint32_t height) {
@@ -3649,6 +3688,20 @@ WGPUDeviceImpl* CreateDevice() {
                     : "Adreno 7xx on Vulkan 1.1");
     }
   }
+  {
+    // PowerVR B-Series (not Rogue) on Vulkan 1.1/1.2: skip boot prewarm (SB3Utage 93f3a69).
+    // AURORA_VK_NO_BACKGROUND_BUILDS=1/0 forces it on/off.
+    bool noBackground = isPowerVR && dev->props.apiVersion < VK_API_VERSION_1_3 &&
+                        std::string_view{dev->props.deviceName}.find("Rogue") == std::string_view::npos;
+    if (const char* v = std::getenv("AURORA_VK_NO_BACKGROUND_BUILDS"); v != nullptr && v[0] != '\0') {
+      noBackground = v[0] == '1';
+    }
+    dev->noBackgroundBuilds = noBackground;
+    if (noBackground) {
+      Log("pipelines: none built behind the game (PowerVR B-Series, Vulkan %u.%u)",
+          VK_API_VERSION_MAJOR(dev->props.apiVersion), VK_API_VERSION_MINOR(dev->props.apiVersion));
+    }
+  }
   // Retired pool, where the prewarm lets pipelines go (PowerVR, see retiredPipelineMax).
   if (const char* retired = std::getenv("AURORA_VK_RETIRED_PIPELINES"); retired != nullptr && *retired != 0) {
     dev->retiredPipelineMax = static_cast<size_t>(std::strtoul(retired, nullptr, 10));
@@ -3674,7 +3727,22 @@ WGPUDeviceImpl* CreateDevice() {
     }
     dev->clearByAttachments = want;
     if (want) {
-      Log("tier 0: passes load and clear with vkCmdClearAttachments (PowerVR clear load op bug)");
+      using ClearLoad = WGPUDeviceImpl::ClearLoad;
+      if (const char* v = std::getenv("AURORA_VK_PVR_LOADOP"); v != nullptr && v[0] != '\0') {
+        if (std::strcmp(v, "dontcare") == 0) {
+          dev->clearLoad = ClearLoad::DontCare;
+        } else if (std::strcmp(v, "clear") == 0) {
+          dev->clearLoad = ClearLoad::Clear;
+        } else {
+          dev->clearLoad = ClearLoad::Load;
+        }
+      }
+      Log("tier 0: passes load and clear with vkCmdClearAttachments (PowerVR clear load op bug, driver 0x%08x); "
+          "a cleared attachment loads as %s (AURORA_VK_PVR_LOADOP=load|dontcare|clear)",
+          dev->props.driverVersion,
+          dev->clearLoad == ClearLoad::DontCare ? "DONT_CARE"
+          : dev->clearLoad == ClearLoad::Clear  ? "CLEAR, no vkCmdClearAttachments"
+                                                : "LOAD");
     }
   }
   g_device = dev;
@@ -3696,6 +3764,8 @@ extern "C" {
 // textureCompressionBC, so BC replacement textures are refused on GPUs without it (most Mali, Qualcomm's
 // driver) instead of failing at image creation.
 bool aurora_vk_has_bc() { return g_device != nullptr && g_device->hasBC; }
+bool aurora_vk_tier0() { return g_device != nullptr && g_device->legacy; }
+bool aurora_vk_no_background_pipeline_builds() { return g_device != nullptr && g_device->noBackgroundBuilds; }
 
 // 60 FPS Lite: a GPU timestamp where the in-between picture's work begins (end = false) and ends.
 void aurora_vk_lite_mark(WGPUCommandEncoder encoder, bool end) {
@@ -5306,24 +5376,31 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder encod
       fbHeight = std::max(1u, height);
     }
     // PowerVR Rogue (clearByAttachments): CLEAR becomes LOAD here and the clear runs right after
-    // the pass begins, so every pass on these attachments has the same load ops.
+    // the pass begins, so every pass on these attachments has the same load ops. AURORA_VK_PVR_LOADOP
+    // (dev->clearLoad) may make it DONT_CARE (the clear still runs) or leave the CLEAR load op.
     std::vector<VkClearAttachment> lateClears;
-    if (encoder->dev->clearByAttachments) {
+    if (encoder->dev->clearByAttachments && encoder->dev->clearLoad != WGPUDeviceImpl::ClearLoad::Clear) {
+      const VkAttachmentLoadOp clearedLoad = encoder->dev->clearLoad == WGPUDeviceImpl::ClearLoad::DontCare
+                                                 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                                 : VK_ATTACHMENT_LOAD_OP_LOAD;
       for (size_t i = 0; i < legacyColors.size(); ++i) {
         LegacyAttachment& c = legacyColors[i];
         if (c.format != VK_FORMAT_UNDEFINED && c.load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-          c.load = VK_ATTACHMENT_LOAD_OP_LOAD;
+          c.load = clearedLoad;
           lateClears.push_back(VkClearAttachment{VK_IMAGE_ASPECT_COLOR_BIT, static_cast<uint32_t>(i),
                                                  colors[i].clearValue});
         }
       }
       VkImageAspectFlags aspects = 0;
+      const bool bothCleared = legacyDepth.load == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                               (!hasStencil || legacyDepth.stencilLoad == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      const VkAttachmentLoadOp depthClearedLoad = bothCleared ? clearedLoad : VK_ATTACHMENT_LOAD_OP_LOAD;
       if (legacyDepth.format != VK_FORMAT_UNDEFINED && legacyDepth.load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-        legacyDepth.load = VK_ATTACHMENT_LOAD_OP_LOAD;
+        legacyDepth.load = depthClearedLoad;
         aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
       }
       if (legacyDepth.format != VK_FORMAT_UNDEFINED && legacyDepth.stencilLoad == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-        legacyDepth.stencilLoad = VK_ATTACHMENT_LOAD_OP_LOAD;
+        legacyDepth.stencilLoad = depthClearedLoad;
         aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
       }
       if (aspects != 0) {
@@ -5332,6 +5409,34 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder encod
         clear.depthStencil.stencil = stencil.clearValue.depthStencil.stencil;
         lateClears.push_back(VkClearAttachment{aspects, 0, clear});
       }
+    }
+    {
+      // What this pass moves through tile memory (the tier 0 traffic log; SB3Utage 065a677).
+      const uint64_t pixels = static_cast<uint64_t>(fbWidth) * fbHeight;
+      uint64_t loadBytes = 0, storeBytes = 0, cleared = lateClears.size();
+      bool presents = false;
+      for (size_t i = 0; i < descriptor->colorAttachmentCount; ++i) {
+        const auto& a = descriptor->colorAttachments[i];
+        if (a.view == nullptr) {
+          continue;
+        }
+        const uint64_t bytes = pixels * a.view->texture->info.blockBytes * a.view->texture->samples;
+        loadBytes += legacyColors[i].load == VK_ATTACHMENT_LOAD_OP_LOAD ? bytes : 0;
+        storeBytes += legacyColors[i].store == VK_ATTACHMENT_STORE_OP_STORE ? bytes : 0;
+        cleared += legacyColors[i].load == VK_ATTACHMENT_LOAD_OP_CLEAR ? 1 : 0;
+        presents = presents || a.view->texture->swapchain;
+        if (a.resolveTarget != nullptr) {
+          storeBytes += pixels * a.resolveTarget->texture->info.blockBytes;
+        }
+      }
+      if (legacyDepth.format != VK_FORMAT_UNDEFINED) {
+        const auto* dt = descriptor->depthStencilAttachment->view->texture;
+        const uint64_t bytes = pixels * dt->info.blockBytes * dt->samples;
+        loadBytes += legacyDepth.load == VK_ATTACHMENT_LOAD_OP_LOAD ? bytes : 0;
+        storeBytes += legacyDepth.store == VK_ATTACHMENT_STORE_OP_STORE ? bytes : 0;
+        cleared += legacyDepth.load == VK_ATTACHMENT_LOAD_OP_CLEAR ? 1 : 0;
+      }
+      NoteLegacyPassTraffic(encoder->dev, loadBytes, storeBytes, cleared, presents);
     }
     const VkRenderPass renderPass = LegacyRenderPass(encoder->dev, legacyColors, legacyResolves, legacyDepth);
     const VkFramebuffer fb = GetCachedFramebuffer(encoder->dev, renderPass, views, fbWidth, fbHeight);

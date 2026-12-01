@@ -19,7 +19,25 @@
 #include <tuple>
 #include <type_traits>
 
+// Ported from SB3Utage commits b684a15 and 85ee4de: translated shards (MKW_TRANSLATED_TU) call
+// other translated code through their own inline-namespace dispatch entry points without TLS.
+// MKW_FAST_INDIRECT=0 compiles the checked path into the shards as well for an A/B pair.
+#ifndef MKW_FAST_INDIRECT
+#define MKW_FAST_INDIRECT 1
+#endif
+#if defined(MKW_TRANSLATED_TU) && MKW_FAST_INDIRECT
+#define MKW_TRANSLATED_FAST_DISPATCH 1
+#define MKW_TRANSLATED_DISPATCH_BEGIN inline namespace mkw_translated_dispatch {
+#define MKW_TRANSLATED_DISPATCH_END }
+#else
+#define MKW_TRANSLATED_FAST_DISPATCH 0
+#define MKW_TRANSLATED_DISPATCH_BEGIN
+#define MKW_TRANSLATED_DISPATCH_END
+#endif
+
+MKW_TRANSLATED_DISPATCH_BEGIN
 inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx);
+MKW_TRANSLATED_DISPATCH_END
 
 // Some game-facing runtime options alter arguments at well-defined ABI
 // boundaries. Keep this independent of the dispatch mechanism: generated
@@ -131,6 +149,10 @@ inline const RawDispatchRecord* FindStaticIndirectDispatchEntry(
 }
 
 void RegisterStaticIndirectDispatchTable(const StaticIndirectDispatchTable* table);
+// Ported from SB3Utage commit dd306c4: rank-bitmap lookup in front of FindStaticIndirectDispatchEntry.
+const RawDispatchRecord* FindStaticIndirectDispatchEntryFast(const StaticIndirectDispatchTable* table,
+                                                             uint32_t address) noexcept;
+void InitializeIndirectDispatchFastPaths(const StaticIndirectDispatchTable* table);
 inline std::atomic<const StaticIndirectDispatchTable*> g_publishedStaticIndirectDispatchTable{nullptr};
 
 class StaticIndirectDispatchTableRegistrar {
@@ -295,6 +317,35 @@ struct KnownTypedNativeCpuCall {
     static constexpr bool kPreservesNonvolatileGprs = false;
 };
 
+// Ported from SB3Utage commit fdbbce8: leaf natives that touch only volatile registers of the given
+// CpuContext (never call guest code, never query thread-local current context) bypass the 18-GPR
+// and FPR guards + context scope in InvokeDirectCpu. Keyed to RE4 Wii (RB4E08) MSL math overrides.
+template <uint32_t Target>
+struct KnownLeafNativeCpuCall {
+    static constexpr bool kAvailable = false;
+};
+
+extern "C" void MslSqrt_HLE_801b612c(CpuContext* ctx);
+template <>
+struct KnownLeafNativeCpuCall<0x801B612Cu> {  // sqrt, hle/msl_math.cpp: f1, r13 (read-only)
+    static constexpr bool kAvailable = true;
+    static constexpr void (*Entry)(CpuContext*) = &MslSqrt_HLE_801b612c;
+};
+
+extern "C" void MslSqrtf_HLE_801b26c4(CpuContext* ctx);
+template <>
+struct KnownLeafNativeCpuCall<0x801B26C4u> {  // sqrtf, hle/msl_math.cpp: f1, r13 (read-only)
+    static constexpr bool kAvailable = true;
+    static constexpr void (*Entry)(CpuContext*) = &MslSqrtf_HLE_801b26c4;
+};
+
+extern "C" void MslSinf_HLE_801b268c(CpuContext* ctx);
+template <>
+struct KnownLeafNativeCpuCall<0x801B268Cu> {  // sinf, hle/msl_math.cpp: f1
+    static constexpr bool kAvailable = true;
+    static constexpr void (*Entry)(CpuContext*) = &MslSinf_HLE_801b268c;
+};
+
 #include "native_cpu_calls.inc"
 
 // Direct-mapped thread-local memo in front of the sorted registry lookup every bctrl performs;
@@ -372,6 +423,24 @@ inline IndirectRawDispatchMemoEntry* IndirectRawDispatchMemo() noexcept {
     return g_indirectRawDispatchFallback->entries;
 }
 
+// Ported from SB3Utage commit b684a15: shared process-wide 4096-entry indirect-call memo for
+// translated code (MKW_TRANSLATED_FAST_DISPATCH). Packs {guest address, generated-table index}
+// into one 64-bit atomic word (relaxed load/store, never torn, validated by address).
+inline constexpr unsigned kTranslatedIndirectMemoBits = 12;
+inline constexpr size_t kTranslatedIndirectMemoEntries = size_t{1} << kTranslatedIndirectMemoBits;
+inline constexpr uint32_t TranslatedIndirectMemoSlot(uint32_t address) noexcept {
+    return ((address >> 2) * 2654435761u) >> (32 - kTranslatedIndirectMemoBits);
+}
+#if defined(__ELF__)
+__attribute__((visibility("hidden")))
+#endif
+extern std::atomic<uint64_t> g_translatedIndirectMemo[kTranslatedIndirectMemoEntries];
+#if defined(__ELF__)
+__attribute__((visibility("hidden")))
+#endif
+extern const RawDispatchRecord* g_translatedIndirectEntries;
+MKW_PPC_COLD void InvokeIndirectFromTranslatedMiss(uint32_t target, CpuContext* ctx, bool jump);
+
 class TranslatedFunctionRegistry {
 public:
     static void Register(TranslatedFunctionInfo info);
@@ -447,8 +516,13 @@ public:
     static void SetRuntimeRedirect(const RawDispatchRecord* record) noexcept {
         if (runtimeRedirectCount_ < kMaxRuntimeRedirects) {
             runtimeRedirects_[runtimeRedirectCount_++] = record;
+            g_translatedIndirectMemo[TranslatedIndirectMemoSlot(record->address)].store(
+                0, std::memory_order_relaxed);
         }
     }
+
+    static constexpr uint32_t kNoGeneratedIndirectIndex = UINT32_MAX;
+    static uint32_t ResolveGeneratedIndirectIndex(uint32_t address) noexcept;
 
 private:
     // Memo miss: resolve against the header-inline generated table first; only dynamically
@@ -464,7 +538,7 @@ private:
         }
         if (const auto* table =
                 g_publishedStaticIndirectDispatchTable.load(std::memory_order_acquire)) {
-            record = FindStaticIndirectDispatchEntry(table, address);
+            record = FindStaticIndirectDispatchEntryFast(table, address);
         }
         if (record == nullptr) {
             record = FindRawByAddressPtrSlow(address);
@@ -633,11 +707,33 @@ inline bool IsBaseTranslatedCpuTargetActive() {
     return active;
 }
 
+MKW_TRANSLATED_DISPATCH_BEGIN
+
+#if MKW_TRANSLATED_FAST_DISPATCH
+// Ported from SB3Utage commit 85ee4de: translated caller to statically bound translated callee
+// skips the always-true TLS context check, keeping only the FPR guard and direct call.
+template <uint32_t Target>
+inline void DispatchKnownTranslatedCpuTargetFromTranslated(CpuContext* cpu) {
+    if constexpr (KnownTranslatedCpuCall<Target>::kNonvolatileFprWriteMask == 0) {
+        KnownTranslatedCpuCall<Target>::Entry(cpu);
+    } else {
+        PpcNonvolatileFprGuard fprGuard(cpu, KnownTranslatedCpuCall<Target>::kNonvolatileFprWriteMask);
+        KnownTranslatedCpuCall<Target>::Entry(cpu);
+    }
+}
+#endif
+
 template <uint32_t Target>
 inline void InvokeDirectCpu(CpuContext* ctx) {
     static_assert(Target != 0, "InvokeDirectCpu cannot target address 0");
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     ApplyRuntimeCallOptions(Target, cpu);
+#if MKW_FAST_INDIRECT
+    if constexpr (KnownLeafNativeCpuCall<Target>::kAvailable) {
+        KnownLeafNativeCpuCall<Target>::Entry(cpu);
+        return;
+    }
+#endif
     if constexpr (KnownNativeCpuCall<Target>::kAvailable) {
         const auto invokeKnownNative = [&]() {
             PpcNonvolatileGprGuard gprGuard(cpu);
@@ -678,7 +774,11 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
     }
 
     if constexpr (KnownTranslatedCpuCall<Target>::kAvailable) {
+#if MKW_TRANSLATED_FAST_DISPATCH
+        DispatchKnownTranslatedCpuTargetFromTranslated<Target>(cpu);
+#else
         DispatchKnownTranslatedCpuTargetStatic<Target>(cpu);
+#endif
         return;
     }
 
@@ -690,6 +790,54 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
     ReportMissingCpuTarget(Target, cpu);
 }
 
+#if MKW_TRANSLATED_FAST_DISPATCH
+// Ported from SB3Utage commit b684a15: guarded helper stays out of the hot memo-hit stub.
+MKW_PPC_NO_INLINE inline void InvokeRawRecordFromTranslated(const RawDispatchRecord& record, CpuContext* ctx) {
+    PpcNonvolatileGprGuard gprGuard(ctx, record.preserveNonvolatileGprs);
+    PpcNonvolatileFprGuard fprGuard(ctx, record.nonvolatileFprWriteMask);
+    record.entry(ctx);
+}
+
+template <bool kCall>
+MKW_PPC_FORCE_INLINE bool TryInvokeMemoizedIndirect(uint32_t target, CpuContext* ctx) {
+    const uint64_t memo =
+        g_translatedIndirectMemo[TranslatedIndirectMemoSlot(target)].load(std::memory_order_relaxed);
+    if (target == 0 || static_cast<uint32_t>(memo >> 32) != target) {
+        return false;
+    }
+    if constexpr (kCall) {
+        ApplyRuntimeCallOptions(target, ctx);
+    }
+    const RawDispatchRecord& record = g_translatedIndirectEntries[static_cast<uint32_t>(memo)];
+    ctx->pc = target;
+    if (record.nonvolatileFprWriteMask != 0 || record.preserveNonvolatileGprs) {
+        InvokeRawRecordFromTranslated(record, ctx);
+    } else {
+        record.entry(ctx);
+    }
+    return true;
+}
+
+MKW_PPC_NO_INLINE inline void InvokeIndirectFromTranslated(uint32_t target, CpuContext* ctx) {
+    if (!TryInvokeMemoizedIndirect<true>(target, ctx)) {
+        InvokeIndirectFromTranslatedMiss(target, ctx, false);
+    }
+}
+
+MKW_PPC_NO_INLINE inline void InvokeIndirectJumpFromTranslated(uint32_t target, CpuContext* ctx) {
+    if (!TryInvokeMemoizedIndirect<false>(target, ctx)) {
+        InvokeIndirectFromTranslatedMiss(target, ctx, true);
+    }
+}
+
+inline void InvokeIndirectJump(uint32_t target, CpuContext* ctx) {
+    InvokeIndirectJumpFromTranslated(target, ctx);
+}
+
+inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
+    InvokeIndirectFromTranslated(target, ctx);
+}
+#else
 // Indirect jump (bctr without link) - used for switch tables.
 inline void InvokeIndirectJump(uint32_t target, CpuContext* ctx) {
     // Use the caller's context, not the persistent global context!
@@ -759,6 +907,9 @@ inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
     }
     ReportMissingCpuTarget(target, cpu);
 }
+#endif
+
+MKW_TRANSLATED_DISPATCH_END
 
 template <typename Signature>
 class AbiTrampoline;

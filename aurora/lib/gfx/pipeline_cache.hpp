@@ -29,6 +29,7 @@ template <typename Config>
 PipelineRef find_pipeline(ShaderType type, const Config& config, NewPipelineCallback&& cb);
 
 bool wait_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline);
+bool wait_pipeline_briefly(PipelineRef ref, wgpu::RenderPipeline& pipeline);
 bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline);
 // Waits indefinitely for a draw about to be committed to a persistent texture with no re-issue
 // path. Separate from wait_pipeline so skip-unready mode never becomes blocking for other passes.

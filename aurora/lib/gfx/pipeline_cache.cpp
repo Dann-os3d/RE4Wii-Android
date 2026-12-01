@@ -82,6 +82,9 @@ struct SdlVfsSqliteFile {
 };
 
 static std::mutex g_pipelineMutex;
+// PowerVR B-Series (aurora_no_background_pipeline_builds; SB3Utage e26e64b): hashes recorded in
+// pipeline_cache.db-skip from an earlier driver crash are never built again and their draws skip.
+static absl::flat_hash_set<PipelineRef> g_skippedCrashPipelines;
 static bool g_hasPipelineThread = false;
 static bool g_pipelineFrameActive = false;
 static std::atomic_bool g_skipUnreadyGxPipelines = false;
@@ -643,6 +646,9 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
   std::vector<wgpu::RenderPipeline> toRelease;
   {
     std::scoped_lock guard{g_pipelineMutex};
+    if (g_skippedCrashPipelines.contains(hash)) {
+      return hash;
+    }
     const bool deferGxPipeline = g_hasPipelineThread && g_pipelineFrameActive && type == ShaderType::GX;
     const bool skipUnreadyGxPipeline = deferGxPipeline && g_skipUnreadyGxPipelines.load(std::memory_order_relaxed);
     auto pipelineIt = g_pipelines.find(hash);
@@ -1722,6 +1728,38 @@ void initialize_pipeline_cache() {
       Log.info("OpenGL ES on PowerVR: prewarm off, {} cached pipelines build on first draw", dropped);
     }
   }
+  // PowerVR B-Series on Vulkan 1.1/1.2 (SB3Utage 32757c8/e26e64b/93f3a69): drop boot prewarm so
+  // cached pipelines build on first draw, and load pipeline_cache.db-skip so a pipeline that
+  // crashed the driver on an earlier run is never built again. Rogue keeps boot prewarm.
+  if (aurora_no_background_pipeline_builds()) {
+    size_t dropped = 0;
+    size_t skipCount = 0;
+    {
+      std::lock_guard lock{g_pipelineMutex};
+      dropped = drop_prewarm_only_locked();
+      if (g_priorityPipelines.empty() && g_backgroundPipelines.empty()) {
+        g_prewarmActive.store(false, std::memory_order_release);
+      }
+      if (g_config.pipelineCachePath != nullptr && g_config.pipelineCachePath[0] != '\0') {
+        const std::string skipPath =
+            fs_path_to_string(fs_path_from_string(g_config.pipelineCachePath) / "pipeline_cache.db-skip");
+        if (FILE* f = std::fopen(skipPath.c_str(), "r")) {
+          char line[64];
+          while (std::fgets(line, sizeof(line), f) != nullptr) {
+            char* end = nullptr;
+            const unsigned long long h = std::strtoull(line, &end, 16);
+            if (end != line && h != 0) {
+              g_skippedCrashPipelines.insert(static_cast<PipelineRef>(h));
+            }
+          }
+          std::fclose(f);
+        }
+      }
+      skipCount = g_skippedCrashPipelines.size();
+    }
+    Log.info("PowerVR B-Series: boot prewarm off ({} cached pipelines build on first draw, {} crash-skipped)",
+             dropped, skipCount);
+  }
   if (!g_pipelineCacheBroken) {
     start_pipeline_cache_writer();
   }
@@ -1823,6 +1861,9 @@ bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   std::vector<wgpu::RenderPipeline> toRelease;
   {
     std::scoped_lock lock{g_pipelineMutex};
+    if (g_skippedCrashPipelines.contains(ref)) {
+      return false;
+    }
     const auto it = g_pipelines.find(ref);
     roomWrite = note_bound_pipeline_room(ref, it != g_pipelines.end() ? &it->second : nullptr);
     if (it != g_pipelines.end()) {
@@ -1888,6 +1929,9 @@ static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, 
                                bool persistentPass) {
   std::vector<wgpu::RenderPipeline> toRelease;
   std::unique_lock lock{g_pipelineMutex};
+  if (g_skippedCrashPipelines.contains(ref)) {
+    return false;
+  }
   const auto hasLive = [ref] {
     const auto it = g_pipelines.find(ref);
     return it != g_pipelines.end() && static_cast<bool>(it->second.pipeline);
@@ -1953,6 +1997,92 @@ static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, 
 
 bool wait_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   return wait_pipeline_impl(ref, pipeline, true, false);
+}
+
+// Wait briefly for an unready pipeline (ported from SB3Utage 9213644): budget AURORA_PIPELINE_WAIT_MS
+// (default 6 ms per 16 ms; 0 = immediate skip like legacy try_pipeline). After a 16 ms window with
+// 8+ skipped draws, expands to AURORA_PIPELINE_BURST_MS (default 20 ms, 0 = off) for 1 s so scene
+// transitions show their objects instead of dropping draws for frames.
+bool wait_pipeline_briefly(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
+  static const auto budget = std::chrono::milliseconds([] {
+    const char* env = std::getenv("AURORA_PIPELINE_WAIT_MS");
+    return env != nullptr && env[0] != '\0' ? std::clamp(std::atoi(env), 0, 50) : 6;
+  }());
+  static const auto burstBudget = std::chrono::milliseconds([] {
+    const char* env = std::getenv("AURORA_PIPELINE_BURST_MS");
+    return env != nullptr && env[0] != '\0' ? std::clamp(std::atoi(env), 0, 50) : 20;
+  }());
+  if (try_pipeline(ref, pipeline)) {
+    return true;
+  }
+  if (budget.count() <= 0) {
+    return false;
+  }
+  static std::chrono::steady_clock::time_point s_window{};
+  static std::chrono::nanoseconds s_left{};
+  static uint32_t s_windowSkips = 0;
+  static std::chrono::steady_clock::time_point s_burstUntil{};
+  static uint32_t s_waited = 0, s_skipped = 0;
+  static std::chrono::nanoseconds s_waitedFor{};
+  static std::chrono::steady_clock::time_point s_logged = std::chrono::steady_clock::now();
+  const auto note = [](bool ready, std::chrono::nanoseconds waited) {
+    ++(ready ? s_waited : s_skipped);
+    s_windowSkips += ready ? 0u : 1u;
+    s_waitedFor += waited;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_logged >= std::chrono::seconds(30)) {
+      if (s_waited != 0 || s_skipped != 0) {
+        Log.info("Pipelines: {} draws waited ({:.1f} ms), {} skipped (budget {} ms, burst {} ms)",
+                 s_waited, static_cast<double>(s_waitedFor.count()) / 1e6, s_skipped, budget.count(),
+                 burstBudget.count());
+      }
+      s_waited = s_skipped = 0;
+      s_waitedFor = {};
+      s_logged = now;
+    }
+  };
+  const auto now = std::chrono::steady_clock::now();
+  if (now - s_window >= std::chrono::milliseconds(16)) {
+    if (s_windowSkips >= 8 && burstBudget > budget) {
+      s_burstUntil = now + std::chrono::seconds(1);
+    }
+    s_windowSkips = 0;
+    s_window = now;
+    s_left = now < s_burstUntil ? burstBudget : budget;
+  }
+  if (s_left.count() <= 0) {
+    note(false, {});
+    return false;
+  }
+  bool ready = false;
+  {
+    std::unique_lock lock{g_pipelineMutex};
+    if (g_skippedCrashPipelines.contains(ref)) {
+      return false;
+    }
+    const auto hasLive = [ref] {
+      const auto it = g_pipelines.find(ref);
+      return it != g_pipelines.end() && static_cast<bool>(it->second.pipeline);
+    };
+    if (!hasLive() && g_pendingPipelines.contains(ref)) {
+      if (promote_pending_pipeline_for_wait(ref)) {
+        g_pipelineCv.notify_all();
+      }
+      g_pipelineCv.wait_for(lock, s_left, [ref, &hasLive] {
+        return hasLive() || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
+      });
+    }
+    if (const auto it = g_pipelines.find(ref); it != g_pipelines.end() && it->second.pipeline) {
+      it->second.usedByDraw = true;
+      touch_live_lru_locked(it->second);
+      pipeline = it->second.pipeline;
+      ready = true;
+    }
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - now;
+  s_left = elapsed < s_left ? s_left - elapsed : std::chrono::nanoseconds{};
+  note(ready, elapsed);
+  return ready;
 }
 
 bool wait_pipeline_for_persistent_pass(PipelineRef ref, wgpu::RenderPipeline& pipeline) {

@@ -25,6 +25,15 @@ inline constexpr uint32_t kMkwFpControlFlushToZeroBits = (1u << 24); // FZ
 #error "ppc_isa_fpenv.h has no host FP control register mapping for this architecture"
 #endif
 
+// Control bits guest code always runs with clear (ported from SB3Utage a76f149). FPCR.AH (bit 1,
+// FEAT_AFP; reserved and zero on cores without it) makes FZ flush by the rounded result instead
+// of the exact one, and PpcForceSingleValueInline relies on the exact one.
+#if MKW_FP_SINGLE_FAST && defined(__aarch64__)
+inline constexpr uint32_t kMkwFpControlGuestClearBits = (1u << 1); // AH
+#else
+inline constexpr uint32_t kMkwFpControlGuestClearBits = 0;
+#endif
+
 inline thread_local bool g_mkwHostNiActive = false;
 
 // Same state in the form PpcForceSingleValueInline consumes: the pre-round subnormal threshold
@@ -65,9 +74,9 @@ inline void MkwApplyHostNiMode(uint32_t fpscr) noexcept
 {
     const uint32_t csr = MkwGetHostFpControl();
     const bool wantNi = (fpscr & 0x4u) != 0;
-    const uint32_t want = wantNi
+    const uint32_t want = (wantNi
         ? (csr | kMkwFpControlFlushToZeroBits)
-        : (csr & ~kMkwFpControlFlushToZeroBits);
+        : (csr & ~kMkwFpControlFlushToZeroBits)) & ~kMkwFpControlGuestClearBits;
     if (want != csr)
         MkwSetHostFpControl(want);
     // `want` has every flush-to-zero bit set or every one clear, so this is exactly

@@ -72,6 +72,30 @@ constexpr float kDynMinLines = 240.0f;
 constexpr float kDynEmergencyLines = 336.0f;
 constexpr double kDynEmergencyGpuMs = 22.0;   // per 60 fps frame; doubled by the 30 fps budget
 constexpr uint64_t kDynEmergencyDrops = 6;    // presenter drops in one window (a tenth of the frames)
+// Predicted GPU spike jump (ported from SB3Utage 11a317c): a spike also jumps to the step
+// predicted to fit (25% fixed + 75% pixel-scaling, aiming at 80% of frame period) down to the
+// 240-line floor instead of stopping at 336 lines. RE4_DYNRES_JUMP=0 keeps emergency lines only.
+constexpr double kDynJumpShare = 0.8;
+constexpr double kDynJumpFixedShare = 0.25;
+bool DynJumpEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RE4_DYNRES_JUMP");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+// 2-second DRS window cap (ported from SB3Utage 8560e8e): a window ends at 60 frames OR after
+// 2 s with at least 10 frames, so a 10-15 fps GPU stall reacts in 2 s instead of 4-6 s.
+// RE4_DYNRES_WINDOW_2S=0 restores the fixed 60-frame window.
+constexpr uint32_t kDynWindowMinFrames = 10;
+constexpr double kDynWindowMaxSecs = 2.0;
+bool DynWindow2sEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RE4_DYNRES_WINDOW_2S");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
 // Under 480 lines already (Ultra Low: 360) the emergency floor is 70% of the player's lines, never
 // below 240: 336 sat above 360 x 0.9, so dynamic resolution could not move there at all.
 constexpr float kDynEmergencyMinLines = 240.0f;
@@ -113,6 +137,7 @@ int g_dynCalm = 0;
 int g_dynUpNeed = kDynUpWindows;              // calm windows needed now (grows on bounces)
 int g_dynSinceUp = 1 << 20;                   // windows since the last step up
 uint32_t g_dynFrames = 0;
+std::chrono::steady_clock::time_point g_dynWindowStart{};
 bool g_dynSkipWindow = true;                  // the window after a resize carries its stall
 AuroraFrameWorkerTotals g_dynLast{};
 // Per room, after CubeEvil4's AutoLevel: a step up that bounced back down in a room is not tried there
@@ -272,6 +297,7 @@ bool DynamicResolutionTick() {
     const bool hot = Thermal::Hot();
     if (!dynamic && !hot && g_dynStep == 0) {
         g_dynFrames = 0;
+        g_dynWindowStart = {};
         g_dynSkipWindow = true;  // the worker totals since now are stale when this wakes up
         return false;
     }
@@ -281,6 +307,7 @@ bool DynamicResolutionTick() {
             return false;
         }
         g_dynFrames = 0;
+        g_dynWindowStart = {};
         RT_LOGF(RT_TAG_VI, "dynamic resolution: %.0f%% -> %.0f%% (cool again)\n", kDynSteps[g_dynStep] * 100.0f,
                 kDynSteps[g_dynStep - 1] * 100.0f);
         g_dynStep -= 1;
@@ -288,14 +315,24 @@ bool DynamicResolutionTick() {
         if (g_dynStep == 0) g_dynEmergency = false;
         return true;
     }
-    if (++g_dynFrames < kDynWindowFrames) {
+    const auto windowNow = std::chrono::steady_clock::now();
+    if (g_dynWindowStart == std::chrono::steady_clock::time_point{}) {
+        g_dynWindowStart = windowNow;
+    }
+    ++g_dynFrames;
+    const double windowSecs = std::chrono::duration<double>(windowNow - g_dynWindowStart).count();
+    const bool timeReady = DynWindow2sEnabled() && g_dynFrames >= kDynWindowMinFrames && windowSecs >= kDynWindowMaxSecs;
+    if (g_dynFrames < kDynWindowFrames && !timeReady) {
         return false;
     }
+    const uint32_t windowFrames = g_dynFrames;
+    const double fps = windowSecs > 0.1 ? static_cast<double>(windowFrames) / windowSecs : -1.0;
+    g_dynWindowStart = windowNow;
     AuroraFrameWorkerTotals now{};
     aurora_get_frame_worker_totals(&now);
     const uint64_t cycles = now.cycles - g_dynLast.cycles;
     const double busyMs = cycles ? (now.busyNanos - g_dynLast.busyNanos) / 1e6 / cycles : 0.0;
-    const double waitMs = (now.producerWaitNanos - g_dynLast.producerWaitNanos) / 1e6 / g_dynFrames;
+    const double waitMs = (now.producerWaitNanos - g_dynLast.producerWaitNanos) / 1e6 / windowFrames;
     uint64_t gpuFrames = now.gpuFrames - g_dynLast.gpuFrames;
     // Per frame the worker rendered, not per present: the GPU time of frames the presenter dropped
     // lands on the next present, and a Mali-G57 MP1 then read 80-140 ms "a frame" and went to 50%.
@@ -419,13 +456,32 @@ bool DynamicResolutionTick() {
     const bool dropSpike = dropped >= kDynEmergencyDrops && (!drawBoundGuard || emergencyDropBacked);
     const bool gpuSpike = (gpuOver && s_gpuOverWindows >= 2) || dropSpike;
     if (dynamic && !s_cycleTest && !drawBoundBlocked && curLines > 0.0f && gpuSpike) {
-        // GPU spike: jump straight to the deepest step that keeps the emergency lines.
+        // GPU spike: jump straight to the deepest step that keeps the emergency lines, or deeper
+        // to the step predicted to fit (kDynJumpShare, SB3Utage 11a317c), down to the 240-line floor.
         const float emergencyLines = EmergencyLines(curLines);
         int target = g_dynStep;
         while (target + 1 < kDynStepCount && curLines * kDynSteps[target + 1] >= emergencyLines - 0.5f) {
             ++target;
         }
-        if (target > g_dynStep && (!g_dynEmergency || curLines * kDynSteps[g_dynStep] > emergencyLines)) {
+        int predicted = -1;
+        double frameMs = 0.0;
+        if (DynJumpEnabled()) {
+            frameMs = std::max(std::max(gpuMs, busyMs), prepareMs);
+            const double jumpBudget = prepareMs >= gpuMs ? budget : gpuBudget;
+            const double wantMs = kDynJumpShare * (1000.0 / 60.0) * jumpBudget;
+            const double share =
+                (wantMs / std::max(frameMs, 1.0) - kDynJumpFixedShare) / (1.0 - kDynJumpFixedShare);
+            const float want = kDynSteps[g_dynStep] * static_cast<float>(std::sqrt(std::clamp(share, 0.0, 1.0)));
+            const float floorLines = std::min(emergencyLines, kDynMinLines);
+            predicted = g_dynStep;
+            while (predicted + 1 < kDynStepCount && kDynSteps[predicted] > want + 0.001f &&
+                   curLines * kDynSteps[predicted + 1] >= floorLines - 0.5f) {
+                ++predicted;
+            }
+            target = std::max(target, predicted);
+        }
+        if (target > g_dynStep &&
+            (predicted > g_dynStep || !g_dynEmergency || curLines * kDynSteps[g_dynStep] > emergencyLines)) {
             if (g_dynSinceUp <= kDynBounceWindows) DynRememberBounce(room, g_dynStep);
             if (drawBoundGuard && gpuFrames > 0 && gpuMs > 0.0 && room != 0) {
                 g_dynProbe = {true, room, g_dynStep, target, gpuMs, 0, 0.0, 0};
@@ -433,11 +489,16 @@ bool DynamicResolutionTick() {
             g_dynEmergency = true;
             g_dynCalm = 0;
             g_dynSinceChange = 0;
+            char predictedNote[64] = "";
+            if (predicted > g_dynStep) {
+                std::snprintf(predictedNote, sizeof(predictedNote), ", %.1f ms a frame predicts %.0f%%", frameMs,
+                              kDynSteps[predicted] * 100.0f);
+            }
             RT_LOGF(RT_TAG_VI,
                     "dynamic resolution: %.0f%% -> %.0f%% (gpu spike: gpu %.2f ms, prepare %.2f ms a frame, %llu "
-                    "dropped, emergency %.0f lines)\n",
+                    "dropped, %.1f fps, %.0f lines%s)\n",
                     kDynSteps[g_dynStep] * 100.0f, kDynSteps[target] * 100.0f, gpuMs, prepareMs,
-                    static_cast<unsigned long long>(dropped), curLines * kDynSteps[target]);
+                    static_cast<unsigned long long>(dropped), fps, curLines * kDynSteps[target], predictedNote);
             g_dynStep = target;
             g_dynSkipWindow = true;
             return true;
@@ -517,9 +578,9 @@ bool DynamicResolutionTick() {
     g_dynSinceChange = 0;
     RT_LOGF(RT_TAG_VI,
             "dynamic resolution: %.0f%% -> %.0f%% (worker %.2f ms a cycle, gpu %.2f ms a frame, prepare %.2f ms, "
-            "%llu dropped, game waited %.2f ms a frame%s)\n",
+            "%llu dropped, %.1f fps, game waited %.2f ms a frame%s)\n",
             kDynSteps[g_dynStep] * 100.0f, kDynSteps[step] * 100.0f, busyMs, gpuMs, prepareMs,
-            static_cast<unsigned long long>(dropped), waitMs, reason);
+            static_cast<unsigned long long>(dropped), fps, waitMs, reason);
     g_dynStep = step;
     g_dynSkipWindow = true;
     // Back at or above the normal floor: the emergency is over.

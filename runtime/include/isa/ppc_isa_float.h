@@ -243,10 +243,11 @@ inline float PpcForceSingleValueInline(double value)
     // not apply and the same conversion runs; ±0 is what the flush produces too (the conversion
     // keeps the sign); NaN and infinity never flush. That keeps the flush mask off the dependency
     // chain of every single-precision op: about a fifth of the time in AX's reverb on a phone.
-#if defined(__aarch64__)
-    // AArch64 needs no check at all: FPCR.FZ is set exactly while NI is (MkwApplyHostNiMode), and
-    // with FPCR.AH = 0 FCVT flushes on the exponent of the *unrounded* value (FPRoundBase), which
-    // is this pre-round NI rule bit for bit. With FZ clear nothing flushes, as with NI clear.
+#if MKW_FP_SINGLE_FAST && defined(__aarch64__)
+    // AArch64 needs no check at all (SB3Utage a76f149): FPCR.FZ is set exactly while NI is
+    // (MkwApplyHostNiMode), and with FPCR.AH = 0 FCVT flushes on the exponent of the *unrounded*
+    // value (FPRoundBase), which is this pre-round NI rule bit for bit. With FZ clear nothing
+    // flushes, as with NI clear.
     return static_cast<float>(value);
 #else
     const float converted = static_cast<float>(value);
@@ -254,6 +255,25 @@ inline float PpcForceSingleValueInline(double value)
         return PpcForceSingleValueSlowInline(value);
     return converted;
 #endif
+}
+
+// True when an FPR value is exactly a float - what lfs, every single-precision op and frsp leave
+// there - with that float in `single` (ported from SB3Utage f297f34). Never true for a NaN, so
+// the fast paths below leave every NaN to the double paths and their NaN rules.
+inline bool PpcIsSingleExactInline(double value, float& single)
+{
+    single = static_cast<float>(value);
+    return static_cast<double>(single) == value;
+}
+
+// The same, comparing bits, for the C operand of fmuls and the fmadds family (SB3Utage f297f34):
+// the double path rounds C to 25 bits before the multiply, which can turn a double denormal into
+// the smallest normal double instead of the zero NI flushes it to.
+inline bool PpcIsSingleExactBitsInline(double value, float& single)
+{
+    single = static_cast<float>(value);
+    return PpcBitCastToU64Inline(static_cast<double>(single)) == PpcBitCastToU64Inline(value) &&
+           single == single;
 }
 
 inline float PpcFlushSingleForNiInline(float value)
@@ -513,6 +533,15 @@ inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double
 
 inline double PpcFmulsInline(double a, double c)
 {
+#if MKW_FP_SINGLE_FAST
+    // A and C exactly floats (nearly every fmuls; ported from SB3Utage 30ca64a): the 25-bit
+    // rounding leaves C as it is and the product of two floats is exact in a double, so this is
+    // the same single rounding as below, and on AArch64 one float multiply.
+    float af, cf;
+    if (PpcIsSingleExactInline(a, af) && PpcIsSingleExactBitsInline(c, cf)) [[likely]]
+        return static_cast<double>(
+            PpcForceSingleValueInline(static_cast<double>(af) * static_cast<double>(cf)));
+#endif
     return static_cast<double>(
         PpcForceSingleValueInline(a * PpcForce25BitInline(c)));
 }
@@ -544,29 +573,73 @@ inline double PpcFnmsubInline(double a, double c, double b)
     return std::isnan(result) ? result : -result;
 }
 
+// Without the FMA instruction (software FMA builds) a float FMA is no faster than the double path.
+#if MKW_FP_SINGLE_FAST && (!defined(MKW_SOFT_FMA) || !MKW_SOFT_FMA)
+#define MKW_FP_SINGLE_FAST_FMA 1
+#else
+#define MKW_FP_SINGLE_FAST_FMA 0
+#endif
+
+#if MKW_FP_SINGLE_FAST_FMA
+// The fmadds family with A, C and B all exactly floats (ported from SB3Utage 669492d): a float
+// FMA rounds the exact a*c+-b once, matching the double FMA + tie fix-up + conversion for any
+// result above FLT_MIN in magnitude. At or under FLT_MIN (or a non-trivial zero), fall back to
+// the double path so every result stays bit-identical.
+template <bool Subtract>
+inline bool PpcSingleMaddFastInline(double a, double c, double b, float& result)
+{
+    float af, cf, bf;
+    if (!PpcIsSingleExactInline(a, af) || !PpcIsSingleExactBitsInline(c, cf) ||
+        !PpcIsSingleExactInline(b, bf)) [[unlikely]]
+        return false;
+    result = std::fma(af, cf, Subtract ? -bf : bf);
+    const uint32_t magnitude = PpcBitCastToU32Inline(result) & 0x7FFFFFFFu;
+    if (magnitude > 0x00800000u) [[likely]]
+        return true;
+    return magnitude == 0 && (af == 0.0f || cf == 0.0f || bf == 0.0f);
+}
+#endif
+
 inline double PpcFmaddsInline(double a, double c, double b)
 {
+#if MKW_FP_SINGLE_FAST_FMA
+    float fast;
+    if (PpcSingleMaddFastInline<false>(a, c, b, fast)) [[likely]]
+        return static_cast<double>(fast);
+#endif
     return static_cast<double>(
         PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<false>(a, c, b)));
 }
 
 inline double PpcFmsubsInline(double a, double c, double b)
 {
+#if MKW_FP_SINGLE_FAST_FMA
+    float fast;
+    if (PpcSingleMaddFastInline<true>(a, c, b, fast)) [[likely]]
+        return static_cast<double>(fast);
+#endif
     return static_cast<double>(
         PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<true>(a, c, b)));
 }
 
+// Both paths share the negation below, which must stay "unless NaN".
 inline double PpcFnmaddsInline(double a, double c, double b)
 {
-    const float result = PpcForceSingleValueInline(
-        PpcAccurateSingleMaddIntermediateInline<false>(a, c, b));
+    float result;
+#if MKW_FP_SINGLE_FAST_FMA
+    if (!PpcSingleMaddFastInline<false>(a, c, b, result)) [[unlikely]]
+#endif
+        result = PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<false>(a, c, b));
     return static_cast<double>(std::isnan(result) ? result : -result);
 }
 
 inline double PpcFnmsubsInline(double a, double c, double b)
 {
-    const float result = PpcForceSingleValueInline(
-        PpcAccurateSingleMaddIntermediateInline<true>(a, c, b));
+    float result;
+#if MKW_FP_SINGLE_FAST_FMA
+    if (!PpcSingleMaddFastInline<true>(a, c, b, result)) [[unlikely]]
+#endif
+        result = PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<true>(a, c, b));
     return static_cast<double>(std::isnan(result) ? result : -result);
 }
 

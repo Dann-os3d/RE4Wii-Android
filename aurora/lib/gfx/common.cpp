@@ -273,6 +273,9 @@ struct RenderPass {
   bool resolveNeedsShaderSampling = false;
   bool resolveLinearSampling = false;
   bool snapshotColorResolveSource = false;
+  // The pass GXCopyDisp started (ported from SB3Utage 08b64c3): it carries the display copy's clear,
+  // and the frame presents the display copy, not this EFB (render_impl may leave it out at frame end).
+  bool afterDisplayCopy = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
   // Copies of this pass's resolve target into a region of another texture (add_resolve_patch).
   struct Patch {
@@ -797,7 +800,8 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
                   Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
                   const Vec4<float>* sourceRectPixels, bool halfScale,
                   const std::array<u32, 3>* copyFilterCoefficients, bool forceOpaqueAlpha,
-                  float copyFilterRowStride, bool clampTop, bool clampBottom, bool persistentCopy) {
+                  float copyFilterRowStride, bool clampTop, bool clampBottom, bool persistentCopy,
+                  bool displayCopy) {
   // Resolve current render pass
   if (!has_current_render_pass()) {
     Log.warn("Dropping resolve pass without an active render pass");
@@ -916,6 +920,7 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
       .clearColor = useAttachmentColorClear,
       .clearDepth = useAttachmentDepthClear,
   };
+  newPass.afterDisplayCopy = displayCopy;
   push_render_pass(std::move(newPass));
   ++g_currentRenderPass;
 
@@ -1885,10 +1890,32 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
                              size_t end = SIZE_MAX, const LiteDrawFilter* liteFilter = nullptr);
 static void encode_resolve(wgpu::CommandEncoder& cmd, const RenderPass& passInfo);
 
+// AURORA_EFB_SKIP_FINAL_CLEAR (ported from SB3Utage 08b64c3/acbb071): =0 never; on by default on
+// every GPU (the frame's last pass after GXCopyDisp is a load, clear, and store that nothing reads).
+static bool skip_final_clear_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* v = std::getenv("AURORA_EFB_SKIP_FINAL_CLEAR");
+    if (v != nullptr && v[0] != '\0') {
+      return v[0] == '1';
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+static bool clear_only_pass(const RenderPass& pass) noexcept {
+  for (const auto& cmd : pass.commands) {
+    if (cmd.type == CommandType::Draw && cmd.data.draw.type != ShaderType::Clear) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame,
                         bool finalize, DebugFrameData& debugFrame, const depth_peek::FrameMapping& depthMapping,
                         const frame_gen_lite::SceneSplit* capture = nullptr, bool recycle = true,
-                        bool* paletteConvsBaked = nullptr) {
+                        bool* paletteConvsBaked = nullptr, bool frameEnd = false) {
   ZoneScoped;
   // RE4_60FPS_SLOT_BAKES=0 restores the old order where palette conversions and resolve-only EFB
   // copies only ran on native (interpolatedFrame < 0), after slot 0 had already rendered.
@@ -2013,6 +2040,18 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
     const bool copyOnly = skipCopyOnlyPasses && !hasRenderWork && passInfo.resolveTarget &&
                           i != renderPasses.size() - 1 && passInfo.msaaSamples <= 1 &&
                           !passInfo.snapshotColorResolveSource;
+    // The frame's last pass, when GXCopyDisp started it and nothing but its clear was drawn in it
+    // (SB3Utage 08b64c3/acbb071): skip it because begin_frame clears the EFB on the next frame.
+    if (frameEnd && i == renderPasses.size() - 1 && passInfo.afterDisplayCopy && passInfo.msaaSamples <= 1 &&
+        skip_final_clear_enabled() && clear_only_pass(passInfo) && !(finalize && depth_peek::snapshot_wanted()) &&
+        (capture == nullptr || capture->pass != i)) {
+      static std::atomic<bool> s_logged{false};
+      if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        Log.info("EFB: the frame's last pass (the display copy's clear, nothing drawn) is left out; the next "
+                 "frame clears (AURORA_EFB_SKIP_FINAL_CLEAR=0 runs it)");
+      }
+      continue;
+    }
     if (!copyOnly && capture != nullptr && capture->pass == i) {
       // 60 FPS Lite: stop after the frame's last 3D draw, keep the EFB's colour and depth for the
       // in-between picture, then go on with the 2D on the same attachments.
@@ -2193,7 +2232,7 @@ void seal_frame(SealedFrame& out) noexcept {
 
 void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame, bool finalize) {
   render_impl(frame.data().passes, cmd, interpolatedFrame, finalize, frame.data().debug, frame.data().depthMapping,
-              nullptr, true, &frame.data().paletteConvsBaked);
+              nullptr, true, &frame.data().paletteConvsBaked, /*frameEnd=*/true);
 }
 
 void render_capturing_scene(SealedFrame& frame, wgpu::CommandEncoder& cmd) {
@@ -2232,7 +2271,8 @@ void render_capturing_scene(SealedFrame& frame, wgpu::CommandEncoder& cmd) {
                static_cast<int>(p.resolveFormat));
     }
   }
-  render_impl(data.passes, cmd, -1, true, data.debug, data.depthMapping, split.valid ? &split : nullptr, false);
+  render_impl(data.passes, cmd, -1, true, data.debug, data.depthMapping, split.valid ? &split : nullptr, false,
+              nullptr, /*frameEnd=*/true);
 }
 
 bool render_lite_slot(SealedFrame& frame, wgpu::CommandEncoder& cmd) {
@@ -2599,7 +2639,7 @@ bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass, Pipelin
     // skipped draw would never be re-issued. These run behind loads, not mid-race.
     pipelineReady = wait_pipeline_for_persistent_pass(ref, pipeline);
   } else {
-    pipelineReady = try_pipeline(ref, pipeline);
+    pipelineReady = wait_pipeline_briefly(ref, pipeline);
   }
   if (!pipelineReady) {
     return false;

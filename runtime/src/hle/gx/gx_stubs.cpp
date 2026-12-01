@@ -3,18 +3,39 @@
 
 extern "C" void __GXSetSUTexRegs();
 
+GxHleCounters g_gxHleCounters{};
+
+extern "C" void GX_HLE_TakeCounterReport(char* out, size_t size, double frames) {
+    const GxHleCounters c = g_gxHleCounters;
+    g_gxHleCounters = GxHleCounters{};
+    const double n = frames > 0.0 ? frames : 1.0;
+    std::snprintf(out, size,
+                  "%.0f display lists a frame (%.0f cache hits, %.0f misses, %.0f register-only walked, "
+                  "%.0f register-only cached, %.0f register-only uncacheable), "
+                  "vtx desc %.0f applied %.0f skipped, vtx fmt %.0f applied %.0f skipped, %.0f raw publishes, "
+                  "%.0f array packs (%.0f waits, +%.0f xf), %.0f GXLoadTexObj (%.0f fast, %.0f to aurora), "
+                  "%.0f fifo writes, %.0f DMA notifications (%.0f filtered)",
+                  c.dlCalls / n, c.dlCacheHits / n, (c.dlCalls - c.dlCacheHits - c.dlRegisterOnlyHits) / n,
+                  c.dlRegisterOnlyWalks / n, c.dlRegisterOnlyHits / n, c.dlRegisterOnlyUncacheable / n,
+                  c.vtxDescApplied / n, c.vtxDescSkipped / n, c.vtxFmtApplied / n, c.vtxFmtSkipped / n,
+                  c.vtxRawPublishes / n, c.arrayPacks / n, c.arrayPackWaits / n, c.xfArrayCopies / n,
+                  c.loadTexObj / n, c.loadTexObjFast / n, c.loadTexObjHost / n, c.fifoWrites / n,
+                  c.dmaNotifies / n, c.dmaNotifiesFiltered / n);
+}
+
 // ============================================================================
 // FIFO Write Helpers
 // ============================================================================
 
 extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
+    ++g_gxHleCounters.fifoWrites;
     u32 raw; std::memcpy(&raw, &val, 4);
     try { HleFifoWrite(raw, 4); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
 }
 
-extern "C" void GX_HLE_FIFO_Write32(uint32_t val) { HleFifoWrite(val, 4); }
-extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { HleFifoWrite(static_cast<u32>(val), 2); }
-extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { HleFifoWrite(static_cast<u32>(val), 1); }
+extern "C" void GX_HLE_FIFO_Write32(uint32_t val) { ++g_gxHleCounters.fifoWrites; HleFifoWrite(val, 4); }
+extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { ++g_gxHleCounters.fifoWrites; HleFifoWrite(static_cast<u32>(val), 2); }
+extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { ++g_gxHleCounters.fifoWrites; HleFifoWrite(static_cast<u32>(val), 1); }
 
 extern "C" void GX__SetDrawSync_8016ed08(uint32_t token) {
     (void)token;

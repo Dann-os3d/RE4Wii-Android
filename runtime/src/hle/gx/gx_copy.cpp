@@ -33,6 +33,8 @@ void RememberEfbCopyDestination(uint32_t addr, uint32_t size) {
         return;
     }
     std::lock_guard<std::mutex> guard(g_efbCopyDestinationsMutex);
+    // Ported from SB3Utage commit 3eafc00: watch page before inserting destination.
+    WatchGxDmaRange(addr, size);
     const uint64_t start = CanonicalizeGxMainRamAddress(addr);
     g_efbCopyDestinations[static_cast<uint32_t>(start)] = size;
     if (start < g_efbCopySpanLo.load(std::memory_order_relaxed)) {

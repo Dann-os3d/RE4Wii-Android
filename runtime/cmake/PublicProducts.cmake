@@ -43,12 +43,18 @@ function(mkw_apply_common_compile_options target)
     endif()
 endfunction()
 
+# Ported from SB3Utage commit b684a15: OFF compiles abi_bridge.h's checked dispatch path into
+# translated shards as well (no TLS-free indirect/direct/leaf fast paths), for an A/B build pair.
+option(MKW_FAST_INDIRECT "Translated code reaches translated code through the TLS-free dispatch fast path" ON)
+
 function(mkw_apply_translated_compile_options target)
     # -fno-stack-protector: the NDK's default -fstack-protector-strong put a canary load, store
     # and check into every translated function with a local array (guest state spills), though
     # guest code only ever overruns guest memory, never the host stack.
     target_compile_options(${target} PRIVATE
         -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} -fno-slp-vectorize -fno-stack-protector -w -pipe)
+    # Tells abi_bridge.h the TU is translated code, which gets its own dispatch entry points.
+    target_compile_definitions(${target} PRIVATE MKW_TRANSLATED_TU=1)
     if(MKW_PLATFORM_ANDROID AND MKW_ANDROID_PERF_FLAGS)
         target_compile_options(${target} PRIVATE
             -fomit-frame-pointer -fno-semantic-interposition
@@ -66,6 +72,9 @@ function(mkw_configure_object_target target)
         "${MKW_RUNTIME_SOURCE_DIR}/../aurora/include")
     target_compile_definitions(${target} PRIVATE
         TARGET_PC)
+    if(NOT MKW_FAST_INDIRECT OR "$ENV{RE4_FAST_INDIRECT}" STREQUAL "0")
+        target_compile_definitions(${target} PRIVATE MKW_FAST_INDIRECT=0)
+    endif()
     set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 endfunction()
 
@@ -439,7 +448,13 @@ option(MKW_SPLIT_CODE "Hot/cold code layout from the PGO profile (MKW_PGO=use)" 
 # unwound and ends in std::terminate (Beta 14, itel A666LN, toml key lookup at boot, 2026-11-18).
 # Whole-function hot/unlikely grouping from the profile is unaffected.
 option(MKW_SPLIT_FUNCTIONS "Split cold blocks out of hot functions (breaks unwinding on AArch64)" OFF)
+option(MKW_OPT_AURORA "Include aurora_core/gx/vk/mtx in MKW_OPT_TARGETS for PGO and ThinLTO" ON)
 set(MKW_OPT_TARGETS mkw_runtime_common mkw_base_shared mkw_base_sensitive WiiCompiled)
+# Ported from SB3Utage commit a582ecf: aurora's GX command processor, Vulkan backend, frame worker
+# and matrix code are a large share of both threads and need PGO + ThinLTO coverage.
+if(MKW_OPT_AURORA AND NOT "$ENV{RE4_OPT_AURORA}" STREQUAL "0")
+    list(APPEND MKW_OPT_TARGETS aurora_core aurora_gx aurora_vk aurora_mtx)
+endif()
 if(MKW_PGO STREQUAL "generate")
     set(MKW_PGO_FLAGS -fprofile-generate)
     target_compile_definitions(mkw_runtime_common PRIVATE MKW_PGO_GENERATE=1)

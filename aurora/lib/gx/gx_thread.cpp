@@ -5,8 +5,11 @@
 #include "../webgpu/gpu.hpp"
 
 #include <aurora/aurora.h>
+#include <dolphin/gx/GXAurora.h>
+#include <dolphin/gx/GXCommandList.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -69,9 +72,9 @@ State g_state;
 // on_gx_thread() runs for every GX call, so it compares thread pointers (TPIDR_EL0 / FS base) with
 // two globals instead of reading a thread_local: in libmain.so that went through the dynamic TLS
 // resolver (tlsdesc), ~2.5% of the game thread with on_gx_thread itself (Redmi simpleperf, 2026-11-11).
-// g_gxThreadTp is the GX thread's; g_forwardingTp is the producer's while it runs forwarded calls itself
-// (run_deferred, RE4_GX_THREAD=2), which then own GX state like the GX thread.
-std::atomic<uintptr_t> g_gxThreadTp{0};
+// g_gxThreadTpFallback is the GX thread's (always set); g_forwardingTp is the producer's while it runs
+// forwarded calls itself (run_deferred, RE4_GX_THREAD=2), which then own GX state like the GX thread.
+std::atomic<uintptr_t> g_gxThreadTpFallback{0};
 std::atomic<uintptr_t> g_forwardingTp{0};
 #if defined(__aarch64__)
 inline uintptr_t current_tp() noexcept { return reinterpret_cast<uintptr_t>(__builtin_thread_pointer()); }
@@ -107,12 +110,32 @@ void run_item(Item& item) {
   g_runningKind.store(0, std::memory_order_relaxed);
 }
 
+bool thread_tp_check() noexcept {
+#if AURORA_GX_THREAD_TP_CHECK
+  static const bool on = [] {
+    const char* mode = std::getenv("RE4_GX_THREAD");
+    if (mode != nullptr && (mode[0] == '2' || mode[0] == '4')) return false;
+    const char* value = std::getenv("RE4_GX_THREAD_TP");
+    return value == nullptr || value[0] != '0';
+  }();
+  return on;
+#else
+  return false;
+#endif
+}
+
 void thread_main() {
 #if defined(__linux__)
   pthread_setname_np(pthread_self(), "GxThread");
   g_gxThreadTid.store(static_cast<int>(syscall(SYS_gettid)), std::memory_order_relaxed);
 #endif
-  g_gxThreadTp.store(current_tp(), std::memory_order_relaxed);
+  g_gxThreadTpFallback.store(current_tp(), std::memory_order_relaxed);
+#if AURORA_GX_THREAD_TP_CHECK
+  if (thread_tp_check()) {
+    detail::g_gxThreadTp.store(reinterpret_cast<uintptr_t>(__builtin_thread_pointer()), std::memory_order_relaxed);
+  }
+#endif
+  Log.info("GX thread check: {}", thread_tp_check() ? "thread pointer" : "thread id");
   // Busy time is measured per run of items, from waking up to going idle again, not per item: a
   // battle frame is ~430 chunks, and on Cortex-A76 phones every clock read costs (erratum 1188873
   // traps the counter read), which was 7.7% of this thread on a Redmi (Adreno 618).
@@ -286,21 +309,42 @@ bool gl_backend() noexcept {
 
 } // namespace
 
-bool enabled() noexcept {
+namespace detail {
+std::atomic<int> g_enabledKnown{-1};
+std::atomic<uintptr_t> g_gxThreadTp{0};
+std::atomic<unsigned> g_syncAfterMask{~0u};
+
+bool enabled_slow() noexcept {
   static const bool on = [] {
     const char* value = std::getenv("RE4_GX_THREAD");
     return value != nullptr && (value[0] == '1' || value[0] == '2' || value[0] == '3' || value[0] == '4');
   }();
-  if (on && gl_backend()) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      Log.warn("GX thread off: Dawn's OpenGL ES context can only be current on one thread (EGL_BAD_ACCESS)");
-    }
+  if (!on) {
+    g_enabledKnown.store(0, std::memory_order_relaxed);
     return false;
+  }
+  if (webgpu::g_backendType != wgpu::BackendType::Undefined) {
+    if (gl_backend()) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        Log.warn("GX thread off: Dawn's OpenGL ES context can only be current on one thread (EGL_BAD_ACCESS)");
+      }
+      g_enabledKnown.store(0, std::memory_order_relaxed);
+      return false;
+    }
+    g_enabledKnown.store(1, std::memory_order_relaxed);
+    return true;
   }
   return on;
 }
+
+bool on_gx_thread_slow() noexcept {
+  const uintptr_t tp = current_tp();
+  return tp == g_gxThreadTpFallback.load(std::memory_order_relaxed) ||
+         tp == g_forwardingTp.load(std::memory_order_relaxed);
+}
+} // namespace detail
 
 namespace {
 // RE4_GX_THREAD=3 (bisecting): everything still runs on the GX thread, but the producer waits
@@ -313,11 +357,6 @@ bool lockstep() noexcept {
   return on;
 }
 } // namespace
-
-bool on_gx_thread() noexcept {
-  const uintptr_t tp = current_tp();
-  return tp == g_gxThreadTp.load(std::memory_order_relaxed) || tp == g_forwardingTp.load(std::memory_order_relaxed);
-}
 
 void submit() {
   if (!offload() || fifo::detail::sBufferSize == 0) {
@@ -373,17 +412,53 @@ uint64_t post_impl(std::function<void()> fn, const char* name, bool fenced) {
   return ticket;
 }
 
-unsigned sync_after_mask() noexcept {
+} // namespace
+
+void detail::sync_after_slow(unsigned bit) {
   static const unsigned mask = [] {
     const char* value = std::getenv("RE4_GX_SYNC_AFTER");
     return value != nullptr ? static_cast<unsigned>(std::strtoul(value, nullptr, 0)) : 0u;
   }();
-  return mask;
+  g_syncAfterMask.store(mask, std::memory_order_relaxed);
+  if ((mask & bit) != 0 && offload()) sync(SyncReason::Other);
+}
+
+bool state_in_stream() noexcept {
+  // Ported from SB3Utage commit 12f6601: kill switch RE4_GX_STREAM_STATE=0.
+  static const bool on = [] {
+    const char* mode = std::getenv("RE4_GX_THREAD");
+    const char* value = std::getenv("RE4_GX_STREAM_STATE");
+    const bool result = (mode == nullptr || mode[0] != '2') && (value == nullptr || value[0] != '0');
+    Log.info("GX state changes: {}", result ? "in the FIFO stream" : "posted closures");
+    return result;
+  }();
+  return on && !fifo::in_display_list();
+}
+
+namespace {
+std::array<std::atomic<void (*)(uint32_t)>, 8> g_streamCalls{};
+uint32_t g_streamCallCount = 0;
+
+int stream_call_index(void (*fn)(uint32_t)) noexcept {
+  for (uint32_t i = 0; i < g_streamCallCount; ++i) {
+    if (g_streamCalls[i].load(std::memory_order_relaxed) == fn) {
+      return static_cast<int>(i);
+    }
+  }
+  if (g_streamCallCount == g_streamCalls.size()) {
+    return -1;
+  }
+  g_streamCalls[g_streamCallCount].store(fn, std::memory_order_release);
+  return static_cast<int>(g_streamCallCount++);
 }
 } // namespace
 
-void sync_after(unsigned bit) {
-  if ((sync_after_mask() & bit) != 0 && offload()) sync(SyncReason::Other);
+void run_stream_call(uint8_t index, uint32_t arg) {
+  if (index < g_streamCalls.size()) {
+    if (const auto fn = g_streamCalls[index].load(std::memory_order_acquire)) {
+      fn(arg);
+    }
+  }
 }
 
 void post(std::function<void()> fn, const char* name) { post_impl(std::move(fn), name, false); }
@@ -551,6 +626,8 @@ void shutdown() {
   if (g_state.thread.joinable()) {
     g_state.thread.join();
   }
+  g_gxThreadTpFallback.store(0, std::memory_order_relaxed);
+  detail::g_gxThreadTp.store(0, std::memory_order_relaxed);
   std::lock_guard lock(g_state.mutex);
   for (auto& chunk : g_state.freeChunks) {
     std::free(chunk.data);
@@ -626,9 +703,20 @@ extern "C" bool AuroraGxThreadMarkReached(uint64_t ticket) {
 
 // Run fn(arg) on the GX thread after everything submitted so far, or now when it is off.
 extern "C" void AuroraGxThreadPostCall(void (*fn)(uint32_t), uint32_t arg) {
-  if (!aurora::gx::thread::offload()) {
+  using namespace aurora::gx;
+  if (!thread::offload()) {
     fn(arg);
     return;
   }
-  aurora::gx::thread::post([fn, arg] { fn(arg); }, nullptr);
+  if (thread::state_in_stream()) {
+    if (const int index = thread::stream_call_index(fn); index >= 0) {
+      fifo::write_u8(GX_LOAD_AURORA);
+      fifo::write_u16(GX_LOAD_AURORA_CALL);
+      fifo::write_u8(static_cast<uint8_t>(index));
+      fifo::write_u32(arg);
+      thread::submit();
+      return;
+    }
+  }
+  thread::post([fn, arg] { fn(arg); }, nullptr);
 }

@@ -9,8 +9,16 @@
 //     then run on the producer; while it is idle the producer owns every GX structure.
 // Off by default; with it off every function here is a no-op and offload() is false.
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+
+// Ported from SB3Utage commit 08a2bf1: inline enabled(), on_gx_thread() via tpidr_el0, sync_after().
+#if defined(__aarch64__) && defined(__linux__)
+#define AURORA_GX_THREAD_TP_CHECK 1
+#else
+#define AURORA_GX_THREAD_TP_CHECK 0
+#endif
 
 namespace aurora::gx::thread {
 
@@ -26,8 +34,27 @@ enum class SyncReason : uint8_t {
   Count,
 };
 
-bool enabled() noexcept;
-bool on_gx_thread() noexcept;
+namespace detail {
+extern std::atomic<int> g_enabledKnown;
+bool enabled_slow() noexcept;
+extern std::atomic<uintptr_t> g_gxThreadTp;
+bool on_gx_thread_slow() noexcept;
+extern std::atomic<unsigned> g_syncAfterMask;
+void sync_after_slow(unsigned bit);
+} // namespace detail
+
+inline bool enabled() noexcept {
+  const int known = detail::g_enabledKnown.load(std::memory_order_relaxed);
+  return known >= 0 ? known != 0 : detail::enabled_slow();
+}
+inline bool on_gx_thread() noexcept {
+#if AURORA_GX_THREAD_TP_CHECK
+  if (const uintptr_t gxTp = detail::g_gxThreadTp.load(std::memory_order_relaxed); gxTp != 0) {
+    return reinterpret_cast<uintptr_t>(__builtin_thread_pointer()) == gxTp;
+  }
+#endif
+  return detail::on_gx_thread_slow();
+}
 // True on the producer while the GX thread is enabled: callers forward instead of running inline.
 inline bool offload() noexcept { return enabled() && !on_gx_thread(); }
 
@@ -47,10 +74,16 @@ void wait_fence(uint64_t ticket, SyncReason reason);
 // True once the GX thread has finished the fenced item `ticket` (0 counts as finished).
 bool fence_reached(uint64_t ticket);
 
+// Ported from SB3Utage commit 12f6601: stream state changes through FIFO instead of posted closures.
+bool state_in_stream() noexcept;
+void run_stream_call(uint8_t index, uint32_t arg);
+
 // Bisecting (RE4_GX_SYNC_AFTER=mask): the producer syncs right after the call sites in `bit`
 // (1 GXCallDisplayList, 2 GXEnd, 4 GXLoadTexObj, 8 every posted closure). No-op when not offloading.
 enum : unsigned { kSyncAfterDisplayList = 1, kSyncAfterEnd = 2, kSyncAfterLoadTexObj = 4, kSyncAfterPost = 8 };
-void sync_after(unsigned bit);
+inline void sync_after(unsigned bit) {
+  if ((detail::g_syncAfterMask.load(std::memory_order_relaxed) & bit) != 0) detail::sync_after_slow(bit);
+}
 
 struct Stats {
   uint64_t chunks = 0;

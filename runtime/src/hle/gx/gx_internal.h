@@ -258,6 +258,9 @@ struct HleGxState {
     std::array<uint8_t, 4096> fifoBytes{};
     size_t fifoReadOffset = 0;
     size_t fifoByteCount = 0;
+    // Ported from SB3Utage commit a8223f5: latched size of an incomplete raw direct draw packet.
+    size_t rawPacketBytesPending = 0;
+    uint32_t rawPacketGeneration = 0;
 
     void ResetVertex();
     void InvalidateVtxLayoutHash() noexcept {
@@ -372,6 +375,23 @@ GXTlutObj* CreateHostTlutObj(uint32_t addr);
 void MarkHostTlutObjConstructed(uint32_t addr);
 GXTlutObj* GetHostTlutObj(uint32_t addr);
 void MarkTlutObjsDirtyForRange(uint32_t addr, uint32_t size);
+// Ported from SB3Utage commit 3eafc00: direct-mapped GXLoadTexObj fast path + DC-flush page filter.
+struct TexObjFastEntry {
+    std::atomic<uint32_t> objAddr{0};
+    uint64_t guestBytes[4] = {};
+    GXTexObj* hostObj = nullptr;
+    BoundTexInfo bound{};
+};
+bool TexObjFastEnabled() noexcept;
+const TexObjFastEntry* FindTexObjFast(uint32_t objAddr) noexcept;
+void RememberTexObjFast(uint32_t objAddr, const uint64_t (&guestBytes)[4], GXTexObj* hostObj,
+                        const BoundTexInfo& bound) noexcept;
+void ForgetTexObjFast(uint32_t objAddr) noexcept;
+void StoreLoadedTexObjMeta(uint32_t addr, const TexObjMeta& meta, uint32_t dataSize);
+void RememberLoadedTexObj(uint32_t addr, GXTexObj* hostObj, const BoundTexInfo& bound);
+bool DcFilterEnabled() noexcept;
+void WatchGxDmaRange(uint32_t addr, uint32_t size) noexcept;
+bool GxDmaRangeWatched(uint32_t addr, uint32_t size) noexcept;
 // One-stop invalidation for DMA-class host-side writes into guest RAM (DVD
 // reads, DCZeroRange, LC stores): texobjs + TLUTs + EFB copies + display
 // lists. extern "C" so HLE modules outside the GX layer can declare it without
@@ -403,6 +423,32 @@ static inline int GetCompSizeBytes(GXCompType type) {
 // its display-list and FIFO counterparts share.
 
 extern HleGxState g_hleGxState;
+// Ported from SB3Utage commits 4bc6920, 3eafc00, 6835da5: per-frame GX HLE counters.
+struct GxHleCounters {
+    uint64_t dlCalls = 0;
+    uint64_t dlCacheHits = 0;
+    uint64_t dlRegisterOnlyHits = 0;
+    uint64_t dlRegisterOnlyWalks = 0;
+    uint64_t dlRegisterOnlyUncacheable = 0;
+    uint64_t vtxDescApplied = 0;
+    uint64_t vtxDescSkipped = 0;
+    uint64_t vtxFmtApplied = 0;
+    uint64_t vtxFmtSkipped = 0;
+    uint64_t vtxRawPublishes = 0;
+    uint64_t arrayPacks = 0;
+    uint64_t arrayPackWaits = 0;
+    uint64_t xfArrayCopies = 0;
+    uint64_t loadTexObj = 0;
+    uint64_t loadTexObjFast = 0;
+    uint64_t loadTexObjHost = 0;
+    uint64_t fifoWrites = 0;
+    uint64_t dmaNotifies = 0;
+    uint64_t dmaNotifiesFiltered = 0;
+};
+#if defined(__ELF__)
+__attribute__((visibility("hidden")))
+#endif
+extern GxHleCounters g_gxHleCounters;
 // Set once the guest (or a default-injection site) has published an alpha
 // compare to aurora; the only consumer is GxStream::EnsureDefaultGxAlphaCompare.
 extern bool g_alphaCompareValid;

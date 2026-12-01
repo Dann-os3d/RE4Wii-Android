@@ -361,6 +361,8 @@ void TranslatedFunctionRegistry::Finalize() {
             auto& addressEntries = AddressEntries();
             addressEntries.clear();
             addressEntries.rehash(0);
+            // Ported from SB3Utage commit dd306c4: build indirect-dispatch fast paths before publication.
+            InitializeIndirectDispatchFastPaths(GeneratedIndirectDispatchTable());
             RegistryFrozen().store(true, std::memory_order_release);
             lookupPublished_.store(true, std::memory_order_release);
         }

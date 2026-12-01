@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_flat_memory.h"
+#include "isa/ppc_isa_config.h"
 #include "memory.h"
 #include "recomp_mod_loader.h"
 
@@ -131,6 +132,25 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcDoubleToSingleBits(double value) {
     // undefined; this is the behavior measured on Gekko/Broadway hardware.
     return static_cast<uint32_t>(
         ((bits >> 32) & 0xC0000000ULL) | ((bits >> 29) & 0x3FFFFFFFULL));
+}
+
+// What stfs stores (ported from SB3Utage 7f07f2b). An FPR value that is exactly a float - what
+// lfs and every single-precision op leave there, so nearly every stfs - narrows to that float's
+// bits, matching ConvertPpcDoubleToSingleBits; NaNs and double denormals under NI fall back.
+MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcStfsBits(double value) {
+#if MKW_FP_SINGLE_FAST
+    const float single = static_cast<float>(value);
+    const double widened = single;
+    uint64_t valueBits = 0, widenedBits = 0;
+    std::memcpy(&valueBits, &value, sizeof(valueBits));
+    std::memcpy(&widenedBits, &widened, sizeof(widenedBits));
+    if (widenedBits == valueBits && single == single) [[likely]] {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &single, sizeof(bits));
+        return bits;
+    }
+#endif
+    return ConvertPpcDoubleToSingleBits(value);
 }
 
 MKW_MEMORY_FORCE_INLINE float PpcSingleBitsToFloat(uint32_t bits) {
@@ -515,7 +535,7 @@ MKW_MEMORY_FORCE_INLINE void WriteResolved32(uint8_t* r, uint32_t o, uint32_t a,
 // Live via isa/ppc_isa_quantized.h, as ReadResolved64 above.
 MKW_MEMORY_FORCE_INLINE void WriteResolved64(uint8_t* r, uint32_t o, uint32_t a, uint64_t v) { WriteResolved(r, o, a, v, WriteResolvedFallback<uint64_t>); }
 MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32(uint8_t* r, uint32_t o, uint32_t a, double v) {
-    const uint32_t bits = ConvertPpcDoubleToSingleBits(v);
+    const uint32_t bits = ConvertPpcStfsBits(v);
     if (WriteResolvedScalar(r, o, bits)) return;
     [[unlikely]] WriteResolvedFallbackFloat32(a, v);
 }
@@ -599,7 +619,7 @@ MKW_MEMORY_FORCE_INLINE void FlatWrite32(uint32_t address, uint32_t value) {
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32(uint32_t address, double value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
-    const uint32_t bits = ConvertPpcDoubleToSingleBits(value);
+    const uint32_t bits = ConvertPpcStfsBits(value);
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
     FlatStore<uint32_t>(address, bits);
 }
@@ -631,7 +651,7 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRam32(uint32_t address, uint32_t value) {
 
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32(uint32_t address, double value) {
-    FlatStore<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
+    FlatStore<uint32_t>(address, ConvertPpcStfsBits(value));
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value) {

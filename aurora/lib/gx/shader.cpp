@@ -458,9 +458,57 @@ static bool tev_alpha_arg_is_normalized(GXTevAlphaArg arg,
   }
 }
 
+// Fast TEV (webgpu::g_fastTev, on by default; ported from SB3Utage 4c2a622/acbb071): an ADD/SUB
+// stage in float math, (D + bias +/- mix(A, B, C)) * scale, instead of tev_regular_*'s 8-bit
+// integer emulation (~130 scalar insns -> ~10). Overflow elision on A/B/C is already handled by
+// elideTevOverflow in build_shader. Compare ops keep the exact path. AURORA_GX_FAST_TEV=0 turns it off.
+static std::string tev_fast_regular_op(GXTevOp op, GXTevBias bias, GXTevScale scale, std::string_view a,
+                                       std::string_view b, std::string_view c, std::string_view d, bool vec) {
+  std::string_view biasValue;
+  switch (bias) {
+    DEFAULT_FATAL("invalid tev bias {}", underlying(bias));
+  case GX_TB_ZERO:
+    break;
+  case GX_TB_ADDHALF:
+    biasValue = "(128.0 / 255.0)"sv;
+    break;
+  case GX_TB_SUBHALF:
+    biasValue = "(-128.0 / 255.0)"sv;
+    break;
+  }
+  std::string_view scaleValue;
+  switch (scale) {
+    DEFAULT_FATAL("invalid tev scale {}", underlying(scale));
+  case GX_CS_SCALE_1:
+    break;
+  case GX_CS_SCALE_2:
+    scaleValue = "2.0"sv;
+    break;
+  case GX_CS_SCALE_4:
+    scaleValue = "4.0"sv;
+    break;
+  case GX_CS_DIVIDE_2:
+    scaleValue = "0.5"sv;
+    break;
+  }
+  const auto typed = [vec](std::string_view value) {
+    return vec ? fmt::format("vec3f{}", value.front() == '(' ? std::string(value) : fmt::format("({})", value))
+               : std::string(value);
+  };
+  std::string expr = fmt::format("({}){}{} {} mix({}, {}, {})", d, biasValue.empty() ? "" : " + ",
+                                 biasValue.empty() ? std::string() : typed(biasValue),
+                                 op == GX_TEV_SUB ? "-" : "+", a, b, c);
+  if (!scaleValue.empty()) {
+    expr = fmt::format("({}) * {}", expr, typed(scaleValue));
+  }
+  return expr;
+}
+
 static std::string tev_color_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bool clamp,
                                 std::string_view a, std::string_view b, std::string_view c, std::string_view d) {
-  std::string expr = tev_op(op, bias, scale, a, b, c, d, "vec3(0)"sv, "vec3f"sv);
+  std::string expr = (webgpu::g_fastTev && (op == GX_TEV_ADD || op == GX_TEV_SUB))
+                         ? tev_fast_regular_op(op, bias, scale, a, b, c, d, true)
+                         : tev_op(op, bias, scale, a, b, c, d, "vec3(0)"sv, "vec3f"sv);
   return clamp ? fmt::format("clamp({}, vec3f(0.0), vec3f(1.0))", expr)
                : fmt::format("clamp({}, vec3f(-1024.0 / 255.0), vec3f(1023.0 / 255.0))", expr);
 }
@@ -483,7 +531,9 @@ static std::string tev_alpha_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bo
                                 std::string_view a, std::string_view b, std::string_view c, std::string_view d,
                                 std::string_view colorA, std::string_view colorB) {
   std::string expr;
-  if (alpha_compare_uses_color_inputs(op)) {
+  if (webgpu::g_fastTev && (op == GX_TEV_ADD || op == GX_TEV_SUB)) {
+    expr = tev_fast_regular_op(op, bias, scale, a, b, c, d, false);
+  } else if (alpha_compare_uses_color_inputs(op)) {
     // GX alpha compares R8/GR16/BGR24 using the color combiner's A/B inputs, while C and D remain the scalar alpha-combiner inputs.
     expr = tev_op(op, bias, scale, colorA, colorB, c, d, "0.0"sv, "f32"sv);
   } else {

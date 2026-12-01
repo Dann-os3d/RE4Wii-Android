@@ -1648,6 +1648,23 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
             }
         }
 #endif
+#if MKW_FP_SINGLE_FAST && defined(__aarch64__)
+        // On arm64 the single-precision fast paths take guest FPSCR[NI] from FPCR.FZ alone, with
+        // AH clear (SB3Utage a76f149). Verify once a frame on the game thread and restore if drifted.
+        {
+            const uint32_t fpcr = MkwGetHostFpControl();
+            if (((fpcr & kMkwFpControlFlushToZeroBits) != 0) != g_mkwHostNiActive ||
+                (fpcr & kMkwFpControlGuestClearBits) != 0) [[unlikely]] {
+                static bool s_fpcrLogged = false;
+                if (!s_fpcrLogged) {
+                    s_fpcrLogged = true;
+                    RT_LOGF(RT_TAG_RUNTIME, "fp: FPCR %08x on the game thread disagreed with guest NI %s; set again\n",
+                            fpcr, g_mkwHostNiActive ? "on" : "off");
+                }
+                MkwApplyHostNiMode(g_mkwHostNiActive ? 0x4u : 0u);
+            }
+        }
+#endif
         // Stamp the sealed frame's presentation schedule so Aurora paces interpolated slots against
         // this same VI timeline. Anchor to the NEXT retrace boundary, not the period just produced,
         // since slots anchored to the current period would already be expired by seal time. Encoding

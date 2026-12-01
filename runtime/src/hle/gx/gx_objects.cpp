@@ -101,6 +101,8 @@ struct TexObjIntervalEntry {
 std::vector<TexObjIntervalEntry> g_texObjIntervals;
 std::vector<TexObjSlot*> g_texObjIntervalsPending;
 bool g_texObjIntervalsRebuildAll = true;
+// Ported from SB3Utage commit 3eafc00: true while an interval update is pending or rebuild is due.
+std::atomic<bool> g_texObjIntervalsStale{true};
 
 // Upper bound on any entry's byte size. The dirty scan walks left from lower_bound(dirtyStart)
 // and needs this to know when no earlier-starting interval can still reach dirtyStart (intervals
@@ -226,6 +228,7 @@ bool TryBuildTexObjIntervalEntry(TexObjSlot& slot, TexObjIntervalEntry& outEntry
         .objAddr = slot.objAddr,
         .slot = &slot,
     };
+    WatchGxDmaRange(outEntry.dataAddr, texSize);
     return true;
 }
 
@@ -283,6 +286,7 @@ void RebuildTexObjIntervalsLocked() {
     std::sort(g_texObjIntervals.begin(), g_texObjIntervals.end(), TexObjIntervalLess);
     g_texObjIntervalsRebuildAll = false;
     g_texObjIntervalsPending.clear();
+    g_texObjIntervalsStale.store(false, std::memory_order_release);
 }
 
 // Records that the caller is about to mutate the metadata of `slot`. The slot
@@ -295,6 +299,7 @@ void QueueTexObjIntervalUpdate(TexObjSlot& slot) {
     }
     slot.pendingIntervalUpdate = true;
     g_texObjIntervalsPending.push_back(&slot);
+    g_texObjIntervalsStale.store(true, std::memory_order_relaxed);
 }
 
 // Returns true when the sorted index actually had to shift elements, which is
@@ -387,6 +392,7 @@ void EnsureTexObjIntervalsLocked() {
         }
     }
     g_texObjIntervalsPending.clear();
+    g_texObjIntervalsStale.store(false, std::memory_order_release);
 }
 
 static bool TlutObjIndexed(const TlutObjMeta& meta) {
@@ -493,6 +499,7 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
                 outMeta = MergeGuestTexObjMeta(*slot, extracted);
                 return true;
             }
+            ForgetTexObjFast(addr);
             MarkTexObjSyncedLocked(*slot);
             outMeta = *slot;
             return true;
@@ -503,6 +510,7 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
         TexObjMeta extracted = ExtractTexObjMetaFromGuest(addr);
         const bool extractedUsable = IsUsableTexObjMeta(extracted);
         if (extractedUsable) {
+            ForgetTexObjFast(addr);
             QueueTexObjIntervalUpdate(*slot);
             static_cast<TexObjMeta&>(*slot) = extracted;
             MarkTexObjSyncedLocked(*slot);
@@ -527,9 +535,34 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
 TexObjMeta& GetTexObjMeta(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
     slot.validatedForLoad = false;
+    ForgetTexObjFast(addr);
     QueueTexObjIntervalUpdate(slot);
     MarkTexObjSyncedLocked(slot);
     return slot;
+}
+
+// Ported from SB3Utage commit 3eafc00: avoids queuing a no-op interval update when the loaded
+// texture's indexed range is unchanged, keeping the DC-flush page filter usable.
+void StoreLoadedTexObjMeta(uint32_t addr, const TexObjMeta& meta, uint32_t dataSize) {
+    TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
+    slot.validatedForLoad = false;
+    ForgetTexObjFast(addr);
+    const bool indexedAlready = TexObjFastEnabled() && IsUsableTexObjMeta(meta) && slot.inIntervalIndex &&
+                                slot.indexedDataAddr == CanonicalizeGxMainRamAddress(meta.dataAddr) &&
+                                slot.indexedSize == dataSize;
+    if (!indexedAlready) {
+        QueueTexObjIntervalUpdate(slot);
+    }
+    MarkTexObjSyncedLocked(slot);
+    static_cast<TexObjMeta&>(slot) = meta;
+}
+
+void RememberLoadedTexObj(uint32_t addr, GXTexObj* hostObj, const BoundTexInfo& bound) {
+    const TexObjSlot* slot = FindTexObjSlot(addr);
+    if (slot != nullptr && slot->hasGuestShadow && !slot->needsUpload && slot->host && slot->host->constructed &&
+        slot->host->PublicPtr() == hostObj) {
+        RememberTexObjFast(addr, slot->guestShadow, hostObj, bound);
+    }
 }
 
 TexObjSlot* TryGetValidatedTexObjSlotForFastLoad(uint32_t addr) noexcept {
@@ -570,6 +603,7 @@ TlutObjMeta& SetTlutObjMeta(uint32_t addr, uint32_t dataAddr, uint32_t format, u
     meta.entries = entries;
     meta.dirty = false;
     if (!same && TlutObjIndexed(meta)) {
+        WatchGxDmaRange(canonical, static_cast<uint32_t>(entries) * 2u);
         g_tlutObjsByData.emplace(canonical, addr);
         g_tlutObjMaxBytes = std::max(g_tlutObjMaxBytes, static_cast<uint32_t>(entries) * 2u);
     }
@@ -612,6 +646,7 @@ GXTexObj* GetHostTexObj(uint32_t addr) {
 GXTexObj* CreateHostTexObj(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
     slot.validatedForLoad = false;
+    ForgetTexObjFast(addr);
     // GXInitTexObj/GXInitTexObjCI land here and rewrite the entire guest struct,
     // resetting the LOD/filter words the HLE does not mirror into this cache.
     // The shadow captured before that rewrite mismatches afterwards, so the
@@ -628,6 +663,7 @@ GXTexObj* CreateHostTexObj(uint32_t addr) {
 
 void MarkHostTexObjConstructed(uint32_t addr) {
     TexObjSlot* slot = FindTexObjSlot(addr);
+    ForgetTexObjFast(addr);
     if (slot != nullptr && slot->host) {
         slot->host->constructed = true;
     }
@@ -682,6 +718,7 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size, bool invalidateEfbCo
         }
         it->slot->needsUpload = true;
         it->slot->validatedForLoad = false;
+        ForgetTexObjFast(it->slot->objAddr);
     }
 
     for (auto it = lower; it != g_texObjIntervals.end(); ++it) {
@@ -691,6 +728,7 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size, bool invalidateEfbCo
         }
         it->slot->needsUpload = true;
         it->slot->validatedForLoad = false;
+        ForgetTexObjFast(it->slot->objAddr);
     }
 }
 
@@ -705,8 +743,16 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     if (size == 0) {
         return;
     }
-    MarkTexObjsDirtyForRange(addr, size, true);
-    MarkTlutObjsDirtyForRange(addr, size);
+    ++g_gxHleCounters.dmaNotifies;
+    // Ported from SB3Utage commit 3eafc00: skip texobj/TLUT/EFB-copy searches when no page in
+    // [addr, addr+size) holds any of them (and no texobj interval update is pending).
+    if (DcFilterEnabled() && !g_texObjIntervalsStale.load(std::memory_order_acquire) &&
+        !GxDmaRangeWatched(addr, size)) {
+        ++g_gxHleCounters.dmaNotifiesFiltered;
+    } else {
+        MarkTexObjsDirtyForRange(addr, size, true);
+        MarkTlutObjsDirtyForRange(addr, size);
+    }
     GxNotifyDisplayListMemoryWrite(addr, size);
 }
 
@@ -719,12 +765,18 @@ extern "C" void GxNotifyGuestRamCacheInvalidate(uint32_t addr, uint32_t size) {
     if (size == 0) {
         return;
     }
+    ++g_gxHleCounters.dmaNotifies;
     static const bool keepEfbCopy = [] {
         const char* v = std::getenv("RE4_DCINV_KEEP_EFB_COPY");
         return v == nullptr || v[0] != '0';
     }();
-    MarkTexObjsDirtyForRange(addr, size, !keepEfbCopy);
-    MarkTlutObjsDirtyForRange(addr, size);
+    if (DcFilterEnabled() && !g_texObjIntervalsStale.load(std::memory_order_acquire) &&
+        !GxDmaRangeWatched(addr, size)) {
+        ++g_gxHleCounters.dmaNotifiesFiltered;
+    } else {
+        MarkTexObjsDirtyForRange(addr, size, !keepEfbCopy);
+        MarkTlutObjsDirtyForRange(addr, size);
+    }
     GxNotifyDisplayListMemoryWrite(addr, size);
 }
 

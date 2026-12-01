@@ -53,6 +53,8 @@ endif()
 
 option(MKW_BUILD_PRODUCTS "Build translated WiiCompiled product targets" ON)
 option(MKW_BUILD_PSQ_TESTS "Build focused PSQ ISA tests" OFF)
+option(MKW_BUILD_FP_TESTS "Build the single-precision fast path test" OFF)
+option(MKW_FP_SINGLE_FAST "Enable single-precision FP fast paths (SB3Utage f297f34..669492d)" ON)
 # Android arm64 optimization flags (Items 3 & 7): hidden visibility, -fomit-frame-pointer,
 # -fno-semantic-interposition, -fno-stack-protector across runtime, aurora, and translated code.
 option(MKW_ANDROID_PERF_FLAGS "Enable Android arm64 perf compiler flags (hidden visibility, omit-frame-pointer, no-semantic-interposition, no-stack-protector)" ON)
@@ -64,6 +66,9 @@ option(MKW_ANDROID_PERF_FLAGS "Enable Android arm64 perf compiler flags (hidden 
 # libraries and the products in cmake/PublicProducts.cmake) inherits them while
 # aurora and its third-party tree stay unaffected.
 set(MKW_PROJECT_COMPILE_DEFINITIONS NOMINMAX)
+if(NOT MKW_FP_SINGLE_FAST OR "$ENV{RE4_FP_SINGLE_FAST}" STREQUAL "0")
+    list(APPEND MKW_PROJECT_COMPILE_DEFINITIONS MKW_FP_SINGLE_FAST=0)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 
@@ -404,6 +409,21 @@ if(MKW_BUILD_PSQ_TESTS)
     add_test(NAME mkw_psq_reserved_tests COMMAND "${CMAKE_COMMAND}"
         "-DPSQ_TEST_EXECUTABLE=$<TARGET_FILE:mkw_psq_helpers_tests>"
         -P "${CMAKE_CURRENT_LIST_DIR}/tests/psq_reserved_tests.cmake")
+endif()
+
+# The single-precision fast paths (MKW_FP_SINGLE_FAST) against the double-precision helpers, bit
+# for bit, NI off and on (ported from SB3Utage 68f566a).
+if(MKW_BUILD_FP_TESTS)
+    add_executable(mkw_fp_single_tests "${CMAKE_CURRENT_LIST_DIR}/tests/fp_single_tests.cpp")
+    target_include_directories(mkw_fp_single_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
+    target_compile_features(mkw_fp_single_tests PRIVATE cxx_std_17)
+    target_compile_options(mkw_fp_single_tests PRIVATE
+        -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} -fno-slp-vectorize)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+        target_compile_options(mkw_fp_single_tests PRIVATE -march=x86-64-v3)
+    endif()
+    set_target_properties(mkw_fp_single_tests PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME mkw_fp_single_tests COMMAND mkw_fp_single_tests 10)
 endif()
 
 add_executable(mkw_platform_paths_tests "${CMAKE_CURRENT_LIST_DIR}/tests/platform_paths_tests.cpp")

@@ -80,6 +80,10 @@ enum ShaderDebug : uint32_t {
   ShaderDebugDumpSource = 1u << 2,
 };
 extern uint32_t g_shaderDebug;
+// GX TEV stages in float math instead of 8-bit integer emulation (ported from SB3Utage 4c2a622/acbb071).
+extern bool g_fastTev;
+// Tier 0 Vulkan (VkRenderPass + fences: Adreno 5xx, PowerVR Rogue on Vulkan 1.1), false elsewhere.
+bool vulkan_tier0() noexcept;
 // The adapter's device name, for AuroraInfo.gpuName.
 const char* adapter_name() noexcept;
 
