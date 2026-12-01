@@ -59,7 +59,7 @@ final class F10Options {
         add("brightness", AppSettings::brightness, (s, v) -> s.setBrightness(asInt(v)));
 
         // Mods
-        add("remake_features", AppSettings::remakeFeatures, (s, v) -> s.setRemakeFeatures(Math.max(0, Math.min(1, asInt(v)))));
+        add("remake_features", AppSettings::remakeFeatures, (s, v) -> s.setRemakeFeatures(asInt(v)));
         add("quick_slots", s -> s.quickSlotsOn() ? 1 : 0, (s, v) -> s.setQuickSlotsOn(asBool(v)));
 
         // Speedrun
@@ -102,6 +102,7 @@ final class F10Options {
         add("auto_run", s -> s.autoRun() ? 1 : 0, (s, v) -> s.setAutoRun(asBool(v)));
         add("toggle_aim", s -> s.toggleAim() ? 1 : 0, (s, v) -> s.setToggleAim(asBool(v)));
         add("toggle_run", s -> s.toggleRun() ? 1 : 0, (s, v) -> s.setToggleRun(asBool(v)));
+        add("tap_qte", s -> s.tapQte() ? 1 : 0, (s, v) -> s.setTapQte(asBool(v)));
         add("macro_buttons", s -> s.macroButtons() ? 1 : 0, (s, v) -> s.setMacroButtons(asBool(v)));
         add("game_vibration", AppSettings::gameVibration, (s, v) -> s.setGameVibration(asInt(v)));
         add("stick_dead_zone", AppSettings::stickDeadZone, (s, v) -> s.setStickDeadZone(asInt(v)));

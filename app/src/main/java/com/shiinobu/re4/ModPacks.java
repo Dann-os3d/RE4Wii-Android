@@ -274,6 +274,44 @@ final class ModPacks {
         }, "mod-pack-count").start();
     }
 
+    private static final String[] REMAKE_FILES = {
+            "melee/move.dat", "melee/finish.dat", "melee/melee.dat", "melee/react.dat", "sound/quickslot.wav"
+    };
+
+    /** True if any enabled mod pack provides at least one RE4 Remake feature file. */
+    static boolean hasRemakeFiles(List<Pack> packs, File root) {
+        if (packs == null || root == null) return false;
+        for (Pack p : packs) {
+            if (!p.on || p.offSuffix) continue;
+            final File dir = new File(root, p.name);
+            if (!dir.isDirectory()) continue;
+            final File filesDir = new File(dir, "files");
+            final File base = filesDir.isDirectory() ? filesDir : dir;
+            for (String rel : REMAKE_FILES) {
+                if (existsIgnoreCase(base, rel)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean existsIgnoreCase(File root, String rel) {
+        File cur = root;
+        for (String seg : rel.split("/")) {
+            final File[] children = cur.listFiles();
+            if (children == null) return false;
+            File next = null;
+            for (File c : children) {
+                if (c.getName().equalsIgnoreCase(seg)) {
+                    next = c;
+                    break;
+                }
+            }
+            if (next == null) return false;
+            cur = next;
+        }
+        return cur.isFile();
+    }
+
     private static boolean hasRiivolutionXml(File packDir) {
         final File riivo = new File(packDir, "riivolution");
         final File[] xmls = riivo.isDirectory() ? riivo.listFiles() : null;

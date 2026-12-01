@@ -505,6 +505,13 @@ uint32_t AutoQteButtons(uint64_t nowNs, bool& active) {
 }
 
 uint32_t QtePromptButtons() {
+#if !defined(__ANDROID__)
+    // Windows tests: RE4_TEST_QTE_PROMPT=<disp> simulates an active QTE prompt (0/unset = off).
+    if (const char* e = std::getenv("RE4_TEST_QTE_PROMPT"); e != nullptr && e[0] != '\0') {
+        const uint8_t d = static_cast<uint8_t>(std::strtoul(e, nullptr, 0));
+        if (d != 0 && !GameTweaks::MenuScreen()) return QteButtonsFor(d);
+    }
+#endif
     uint32_t word = 0, pG = 0, rno = 0;
     if (!Memory::TryRead32(kActBtnDispWord, word) || !Memory::TryRead32(kPGAddress, pG) || !GuestPointer(pG) ||
         !Memory::TryRead32(pG + 0x20u, rno) || (rno >> 24) != 3u || GameTweaks::MenuScreen()) {
@@ -884,6 +891,10 @@ void PlayAsKitRoom(CpuContext* ctx) {
     }
     if (moved != 0) RT_LOGF(RT_TAG_OS, "cheats: play as: %d items of the old per-character cases back in Leon's\n", moved);
     if (Memory::Read8(kItemMgr + 0x13u) == 1) return;  // Ashley's part: no switch
+    static const bool s_kitOnce = [] {
+        const char* e = std::getenv("RE4_PLAYAS_KIT_ONCE");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
     static int s_lastWho = -1;
     const int who = StandInPlaying();
     if (who != 4) StripBow(ctx);
@@ -894,12 +905,36 @@ void PlayAsKitRoom(CpuContext* ctx) {
         if (g_kitWho != 0) {
             for (uint32_t i = 0; i < kKitSize; ++i) {
                 const uint16_t id = kPlayAsKit[who - 2][i].weapon;
-                if (id != 0xFFFF && !HasItem(id)) g_kitLeft |= 1u << i;  // already held: left alone
+                if (id != 0xFFFF && (s_kitOnce || !HasItem(id))) g_kitLeft |= 1u << i;
             }
         }
     }
     if (g_kitWho < 2 || g_kitWho != who || g_kitLeft == 0) return;
     if (CaseSize() + HasItem(0x7C) == 0) return;  // no case yet
+    if (s_kitOnce) {
+        static bool s_onceLogged = false;
+        if (!s_onceLogged) {
+            s_onceLogged = true;
+            RT_LOGF(RT_TAG_OS, "cheats: play as kit once: active (character %d)\n", who);
+        }
+        for (uint32_t i = 0; i < kKitSize; ++i) {
+            if ((g_kitLeft & (1u << i)) == 0) continue;
+            const PlayAsWeapon& w = kPlayAsKit[who - 2][i];
+            if (HasItem(w.weapon)) {
+                RT_LOGF(RT_TAG_OS, "cheats: play as: character %d's weapon %X already in the case\n", who, w.weapon);
+                continue;
+            }
+            if (!PutInCase(ctx, w.weapon, 1)) {
+                RT_LOGF(RT_TAG_OS, "cheats: play as: character %d's weapon %X no room (skipped)\n", who, w.weapon);
+                continue;
+            }
+            const bool ammo = w.ammo == 0xFFFF || PutInCase(ctx, w.ammo, w.ammoNum);
+            RT_LOGF(RT_TAG_OS, "cheats: play as: character %d's weapon %X added (ammo %s)\n", who, w.weapon,
+                    w.ammo == 0xFFFF ? "none" : (ammo ? "added" : "no room (skipped)"));
+        }
+        g_kitLeft = 0;  // checked once right after the switch; no retries in later rooms
+        return;
+    }
     for (uint32_t i = 0; i < kKitSize; ++i) {
         if ((g_kitLeft & (1u << i)) == 0) continue;
         const PlayAsWeapon& w = kPlayAsKit[who - 2][i];

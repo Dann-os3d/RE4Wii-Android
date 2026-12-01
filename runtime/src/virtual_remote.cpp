@@ -213,6 +213,7 @@ bool AltControlsOn() {
 }
 std::atomic<uint64_t> g_tapQteNs{0};
 std::atomic<uint32_t> g_tapCount{0};
+std::atomic<bool> g_easyQte{true};  // Settings > Controls > Easy QTE (pref tap_qte, default on)
 std::atomic<uint64_t> g_knifeNs{0};
 std::atomic<int> g_knifeDir{0};
 constexpr uint64_t kTapPressNs = 60'000'000;
@@ -926,12 +927,17 @@ void ReleaseMouseLocked() {
 // never captured (1.1 report, Xiaomi 23127PN0CG: the pointer arrow moved, clicks did nothing).
 // Touches SDL turns into mouse events (SDL_TOUCH_MOUSEID) do not count.
 std::atomic<bool> g_mouseSeen{false};
+// Button presses of a real mouse (touch-made ones left out), for Easy QTE.
+std::atomic<uint32_t> g_mouseClicks{0};
 
 bool MouseEventWatch(void*, SDL_Event* e) {
     SDL_MouseID which = 0;
     switch (e->type) {
     case SDL_EVENT_MOUSE_MOTION: which = e->motion.which; break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        which = e->button.which;
+        if (which != SDL_TOUCH_MOUSEID) g_mouseClicks.fetch_add(1, std::memory_order_relaxed);
+        break;
     case SDL_EVENT_MOUSE_BUTTON_UP: which = e->button.which; break;
     case SDL_EVENT_MOUSE_WHEEL: {
         which = e->wheel.which;
@@ -1193,10 +1199,44 @@ void ApplyWheelZoomLocked(Intent& intent) {
 
 } // namespace
 
+bool ScopeTouchZoomEnabled() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("RE4_SCOPE_TOUCH_ZOOM");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return s_on;
+}
+
+bool LStickStartEnabled() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("RE4_LSTICK_START");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return s_on;
+}
+
+bool EasyQtePadsEnabled() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("RE4_EASY_QTE_PADS");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return s_on;
+}
+
 uint32_t AimLatched() {
     const uint32_t latched = g_aimLatched.load(std::memory_order_relaxed);
+    const bool scopeTouch = ScopeTouchZoomEnabled();
+    const bool zoom = scopeTouch && (GameTweaks::LookThroughView() || GameTweaks::BinocularView());
+    if (zoom) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+            RT_LOGF(RT_TAG_RUNTIME, "scope touch zoom: active (lookThrough=%d bino=%d)\n",
+                    GameTweaks::LookThroughView() ? 1 : 0, GameTweaks::BinocularView() ? 1 : 0);
+        }
+    }
     return ((latched & kClL) ? 1u : 0u) | ((latched & kClR) ? 2u : 0u) |
-           (g_runLatched.load(std::memory_order_relaxed) ? 4u : 0u);
+           (g_runLatched.load(std::memory_order_relaxed) ? 4u : 0u) |
+           (zoom ? 8u : 0u) | (!scopeTouch ? 16u : 0u);
 }
 
 void SetPadOptions(bool alternate, bool swapFace, int deadZonePercent, int rangePercent) {
@@ -1318,6 +1358,10 @@ void ReleaseMouse() {
 void TapQte() {
     g_tapCount.fetch_add(1, std::memory_order_relaxed);
     g_tapQteNs.store(SDL_GetTicksNS(), std::memory_order_relaxed);
+}
+
+void SetEasyQte(bool on) {
+    g_easyQte.store(on, std::memory_order_relaxed);
 }
 
 void KnifeSwipe(int dir) {
@@ -1470,10 +1514,15 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
             RT_LOGF(RT_TAG_RUNTIME, "+ pressed by %s%s\n", name, keys.c_str());
         }
     };
-    if (chan == 0 && pad) plusFrom(1, "a gamepad", intent);  // port 1's own pad
+    uint32_t easyQteSourceCl = 0;
+    if (chan == 0 && pad) {
+        plusFrom(1, "a gamepad", intent);  // port 1's own pad
+        easyQteSourceCl |= intent.cl;
+    }
     if (chan == 0 && !g_keyboardOnAPort) {
         const Intent keyboard = KeyboardIntent();
         plusFrom(0, "keyboard:", keyboard);
+        easyQteSourceCl |= keyboard.cl;
         merge(keyboard);
     }
     if (chan == 0) {
@@ -1484,6 +1533,7 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
             if (g_pads[other].err == PAD_ERR_NONE) {
                 const Intent pad = PadIntent(other, g_pads[other]);
                 plusFrom(1, "a gamepad", pad);
+                easyQteSourceCl |= pad.cl;
                 merge(pad);
             }
         }
@@ -1491,7 +1541,9 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         const Intent touch = TouchIntent();
         plusFrom(2, "the touch controls", touch);
         merge(touch);
-        merge(AutomationIntent());
+        const Intent autoIn = AutomationIntent();
+        easyQteSourceCl |= autoIn.cl;
+        merge(autoIn);
         if (Macro::On()) {
             static bool s_macroWasActive = false;
             const bool allowPlay = GameTweaks::FreePlay() && !GameTweaks::MenuScreen() &&
@@ -1530,6 +1582,7 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         }
         const Intent mouse = MouseButtonsLocked();
         plusFrom(3, "the mouse", mouse);
+        easyQteSourceCl |= mouse.cl;
         merge(mouse);
         s_plusFrom = plusNow;
         ApplyAimLatch(intent);
@@ -1561,11 +1614,49 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         }
         ApplyMouseMotionLocked(intent);
         ApplyWheelZoomLocked(intent);
-        ApplyTouchGesturesLocked(intent, SDL_GetTicksNS());
-        ApplyReloadKeyLocked(intent, SDL_GetTicksNS());
-        if (GameTweaks::SkipBootPressesA()) intent.cl |= kClA;
+        const uint64_t nowNs = SDL_GetTicksNS();
         bool qteActive = false;
-        const uint32_t qte = Cheats::AutoQteButtons(SDL_GetTicksNS(), qteActive);
+        const uint32_t qte = Cheats::AutoQteButtons(nowNs, qteActive);
+        // Easy QTE on gamepad, keyboard, and mouse: any new press (edge, not hold) of a face/shoulder/
+        // trigger button, bound key, or mouse button answers the active prompt via TapQte(). Excluded:
+        // Start/+, -, Home, F10/Esc, sticks, touch, macros, and Auto QTE (which wins when on).
+        {
+            constexpr uint32_t kEasyQteMask = kClA | kClB | kClX | kClY | kClL | kClR | kClZL | kClZR;
+            static uint32_t s_prevEasyCl = 0;
+            static uint32_t s_prevMouseClicks = 0;
+            const uint32_t curEasyCl = easyQteSourceCl & kEasyQteMask;
+            // Mouse: counted presses from the event watch, never SDL_GetMouseState: on Android SDL turns
+            // every touch into a mouse button too, and a second TapQte per tap broke the gacha flick.
+            (void)MousePresent();  // installs the event watch
+            const uint32_t clicks = g_mouseClicks.load(std::memory_order_relaxed);
+            const uint32_t newEasyMouse =
+                (clicks != s_prevMouseClicks && !InputBindings::InputBlocked()) ? clicks - s_prevMouseClicks : 0u;
+            s_prevMouseClicks = clicks;
+            const uint32_t newEasyCl = curEasyCl & ~s_prevEasyCl;
+            s_prevEasyCl = curEasyCl;
+            if (!qteActive && EasyQtePadsEnabled() && g_easyQte.load(std::memory_order_relaxed)) {
+                if (const uint32_t prompt = Cheats::QtePromptButtons(); prompt != 0) {
+                    // Drop held pad/kb/mouse face/shoulder buttons while Easy QTE drives the prompt so
+                    // a held button never bridges the 60 ms TapQte pulse release (same fix as f391350).
+                    const uint32_t drop = curEasyCl & ~(touch.cl & kEasyQteMask);
+                    intent.cl &= ~drop;
+                    if ((drop & kClL) != 0) intent.triggerL = 0;
+                    if ((drop & kClR) != 0) intent.triggerR = 0;
+                    if (newEasyCl != 0 || newEasyMouse != 0) {
+                        TapQte();
+                        static std::atomic<bool> s_logged{false};
+                        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+                            RT_LOGF(RT_TAG_RUNTIME,
+                                    "easy QTE (pad/kb/mouse): active (btn=0x%04x clicks=%u -> prompt=0x%x)\n",
+                                    newEasyCl, newEasyMouse, prompt);
+                        }
+                    }
+                }
+            }
+        }
+        ApplyTouchGesturesLocked(intent, SDL_GetTicksNS());
+        ApplyReloadKeyLocked(intent, nowNs);
+        if (GameTweaks::SkipBootPressesA()) intent.cl |= kClA;
         if (qteActive) {
             // A prompt Auto QTE answers: its presses alone, the player's face and shoulder buttons (and
             // analog triggers) dropped until it closes. Added to them, a held button bridged the cheat's
@@ -1580,9 +1671,16 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
                 intent.lStick[1] = 0.0f;
             }
         }
-        // Binoculars: D-pad up/down zoom (the right stick's Y), as the touch controls do for the scope
-        // while aiming; the touch camera hides the right stick and a D-pad has no other zoom.
-        if ((intent.cl & (kClUp | kClDown)) != 0 && intent.rStick[1] == 0.0f && GameTweaks::BinocularView()) {
+        // Binoculars: D-pad up/down zoom only under the RE4_SCOPE_TOUCH_ZOOM=0 kill switch.
+        if (zoomView && ScopeTouchZoomEnabled()) {
+            static std::atomic<bool> s_scopeLogged{false};
+            if (!s_scopeLogged.exchange(true, std::memory_order_relaxed)) {
+                RT_LOGF(RT_TAG_RUNTIME, "scope touch zoom: zoom view active (lookThrough=%d bino=%d)\n",
+                        GameTweaks::LookThroughView() ? 1 : 0, GameTweaks::BinocularView() ? 1 : 0);
+            }
+        }
+        if (!ScopeTouchZoomEnabled() && (intent.cl & (kClUp | kClDown)) != 0 && intent.rStick[1] == 0.0f &&
+            GameTweaks::BinocularView()) {
             intent.rStick[1] = (intent.cl & kClUp) != 0 ? 0.6f : -0.6f;
             intent.cl &= ~(kClUp | kClDown);
         }
@@ -1592,6 +1690,31 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         if (!qteActive && intent.lStick[1] > 0.3f && !g_runLatched.load(std::memory_order_relaxed) &&
             GameTweaks::AutoRunActive()) {
             intent.cl ^= kClB;
+        }
+        // Walk-start remap: RE4's PadRead (0x80129D34 / 0x8012A46C) scales clLStick by 72.0f -> int8
+        // and requires x^2 + y^2 > 900.0f (31/72 = 0.4306) before setting directional bits. Remap any
+        // non-zero stick tilt in free-play walking (NOT aiming, scope/binoculars, menus, cutscenes, or
+        // QTE) from (0..1] to [0.45..1] so a small push past the touch/pad dead zone walks right away
+        // while keeping Auto Run (checked above), aim speed, menus, and keyboard (mag == 1) unchanged.
+        if (LStickStartEnabled() && !qteActive && !zoomView && (intent.cl & (kClL | kClR)) == 0 &&
+            GameTweaks::FreePlay() && !GameTweaks::MenuScreen() && !GameTweaks::EventRunning() &&
+            !GameTweaks::PlayerAiming()) {
+            const float mag = std::hypot(intent.lStick[0], intent.lStick[1]);
+            // A pad without a dead zone setting sends its raw axis: keep its drift (below 0.15) out of the
+            // remap, or Leon walks on his own. Touch and a set dead zone start from 0 at their edge.
+            const bool touchLs = touch.lStick[0] != 0.0f || touch.lStick[1] != 0.0f;
+            const float floor = (touchLs || g_deadZone.load(std::memory_order_relaxed) > 0) ? 1e-4f : 0.15f;
+            if (mag > floor && mag < 1.0f) {
+                constexpr float kWalkStart = 0.45f;
+                const float remapped = kWalkStart + (1.0f - kWalkStart) * mag;
+                const float scale = remapped / mag;
+                intent.lStick[0] = std::clamp(intent.lStick[0] * scale, -1.0f, 1.0f);
+                intent.lStick[1] = std::clamp(intent.lStick[1] * scale, -1.0f, 1.0f);
+                static std::atomic<bool> s_logged{false};
+                if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+                    RT_LOGF(RT_TAG_RUNTIME, "lstick walk-start remap: active (%.3f -> %.3f)\n", mag, remapped);
+                }
+            }
         }
     }
     if (InputBindings::InputBlocked()) {

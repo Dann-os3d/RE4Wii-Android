@@ -18,7 +18,7 @@ namespace {
 constexpr size_t kFileCount = static_cast<size_t>(FileKind::Count);
 
 std::atomic<bool> g_on{false};
-std::atomic<int> g_setting{kSettingAuto};
+std::atomic<int> g_setting{kSettingOff};
 std::atomic<bool> g_settingExplicit{false};
 std::atomic<bool> g_quickSlotsSetting{false};
 std::atomic<bool> g_quickSlotsSettingExplicit{false};
@@ -33,6 +33,11 @@ bool EnvRemakeDisabled() {
     return v != nullptr && v[0] == '0';
 }
 
+bool EnvRemakeForced() {
+    const char* v = std::getenv("RE4_REMAKE");
+    return v != nullptr && v[0] == '1';
+}
+
 bool EnvModsDisabled() {
     const char* v = std::getenv("RE4_MODS");
     return v != nullptr && v[0] == '0';
@@ -44,9 +49,10 @@ int EffectiveSetting() {
     }
 #if !defined(__ANDROID__)
     // Desktop: read Config.toml [game] remake_features directly so DVDInit sees it at boot
-    // even before the F10 overlay runs ApplyGameOptions().
-    const int cfg = static_cast<int>(RuntimeConfigFile::GameValue("remake_features", 0.0) + 0.5);
-    return std::clamp(cfg, kSettingAuto, kSettingOff);
+    // even before the F10 overlay runs ApplyGameOptions(). Default is kSettingOff (1).
+    const int cfg = static_cast<int>(
+        RuntimeConfigFile::GameValue("remake_features", static_cast<double>(kSettingOff)) + 0.5);
+    return std::clamp(cfg, kSettingLegacyAuto, kSettingOn);
 #else
     return g_setting.load(std::memory_order_relaxed);
 #endif
@@ -64,8 +70,8 @@ bool QuickSlotsSettingOn() {
 #endif
 }
 
-// Boot decision for the quick slots: env forces, otherwise the pack (gate On) or the setting.
-// Called from Finalize so every boot prints one line (spec: `REMAKE: quick slots on (setting|pack)`).
+// Boot decision for Quick Change: env forces, otherwise the pack (gate On) or the setting.
+// Called from Finalize so every boot prints one line.
 void DecideQuickSlots() {
     const char* env = std::getenv("RE4_QUICK_SLOTS");
     bool on = false;
@@ -82,9 +88,9 @@ void DecideQuickSlots() {
     }
     g_quickSlotsOn.store(on, std::memory_order_release);
     if (on) {
-        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: quick slots on (%s)\n", source);
+        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: quick change on (%s)\n", source);
     } else {
-        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: quick slots off\n");
+        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: quick change off\n");
     }
 }
 } // namespace
@@ -99,7 +105,7 @@ bool QuickSlotsOn() {
 }
 
 void SetSetting(int mode) {
-    g_setting.store(std::clamp(mode, kSettingAuto, kSettingOff), std::memory_order_relaxed);
+    g_setting.store(std::clamp(mode, kSettingLegacyAuto, kSettingOn), std::memory_order_relaxed);
     g_settingExplicit.store(true, std::memory_order_release);
 }
 
@@ -110,7 +116,9 @@ int Setting() {
 bool SwitchAllowed() {
     if (EnvModsDisabled()) return false;
     if (EnvRemakeDisabled()) return false;
-    return EffectiveSetting() == kSettingAuto;
+    if (EnvRemakeForced()) return true;
+    const int s = EffectiveSetting();
+    return s == kSettingOn || s == kSettingLegacyAuto;
 }
 
 void ResetScan() {
@@ -141,12 +149,6 @@ void Finalize(bool modsDisabled) {
         DecideQuickSlots();
         return;
     }
-    if (EffectiveSetting() != kSettingAuto) {
-        ResetScan();
-        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (setting off)\n");
-        DecideQuickSlots();
-        return;
-    }
 
     std::vector<std::string> packs;
     {
@@ -158,9 +160,29 @@ void Finalize(bool modsDisabled) {
             }
         }
     }
+
+    int setting = EnvRemakeForced() ? kSettingOn : EffectiveSetting();
+    if (setting == kSettingLegacyAuto) {
+        const int migrated = packs.empty() ? kSettingOff : kSettingOn;
+        g_setting.store(migrated, std::memory_order_relaxed);
+        g_settingExplicit.store(true, std::memory_order_release);
+        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: migrated remake_features 0 (Auto) -> %d (%s; %s)\n",
+                migrated, migrated == kSettingOn ? "On" : "Off",
+                packs.empty() ? "no enabled pack with Remake files" : "enabled pack has Remake files");
+        setting = migrated;
+    }
+    if (setting != kSettingOn) {
+        ResetScan();
+        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (setting off)\n");
+        DecideQuickSlots();
+        return;
+    }
     if (packs.empty()) {
         g_on.store(false, std::memory_order_release);
-        RT_LOGF(RT_TAG_RUNTIME, "REMAKE: off (no Remake files)\n");
+        RT_LOGF(RT_TAG_RUNTIME,
+                "REMAKE: on requested, but no enabled pack provides Remake files "
+                "(melee/move.dat, melee/finish.dat, melee/melee.dat, melee/react.dat, sound/quickslot.wav) - "
+                "file features stay off\n");
         DecideQuickSlots();
         return;
     }

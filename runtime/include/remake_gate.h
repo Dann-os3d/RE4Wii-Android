@@ -9,12 +9,13 @@ struct CpuContext;
 
 // Single gate and switch for every RE4 Remake mod-pack code feature.
 // Decided once at boot after the Mods folder scan in dvd.cpp, before any game hook runs:
-//   On() == true  iff  switch is Auto (RE4_REMAKE != 0, setting Auto), RE4_MODS != 0, and
+//   On() == true  iff  switch is On (RE4_REMAKE != 0, setting On), RE4_MODS != 0, and
 //                      at least one enabled mod pack provides a Remake file.
 // All Remake hooks check `if (!Remake::On())` first and take the original game path untouched.
 namespace Remake {
-constexpr int kSettingAuto = 0;
-constexpr int kSettingOff = 1;
+constexpr int kSettingLegacyAuto = 0;  // pre-2.0 Auto; migrated once on first start
+constexpr int kSettingOff = 1;         // default
+constexpr int kSettingOn = 2;
 
 enum class FileKind : uint8_t {
     MoveDat = 0,

@@ -615,14 +615,15 @@ final class SettingsMenu {
                 settings.modsEnabled(), files, on -> settings.setModsEnabled(on));
         restart(null);
         choiceRow(Tr.t("RE4 Remake Features"),
-                Tr.t("Code features of the RE4 Remake mod pack: quick slots, its sound, remake movement, melee, "
-                        + "finishers, reactions. Auto = on when an enabled pack has them. "
+                Tr.t("Code features of the RE4 Remake mod pack: Quick Change, its sound, remake movement, melee, "
+                        + "finishers, reactions. Needs an enabled pack with RE4 Remake files. "
                         + "Cutscenes use the original Leon. Changes apply after a restart."),
-                new String[] {Tr.t("Auto"), Tr.t("Off")}, settings.remakeFeatures(), files && settings.modsEnabled(),
-                which -> settings.setRemakeFeatures(which));
-        toggleRow(Tr.t("Quick Slots"),
-                Tr.t("D-pad picks weapons from four quick slots. Always on with the RE4 Remake pack (Auto). "
-                        + "Works without mods too. Changes apply after a restart."),
+                new String[] {Tr.t("Off"), Tr.t("On")}, settings.remakeFeaturesOn() ? 1 : 0, files && settings.modsEnabled(),
+                which -> settings.setRemakeFeaturesOn(which == 1));
+        toggleRow(Tr.t("Quick Change"),
+                Tr.t("D-pad picks weapons from four slots (works with or without mods). "
+                        + "RE4 Remake Features On adds the remake's quick-change sound when a pack has it. "
+                        + "Changes apply after a restart."),
                 settings.quickSlotsOn(), files, on -> settings.setQuickSlotsOn(on));
         note(Tr.t("⚠ Mods that change room or item data can make a save incompatible if turned off later. "
                 + "Back up your saves first."), Ui.WARNING);
@@ -1724,9 +1725,6 @@ final class SettingsMenu {
         toggleRow(Tr.t("Invert Camera Up/Down"),
                 Tr.t("On: dragging or pushing up looks down."),
                 settings.touchInvertCameraY(), true, on -> settings.setTouchInvertCameraY(on));
-        toggleRow(Tr.t("Tap for QTE"), Tr.t("When a button prompt flashes up (dodge, mash, shake off), a tap on "
-                        + "the picture presses its buttons. Tap again and again to mash."),
-                settings.tapQte(), on -> settings.setTapQte(on));
         toggleRow(Tr.t("Knife by Swipe"), Tr.t("A quick swipe on the picture readies the knife and slashes: "
                         + "swipe up to slash high, down to slash low."),
                 settings.knifeSwipe(), on -> settings.setKnifeSwipe(on));
@@ -1816,6 +1814,9 @@ final class SettingsMenu {
         toggleRow(Tr.t("Toggle Run"), Tr.t("On: press B once and Leon keeps running, press it again to walk. "
                         + "Menus, events and B prompts use B as usual. Works with touch, gamepad and keyboard."),
                 settings.toggleRun(), on -> settings.setToggleRun(on));
+        toggleRow(Tr.t("Easy QTE"), Tr.t("When a button prompt flashes up (dodge, mash, shake off), any button, "
+                        + "key, click or tap presses its buttons. Press again and again to mash."),
+                settings.tapQte(), on -> settings.setTapQte(on));
         choiceRow(Tr.t("Game Vibration"),
                 Tr.t("Rumble for shots and hits. Auto vibrates the controller when it supports it (Android 12+), otherwise the phone."),
                 new String[] {Tr.t("Auto"), Tr.t("Phone"), Tr.t("Controller"), Tr.t("Off")},

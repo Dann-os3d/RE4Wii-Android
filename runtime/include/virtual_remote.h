@@ -112,6 +112,9 @@ bool MouseAiming();
 void ReleaseMouse();
 // A tap on the picture: presses what the quick-time prompt on screen asks for (each tap a new press).
 void TapQte();
+// Easy QTE (Settings > Controls > Easy QTE, pref tap_qte, default on): any new press of a face/shoulder/trigger
+// button, bound key, or mouse button answers a QTE prompt via TapQte().
+void SetEasyQte(bool on);
 // Knife by swipe: a quick swipe readies the knife and slashes; dir +1 high, -1 low, 0 straight.
 void KnifeSwipe(int dir);
 

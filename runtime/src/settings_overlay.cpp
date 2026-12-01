@@ -2029,14 +2029,14 @@ struct GameOptionDefault {
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
-    {"remake_features", 0},   {"quick_slots", 0},         {"gecko_asm", 0},         {"macro_buttons", 0},
+    {"remake_features", 1},   {"quick_slots", 0},         {"gecko_asm", 0},         {"macro_buttons", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
     {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
     {"minimap_opacity", 80},  {"fog_level", 0},           {"draw_distance", 0},     {"frameskip", 0},
     {"picture_hold", 0},      {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
-    {"toggle_run", 0},        {"alt_controls", 0},        {"game_vibration", 0},    {"stick_dead_zone", 0},
+    {"toggle_run", 0},        {"tap_qte", 1},             {"alt_controls", 0},        {"game_vibration", 0},    {"stick_dead_zone", 0},
     {"stick_range", 100},
     {"gamepad_camera_sensitivity", 1}, {"gamepad_aim_sensitivity", 1}, {"gamepad_invert_aim_y", 0}, {"gamepad_camera_locked", 0},
     {"invert_right_y", 0},    {"swap_sticks", 0},         {"keyboard_camera_sensitivity", 1},
@@ -2133,7 +2133,7 @@ void ApplyGameOptions(std::string_view changed = {}) {
         GameTweaks::SetCameraDistance(kDistances[std::clamp(OptI("camera_distance"), 0, 3)]);
     }
     if (want("remake_features")) {
-        Remake::SetSetting(std::clamp(OptI("remake_features"), Remake::kSettingAuto, Remake::kSettingOff));
+        Remake::SetSetting(std::clamp(OptI("remake_features"), Remake::kSettingLegacyAuto, Remake::kSettingOn));
     }
     if (want("quick_slots")) {
         Remake::SetQuickSlotsSetting(OptB("quick_slots"));
@@ -2180,6 +2180,7 @@ void ApplyGameOptions(std::string_view changed = {}) {
     if (want("auto_run")) GameTweaks::SetAutoRun(OptB("auto_run"));
     if (want("toggle_aim")) GameTweaks::SetToggleAim(OptB("toggle_aim"));
     if (want("toggle_run")) VirtualRemote::SetToggleRun(OptB("toggle_run"));
+    if (want("tap_qte")) VirtualRemote::SetEasyQte(OptB("tap_qte"));
     if (want("alt_controls") || want("stick")) {
         VirtualRemote::SetPadOptions(OptB("alt_controls"), false, OptI("stick_dead_zone"), OptI("stick_range"));
     }
@@ -2920,6 +2921,9 @@ void ComfortRows() {
     OptSwitch("Auto Run", "auto_run", "Pushing the stick forward runs without holding B. Hold B to walk.");
     OptSwitch("Toggle Aim", "toggle_aim", "Press R once to aim and again to lower the weapon.");
     OptSwitch("Toggle Run", "toggle_run", "Press B once and Leon keeps running, press it again to walk.");
+    OptSwitch("Easy QTE", "tap_qte",
+              "When a button prompt flashes up (dodge, mash, shake off), any button, key, click or tap "
+              "presses its buttons. Press again and again to mash.");
 #if defined(__ANDROID__)
     {
         static constexpr const char* kVibLabels[] = {"Auto", "Phone", "Controller", "Off"};
@@ -3413,16 +3417,22 @@ void AudioRows() {
 
 void ModsRows() {
     Group("Game Mods");
-    static constexpr const char* kRemake[] = {"Auto", "Off"};
-    OptSegments("RE4 Remake Features", "remake_features", kRemake, 2,
-                "Code features of the RE4 Remake mod pack: quick slots, its sound, remake movement, melee, "
-                "finishers, reactions. Auto = on when an enabled pack has them. Cutscenes use the original Leon. "
+    {
+        static constexpr const char* kRemake[] = {"Off", "On"};
+        const float width = RowBegin("RE4 Remake Features", kTagRestart);
+        int idx = OptI("remake_features") == Remake::kSettingOn ? 1 : 0;
+        if (Segments(kRemake, 2, idx, width)) {
+            SetOpt("remake_features", idx == 1 ? Remake::kSettingOn : Remake::kSettingOff);
+        }
+        RowEnd("Code features of the RE4 Remake mod pack: Quick Change, its sound, remake movement, melee, "
+               "finishers, reactions. Needs an enabled pack with RE4 Remake files. Cutscenes use the original Leon. "
+               "Changes apply after a restart.");
+    }
+    static constexpr const char* kQuickChange[] = {"Off", "On"};
+    OptSegments("Quick Change", "quick_slots", kQuickChange, 2,
+                "D-pad picks weapons from four slots (works with or without mods). "
+                "RE4 Remake Features On adds the remake's quick-change sound when a pack has it. "
                 "Changes apply after a restart.",
-                kTagRestart);
-    static constexpr const char* kQuickSlots[] = {"Off", "On"};
-    OptSegments("Quick Slots", "quick_slots", kQuickSlots, 2,
-                "D-pad picks weapons from four quick slots. Always on with the RE4 Remake pack (Auto). "
-                "Works without mods too. Changes apply after a restart.",
                 kTagRestart);
 }
 
@@ -3498,10 +3508,10 @@ std::vector<std::pair<const char*, std::string>> PendingRestarts() {
         pending.emplace_back("Texture Detail", kDetails[std::clamp(OptI("texture_filter"), 0, 2)]);
     }
     if (OptI("remake_features") != g_startRemakeFeatures) {
-        pending.emplace_back("RE4 Remake Features", OptI("remake_features") == 0 ? "Auto" : "Off");
+        pending.emplace_back("RE4 Remake Features", OptI("remake_features") == Remake::kSettingOn ? "On" : "Off");
     }
     if (OptI("quick_slots") != g_startQuickSlots) {
-        pending.emplace_back("Quick Slots", OptI("quick_slots") != 0 ? "On" : "Off");
+        pending.emplace_back("Quick Change", OptI("quick_slots") != 0 ? "On" : "Off");
     }
     return pending;
 }
@@ -3914,7 +3924,7 @@ void InitializeRuntimeSettings() noexcept {
 #if !defined(__ANDROID__)
     // The Android app's Settings rows, kept in Config.toml [game] here. Texture Detail is read at start.
     g_startTextureFilter = OptI("texture_filter");
-    g_startRemakeFeatures = std::clamp(OptI("remake_features"), Remake::kSettingAuto, Remake::kSettingOff);
+    g_startRemakeFeatures = Remake::Setting() == Remake::kSettingOn ? Remake::kSettingOn : Remake::kSettingOff;
     g_startQuickSlots = OptI("quick_slots") != 0 ? 1 : 0;
     aurora_set_texture_filter(g_startTextureFilter);
     for (const char* key : {"cheat_unlock_all", "cheat_infinite_health", "cheat_infinite_ammo", "cheat_play_as",
@@ -4250,8 +4260,9 @@ void SetAppOptions(const std::string& entries) noexcept {
                     g_startTextureFilterSet = true;
                 }
                 if (!g_startRemakeFeaturesSet && key == "remake_features") {
-                    g_startRemakeFeatures = std::clamp(static_cast<int>(std::lround(value)), Remake::kSettingAuto,
-                                                       Remake::kSettingOff);
+                    const int v = std::clamp(static_cast<int>(std::lround(value)), Remake::kSettingLegacyAuto,
+                                             Remake::kSettingOn);
+                    g_startRemakeFeatures = (v == Remake::kSettingLegacyAuto) ? Remake::Setting() : v;
                     g_startRemakeFeaturesSet = true;
                 }
                 if (!g_startQuickSlotsSet && key == "quick_slots") {

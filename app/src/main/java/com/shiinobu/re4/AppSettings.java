@@ -355,10 +355,25 @@ final class AppSettings {
     int cameraDistance() { return Math.max(0, Math.min(CAMERA_DISTANCES.length - 1, prefs.getInt("camera_distance", 0))); }
     void setCameraDistance(int which) { edit().putInt("camera_distance", which).commit(); }
     float cameraDistanceFactor() { return CAMERA_DISTANCES[cameraDistance()]; }
-    /** Settings > Mods > RE4 Remake Features: 0 Auto (default), 1 Off (remake_gate.cpp). */
-    int remakeFeatures() { return Math.max(0, Math.min(1, prefs.getInt("remake_features", 0))); }
-    void setRemakeFeatures(int mode) { edit().putInt("remake_features", Math.max(0, Math.min(1, mode))).commit(); }
-    /** Quick Slots without mods (the old pref key's 1 = On; 0 Auto / 2 Off are Off). */
+    static final int REMAKE_OFF = 1, REMAKE_ON = 2;
+    /** Settings > Mods > RE4 Remake Features: 1 Off (default), 2 On (0 was pre-2.0 Auto). */
+    int remakeFeatures() { return prefs.getInt("remake_features", REMAKE_OFF) == REMAKE_ON ? REMAKE_ON : REMAKE_OFF; }
+    boolean remakeFeaturesOn() { return remakeFeatures() == REMAKE_ON; }
+    void setRemakeFeatures(int mode) { edit().putInt("remake_features", mode == REMAKE_ON ? REMAKE_ON : REMAKE_OFF).commit(); }
+    void setRemakeFeaturesOn(boolean on) { setRemakeFeatures(on ? REMAKE_ON : REMAKE_OFF); }
+    /** One-time migration from pre-2.0 Auto (0) -> On (2) when an enabled pack has Remake files, else Off (1). */
+    int migrateRemakeFeatures(boolean hasEnabledRemakePack) {
+        if (!prefs.contains("remake_features")) return REMAKE_OFF;
+        final int raw = prefs.getInt("remake_features", REMAKE_OFF);
+        if (raw != 0) return raw == REMAKE_ON ? REMAKE_ON : REMAKE_OFF;
+        final int migrated = hasEnabledRemakePack ? REMAKE_ON : REMAKE_OFF;
+        edit().putInt("remake_features", migrated).commit();
+        android.util.Log.i("RE4", "remake_features migration: 0 (Auto) -> " + migrated
+                + (migrated == REMAKE_ON ? " (On: enabled pack has Remake files)"
+                                         : " (Off: no enabled pack with Remake files)"));
+        return migrated;
+    }
+    /** Quick Change without mods (pref key kept as quick_slots; 1 = On, else Off). */
     boolean quickSlotsOn() { return prefs.getInt("quick_slots", 0) == 1; }
     void setQuickSlotsOn(boolean on) { edit().putInt("quick_slots", on ? 1 : 0).commit(); }
     /** Settings > Cheats > Custom Codes > Gecko ASM Codes (default Off; gecko_gate.cpp). */

@@ -90,6 +90,7 @@ public final class GameActivity extends SDLActivity
     static native void nativeSetSpeedrunRules(int pauses, int startMode);
     static native void nativeSetAutoRun(boolean on);
     static native void nativeSetToggleAim(boolean on);
+    static native void nativeSetEasyQte(boolean on);
     static native int nativeAimLatched();
     /** Settings > Controls: gamepad layout and Toggle Run (virtual_remote.h). Keyboard and mouse are F10's. */
     static native void nativeSetStickOptions(boolean swapSticks, boolean invertRightY, int rightAxisX,
@@ -424,18 +425,21 @@ public final class GameActivity extends SDLActivity
                 Os.setenv("RE4_TEXTURE_PACKS",
                         TexturePacks.envValue(TexturePacks.load(settings, textures), textures), true);
             }
+            boolean hasRemakePack = false;
             if (settings.modsEnabled() && AppFiles.hasFileAccess(this)) {
                 final java.io.File mods = AppFiles.modsDir();
                 if (mods != null) {
+                    final java.util.List<ModPacks.Pack> loadedPacks = ModPacks.load(settings, mods);
                     Os.setenv("RE4_MODS_DIR", mods.getAbsolutePath(), true);
-                    Os.setenv("RE4_MOD_ROOTS", ModPacks.envValue(ModPacks.load(settings, mods), mods), true);
+                    Os.setenv("RE4_MOD_ROOTS", ModPacks.envValue(loadedPacks, mods), true);
+                    hasRemakePack = ModPacks.hasRemakeFiles(loadedPacks, mods);
                 }
             } else {
                 Os.setenv("RE4_MODS", "0", false);
             }
-            if (settings.remakeFeatures() != 0) {
-                Os.setenv("RE4_REMAKE", "0", false);
-            }
+            settings.migrateRemakeFeatures(hasRemakePack);
+            // The native default is Off and Settings reach it only after boot: say On here too (env.txt wins).
+            Os.setenv("RE4_REMAKE", settings.remakeFeaturesOn() ? "1" : "0", false);
             if (hdCache != null) Os.setenv("RE4_HD_CACHE_DIR", hdCache.getAbsolutePath(), true);
             // Sustained Performance: the system holds steady clocks, so the game thread is not pinned to
             // the fastest cores and no ADPF boost is asked for (runtime/src/cpu_boost.cpp). env.txt wins.
@@ -1509,6 +1513,11 @@ public final class GameActivity extends SDLActivity
         try {
             nativeSetAutoRun(settings.autoRun());
             nativeSetToggleAim(settings.toggleAim());
+            try {
+                nativeSetEasyQte(settings.tapQte());
+            } catch (UnsatisfiedLinkError e) {
+                Log.e(TAG, "easy QTE bridge missing from libmain.so", e);
+            }
             try {
                 nativeSetControlOptions(settings.altControls(), settings.swapFace(), settings.stickDeadZone(),
                         settings.stickRange(), settings.toggleRun());

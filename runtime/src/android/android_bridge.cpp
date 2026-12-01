@@ -477,6 +477,12 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeQteTap(JNIEnv*, 
     VirtualRemote::TapQte();
 }
 
+// GameActivity.nativeSetEasyQte: Settings > Controls > Easy QTE (pref tap_qte).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeSetEasyQte(JNIEnv*, jclass, jboolean on)
+{
+    VirtualRemote::SetEasyQte(on != JNI_FALSE);
+}
+
 // GameActivity.nativeKnifeSwipe: Knife by Swipe (+1 high, -1 low, 0 straight).
 JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeKnifeSwipe(JNIEnv*, jclass, jint dir)
 {

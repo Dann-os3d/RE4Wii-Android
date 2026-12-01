@@ -1841,7 +1841,7 @@ static void ScanModOverlayPack(const fs::path& overlayRoot, const std::string& p
                     } else {
                         Remake::RecordFile(Remake::FileKind::QuickSlotWav, hostPath, packName);
                         report.usedExtraPaths.insert(normPath);
-                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (quick slot sound, %u bytes)\n",
+                        RT_LOGF(RT_TAG_DVD, "DVD: mod %s: %s used (quick change sound, %u bytes)\n",
                                 packName.c_str(), relText.c_str(), extraSize);
                         report.loadedLines.push_back("ok\t" + packName + "\t" + relText + "\tfeature");
                     }

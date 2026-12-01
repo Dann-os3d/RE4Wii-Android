@@ -274,18 +274,38 @@ final class TouchControlsView extends View {
     boolean aiming() { return (held & (R | L)) != 0 || (GameActivity.aimLatched() & 3) != 0; }
 
     // Toggle Aim / Toggle Run: the L / R / B they hold are drawn pressed, so the player sees the latch. The latch
-    // changes on the game's input thread, so it is looked at a few times a second while attached.
+    // and scope/binoculars zoom-view state change on the game's input thread, polled a few times a second while attached.
     private static final long LATCH_POLL_MS = 100;
     private int latchBits;
+    private boolean zoomView;
+    private boolean legacyScopeZoom;
     private final Runnable latchPoll = new Runnable() {
         @Override
         public void run() {
             final int l = GameActivity.aimLatched();
             final int bits = ((l & 1) != 0 ? L : 0) | ((l & 2) != 0 ? R : 0) | ((l & 4) != 0 ? B : 0);
+            final boolean newZoom = (l & 8) != 0;
+            final boolean newLegacy = (l & 16) != 0;
+            boolean changed = false;
             if (bits != latchBits) {
                 latchBits = bits;
-                invalidate();
+                changed = true;
             }
+            if (newLegacy != legacyScopeZoom) {
+                legacyScopeZoom = newLegacy;
+                changed = true;
+            }
+            if (newZoom != zoomView) {
+                final boolean wasZoom = zoomView;
+                zoomView = newZoom;
+                if (wasZoom && !zoomView && rightStick.finger >= 0) {
+                    pointerModes.delete(rightStick.finger);
+                    releaseStick(rightStick);
+                    sendSticks();
+                }
+                changed = true;
+            }
+            if (changed) invalidate();
             postDelayed(this, LATCH_POLL_MS);
         }
     };
@@ -327,6 +347,8 @@ final class TouchControlsView extends View {
     }
 
     private boolean rightStickShown() { return !touchCamera; }
+    /** In scope / binoculars (gameplay only): show the right stick for zoom even with Touch camera on or rstick hidden. */
+    private boolean rightStickForZoom() { return zoomView && !editing && !legacyScopeZoom; }
 
     void setTouchShowMode(int mode) {
         final boolean wasShown = showsControls();
@@ -1114,7 +1136,7 @@ final class TouchControlsView extends View {
             pointerModes.put(id, MODE_STICK_L);
             leftStick.finger = id;
             steer(leftStick, x, y);
-        } else if (rightStickShown() && live("rstick") && onStick(rightStick, x, y)) {
+        } else if ((rightStickForZoom() || (rightStickShown() && live("rstick"))) && onStick(rightStick, x, y)) {
             pointerModes.put(id, MODE_STICK_R);
             rightStick.finger = id;
             steer(rightStick, x, y);
@@ -1365,15 +1387,27 @@ final class TouchControlsView extends View {
             // free camera never reads it), and the old flip of both axes made the default (On) look
             // down on a push up (1.2 report: "up looks down, left and right are right").
             final float flip = invertCamera && rightStick.finger >= 0 ? -1f : 1f;
+            if (zoomView && !legacyScopeZoom) {
+                // Scope / binoculars: left stick (and aiming drag when aiming) aims; right stick Y zooms only (X ignored).
+                final float ax = aiming()
+                        ? Math.max(-1f, Math.min(1f, leftStick.valueX * aimSensitivity + aimX))
+                        : leftStick.valueX;
+                final float ay = aiming()
+                        ? Math.max(-1f, Math.min(1f, leftStick.valueY * aimSensitivity + aimY))
+                        : leftStick.valueY;
+                final float zoom = rightStick.finger >= 0 ? -rightStick.valueY : 0f;
+                listener.onTouchSticks(ax, -ay, 0f, zoom);
+                return;
+            }
             if (aiming()) {
                 // RE4 aims with the left stick and Leon cannot walk while aiming: the left stick, the
                 // right stick and a drag all move the sight (Beta 13 left the left stick out).
                 // Aim Sensitivity scales the touch sticks (a full push tops out at the game's speed).
                 final float ax = Math.max(-1f, Math.min(1f, (leftStick.valueX + rightStick.valueX) * aimSensitivity + aimX));
                 final float ay = Math.max(-1f, Math.min(1f, (leftStick.valueY + rightStick.valueY) * aimSensitivity + aimY));
-                // The scope zooms with the right stick's Y (CameraScope reads substickY), and the
-                // right stick is busy aiming or hidden (Touch camera): D-pad up/down zoom instead.
-                final float zoom = (held & UP) != 0 ? SCOPE_ZOOM : (held & DOWN) != 0 ? -SCOPE_ZOOM : 0f;
+                final float zoom = legacyScopeZoom
+                        ? ((held & UP) != 0 ? SCOPE_ZOOM : (held & DOWN) != 0 ? -SCOPE_ZOOM : 0f)
+                        : 0f;
                 listener.onTouchSticks(ax, -ay, 0f, zoom);
                 return;
             }
@@ -1421,14 +1455,12 @@ final class TouchControlsView extends View {
         final int changed = bits ^ held;
         final boolean wasAiming = aiming();
         held = bits;
-        // The right stick moves the sight while aiming, and D-pad up/down zoom the scope.
-        if (wasAiming != aiming() || (aiming() && (changed & (UP | DOWN)) != 0)) sendSticks();
+        if (wasAiming != aiming() || (legacyScopeZoom && aiming() && (changed & (UP | DOWN)) != 0)) sendSticks();
         if (pressed != 0 && haptics) {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         }
         if (listener != null) {
-            // While aiming, D-pad up/down are the zoom, not the scope's pitch.
-            final int game = aiming() ? bits & ~(UP | DOWN) : bits;
+            final int game = (legacyScopeZoom && aiming()) ? bits & ~(UP | DOWN) : bits;
             listener.onTouchInput(game & NATIVE_MASK);
         }
         invalidate();
@@ -1447,7 +1479,7 @@ final class TouchControlsView extends View {
         if (editing) drawEditBackdrop(canvas);
         icons.setOpacity(opacity);
         if (drawsControl("lstick")) drawStick(canvas, leftStick, 0);
-        if (rightStickShown() && drawsControl("rstick")) drawStick(canvas, rightStick, 1);
+        if (rightStickForZoom() || (rightStickShown() && drawsControl("rstick"))) drawStick(canvas, rightStick, 1);
         final int padBits = held & (LEFT | RIGHT | UP | DOWN);
         final boolean itemLiquid = style == STYLE_ITEM_LIQUID;
         final boolean crossPad = style == STYLE_CLASSIC || itemLiquid;
