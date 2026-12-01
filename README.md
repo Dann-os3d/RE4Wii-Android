@@ -17,11 +17,11 @@ Port made by xu@shiinobu and coded by Claude Opus 5.5. It is built on [WiiCompil
 
 <div align="justify">
 
-**Contents:** [Status](#status) · [Features](#features) · [Getting started](#getting-started) · [Coming from the Beta](#coming-from-the-beta) · [Saves](#saves) · [Reporting a problem](#reporting-a-problem) · [Building](#building) · [Credits](#credits) · [License](#license)
+**Contents:** [Status](#status) · [Features](#features) · [Getting started](#getting-started) · [Mods](#mods) · [Coming from the Beta](#coming-from-the-beta) · [Saves](#saves) · [Reporting a problem](#reporting-a-problem) · [Building](#building) · [Credits](#credits) · [License](#license)
 
 ## Status
 
-**1.2** (November 2026). Download it from [Releases](../../releases/latest). 1.0 was the first release (the Beta has ended), 1.1 brought smoother 30 and 60 FPS and new controls, and 1.2 fixes the 1.1 reports: gamepads, mouse and keyboard, PowerVR and Adreno 7xx phones, and Play As crashes.
+**2.0** (December 2026). Download it from [Releases](../../releases/latest). 1.0 was the first release (the Beta has ended), 1.1 brought smoother 30 and 60 FPS and new controls, 1.2 fixed the 1.1 reports, and 2.0 is the big one: a redesigned Settings menu with the full F10 menu on Android, a Mods folder for disc-file mod packs, smoother 60 FPS, Auto Aim, Macro buttons, Easy QTE on every controller, a Speedrun tab, Custom Codes, and many fixes from your reports.
 
 The main game plays on Android and Windows with sound, saving and loading, and Separate Ways runs too. Not every chapter has been played through on every phone yet. In the app, **What's New** lists what each version changed.
 
@@ -30,13 +30,16 @@ The main game plays on Android and Windows with sound, saving and loading, and S
 > [!WARNING]
 > **Android 10:** phones with an Adreno 5xx GPU (Snapdragon 625, 630, 660, 835 and similar) on Android 10 are not supported: their Vulkan driver stops the game on its first screens. Android 11 or newer is recommended.
 >
-> **PowerVR GPUs** (many MediaTek and Unisoc phones, e.g. Samsung Galaxy A04 with the PowerVR GE8320): the game plays, but older PowerVR Rogue GPUs stay at 10–25 fps. Since 1.2 there is no "Preparing shaders" wait at the start: shaders compile while you play, so a room can miss a few objects for a moment the first time. Use the Low-End or Ultra Low preset.
+> **PowerVR GPUs** (many MediaTek and Unisoc phones, e.g. Samsung Galaxy A04 with the PowerVR GE8320): the game plays, but older PowerVR Rogue GPUs stay at 10–25 fps. There is no "Preparing shaders" wait at the start: shaders compile while you play, so a room can miss a few objects for a moment the first time. Use the Low-End or Ultra Low preset.
+>
+> **Mods** that change room or item data can make a save unusable if you turn them off later. Back up your saves first.
 
 <div align="justify">
 
 ### Known issues
 
-- With 60 FPS on, smoke, fire, blood and the menus still move at 30.
+- Adreno 710 phones on their own GPU driver can stay on a black or grey screen at the start. Install a Turnip driver (.zip) in Settings > GPU Driver and use the Vulkan renderer until this is fixed.
+- 60 FPS adds a picture between two of the game's frames: fast moves, fire and water can still look like 30 FPS there, and smoke, blood and the menus move at 30. 60 FPS Adaptive or 30 FPS look steadier.
 - PowerVR: the first visit to a room can miss a few objects for a moment while its shaders compile.
 - Renderer OpenGL ES: the first minute or two can stutter a little while the shaders are prepared.
 - The merchant after the chainsaw sisters is heavy on some Mali phones.
@@ -44,6 +47,7 @@ The main game plays on Android and Windows with sound, saving and loading, and S
 - Infinix X656 (PowerVR GE8320, Android 10): the screen stays black with sound after the start.
 - Adreno 5xx phones on Android 10 are not supported: their Vulkan driver stops the game on its first screens.
 - Play As is experimental: some cutscenes show Leon's model, and Play As stays off in Separate Ways.
+- Infinite Health can still lose to one very big hit (Krauser on Professional).
 
 ### Tested phones
 
@@ -114,13 +118,14 @@ Your phone is not here, or runs differently? Send a Share Log (see [Reporting a 
 
 | Area | What it has |
 |---|---|
-| **In-game menu** | Every setting is in the game's menu (Back, or the gear): Display, Graphics, Performance, Controls, Save Data, Cheats, Textures and System, with Restart for the settings that need it. English and Indonesian. |
-| **Display** | Fill Screen without black bars, Aspect Ratio (4:3 Full Screen too), Camera Distance, Crosshair, Laser Color, Minimap, Speedrun Mode (IGT, RTA and chapter times). |
-| **Performance** | 60 FPS (Off, Lite, Adaptive or Full), Even Frame Pacing, Frameskip, Low-End and Ultra Low presets, Display Resolution, Dynamic Resolution, Draw Distance, Disable Effects / Screen Filters / Shadows / Fog, GX Thread, Sustained Performance and Thermal Control, Skip Boot. Shaders are prepared before play (on PowerVR while you play, each room's own first), so new areas stutter less. A device profile picks the settings on first start. |
+| **In-game menu** | Every setting is in the game's menu (Back, the gear, or F10 with a keyboard): Display, Graphics, Performance, Controls, Save Data, Cheats, Speedrun, Mods and System, with sub-tabs, an info button (i) on every setting, and Restart for the settings that need it. The menu pauses the game and works with touch, a gamepad, a mouse and a keyboard. English and Indonesian. |
+| **Display** | Fill Screen without black bars, Aspect Ratio (4:3 Full Screen too), Real Widescreen (a wider 3D view instead of a stretched one), Camera Distance (Default, 1×, 2×, 3×), Crosshair, Laser Color, Minimap, Brightness. |
+| **Performance** | 60 FPS (Off, Lite, Adaptive or Full; characters, enemies and weapons move at 60), Even Frame Pacing, Frameskip, Low-End and Ultra Low presets, Display Resolution, Dynamic Resolution, Draw Distance, Fog (Full, Light or Off), Disable Effects / Screen Filters / Shadows, GX Thread, Sustained Performance and Thermal Control, Skip Boot. Shaders are prepared before play (on PowerVR while you play, each room's own first), so new areas stutter less. A device profile picks the settings on first start. |
 | **Graphics** | Renderer choice (Vulkan, WebGPU, OpenGL ES experimental), Render Resolution 0.5× to 4×, upscaling, custom GPU drivers. |
-| **Controls** | Touch controls in the Classic Controller layout (aims with the laser) with a layout editor that moves, resizes or hides each control, Tap for QTE, Knife by Swipe, touch camera (Locked or the game's own), Aim Sensitivity apart from Camera Sensitivity, Toggle Aim, Toggle Run, Auto Run, gyro aim, scope and binocular zoom on the D-pad. Gamepads with remappable buttons, Alternate Controls, Swap Sticks, Invert Camera Y and Check Gamepad. Mouse and keyboard on Android and Windows: mouse aim, rebindable Keyboard Keys (mouse buttons too), a Reload key, wheel zoom for the scope and binoculars, and Controller Settings (F10). |
-| **Cheats** | Unlocks, Player, Weapons and Items, and Assist: Infinite Health, Infinite Ammo, Item Stack, Largest Attache Case, One-Shot Kills, Auto Aim, Steady Aim, Auto QTE, Special Weapons at the merchant, and Play As (Ada, HUNK, Krauser or Wesker in Leon's story, in cutscenes and radio calls too, experimental; Replay Cutscene). |
-| **Textures** | Texture mods (.png or .dds, Dolphin names), texture dumping. |
+| **Controls** | Grouped into Touch, Gyro, Gamepad, Keyboard & Mouse, Comfort and Macro, each with its own Camera and Aim Sensitivity (up to 6×) and invert. **Touch:** Classic Controller layout with a layout editor that moves, resizes or hides each control, Button Style (Modern or Item Liquid), Touch Controls Auto (hidden while a gamepad is used), Camera by Touch (Off, Turn Leon or Look Around), Knife by Swipe, a zoom stick that appears by itself in scopes and binoculars. **Gamepad:** remappable buttons and sticks (right stick axes detected by themselves), Gamepad Camera Free or Locked, Alternate Controls, Swap Sticks, Check Gamepad, controller gyro and Game Vibration (Android 12+). **Keyboard & mouse** on Android and Windows: mouse aim, Mouse Camera Free or Locked, rebindable keys (mouse buttons too), a Reload key, wheel zoom. **Comfort:** Easy QTE (any button, key, click or tap answers a prompt), Toggle Aim, Toggle Run, Auto Run, Game Vibration. **Macro:** up to 12 on-screen buttons of your own that press game buttons in order. The left stick starts walking on the smallest push. |
+| **Cheats** | Unlocks, Player, Inventory and Assist: Infinite Health, Infinite Ammo, Item Stack, Largest Attache Case, One-Shot Kills, Auto Aim (Lock Target Body/Head, Lock Mode Hold/Tap), Steady Aim, Auto QTE, Special Weapons at the merchant, and Play As (Ada, HUNK, Krauser or Wesker in Leon's story, in cutscenes and radio calls too, experimental; Replay Cutscene). Custom Codes: your own Dolphin Gecko codes, Gecko ASM codes behind their own switch, turned off by themselves after a crash. |
+| **Speedrun** | Speedrun Mode with a timer that shows IGT, RTA, chapter and last split as you pick, in any corner and size. It pauses during doors, room loads and the pause menu; Timer Start is New Game, Player Control or Manual. Splits go to `speedrun.csv`. |
+| **Mods** | Game Mods (Wii disc-file mod packs, see [Mods](#mods)), RE4 Remake Features and Quick Change, Texture Packs (.png or .dds, Dolphin names), HD Textures, texture dumping. |
 | **Tools** | Performance overlay, Auto Save of each room (off by default), save backup and import, Share Log, Share Shader Cache, What's New, updates from this repository's Releases (Settings > System > Auto Update). |
 
 ## Getting started
@@ -134,6 +139,18 @@ Your phone is not here, or runs differently? Send a Share Log (see [Reporting a 
 5. Change the settings any time from the game's menu (Back, or the gear).
 
 When a newer release is out, the app offers it at start (or turn on Auto Update). Installing a new version over the old one keeps your save and settings.
+
+## Mods
+
+Settings > Mods > **Game Mods** loads mod packs made of Wii disc files, without touching your game dump:
+
+1. Put each pack in its own folder: `RE4Wii/Mods/<pack>/` (the files inside keep the disc's folder layout). A zip's wrapper folder with several packs inside works too.
+2. Tick the packs you want and order them with the arrows: the higher pack wins when two replace the same file. Changes apply after a Restart.
+3. **i** on a pack lists the files it replaces and the ones left out. Files that do not match the Wii disc, or that are too big for the game, are left out safely. `RE4Wii/Mods/Loaded.txt` lists what the last start used.
+
+GameCube and PC weapon packs (`.drs`) are converted to the Wii format when the game loads them (cached in `RE4Wii/Mods/.converted/`), and large character mods load too.
+
+**RE4 Remake Features** (Off by default) turns on the code features of an RE4 Remake mod pack: the remake movement, melee and finishers, and the quick-change sound. **Quick Change** (D-pad picks weapons from four slots) works with or without mods.
 
 ## Coming from the Beta
 
@@ -179,7 +196,7 @@ tools\b-android.ps1 -Mode configure   # once
 tools\b-android.ps1 -Mode build       # libmain.so
 tools\b-android.ps1 -Mode stage
 cd app
-..\third_party\gradle\bin\gradle.bat assembleRelease "-Pre4VersionName=1.2" "-Pre4VersionCode=21" --offline
+..\third_party\gradle\bin\gradle.bat assembleRelease "-Pre4VersionName=2.0" "-Pre4VersionCode=22" --offline
 # a Beta: -Pre4Beta "-Pre4BetaNumber=N" ["-Pre4BetaLabel=Final Beta"] [-Pre4BetaTrack=test2]
 # In PowerShell quote each -P...=x.y, or the value splits.
 ```
@@ -212,7 +229,8 @@ This project is built on WiiCompiled. It came here through our Sengoku Basara 2 
 - **[adonis-singh/re4](https://github.com/adonis-singh/re4)** (GameCube decompilation) and **emoose/re4-research**: function and structure names, used as reference only. No code was copied.
 - **Dolphin Emulator** (GPL-2.0-or-later): PowerPC interpreter (adapted for Gecko ASM codes) and wiki notes on how the game uses the GPU.
 - **[ModernGekko](https://github.com/ExpansionPak/ModernGekko-Template)** / **[RecompCore](https://github.com/aharonahdoot/RecompCore)** (GPL-3.0-or-later / GPL-2.0-or-later): fallback-interpreter design reference and vendored Dolphin PowerPC interpreter source.
-- The testers, whose logs, videos and shader caches made 1.0, 1.1 and 1.2 what they are.
+- **[luhaouyu](https://github.com/luhaouyu)**: the Item Liquid touch button style (PR #42).
+- The testers, whose logs, videos and shader caches made 1.0 through 2.0 what they are.
 
 Full third-party license details: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
