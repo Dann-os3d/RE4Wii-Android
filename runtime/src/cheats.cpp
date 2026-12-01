@@ -88,16 +88,16 @@ constexpr uint32_t kCfgLockOn = 0x20000000u;
 
 bool GuestPointer(uint32_t p);  // below
 
+// Off always clears the bit, also when it came in with the system save: a save written while Auto Aim was on
+// kept CFG_LOCK_ON, and Off only cleared what this run had set, so the lock-on stayed on and was saved again.
+// The retail game never sets it (debug menu only), so clearing it gives the original game.
 void KeepAutoAim(bool on) {
-    static bool applied = false;
-    if (!on && !applied) return;
     uint32_t sys = 0, flags = 0;
     if (!Memory::TryRead32(kPSysAddr, sys) || !GuestPointer(sys) || !Memory::TryRead32(sys, flags)) return;
     const uint32_t want = on ? (flags | kCfgLockOn) : (flags & ~kCfgLockOn);
     if (want != flags && Memory::TryWrite32(sys, want)) {
         RT_LOGF(RT_TAG_OS, "cheats: auto aim %s\n", on ? "on" : "off");
     }
-    applied = on;
 }
 
 // pG->peseta: the GameCube's 0x4F98 + 0x10 (the Wii's save block starts at pG + 0x4F90, the GC's at
