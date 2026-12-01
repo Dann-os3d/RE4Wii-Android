@@ -3013,19 +3013,22 @@ void WeaponRows() {
 
 void AssistRows() {
     CheatRow("Auto Aim (not with scopes)", "cheat_auto_aim", "When you aim, the sight locks on the nearest enemy.");
+    const bool tapMode = OptI("cheat_auto_aim_mode") == 1;
     {
         static constexpr const char* kParts[] = {"Body", "Head"};
-        int index = std::clamp(OptI("cheat_auto_aim_part"), 0, 1);
+        int index = tapMode ? 1 : std::clamp(OptI("cheat_auto_aim_part"), 0, 1);
         const float width = RowBegin("Lock Target");
-        if (Segments(kParts, 2, index, width)) SetOpt("cheat_auto_aim_part", index);
-        RowEnd("Which part Auto Aim locks on: Body (the game's own lock point) or Head.");
+        ImGui::BeginDisabled(tapMode);
+        if (Segments(kParts, 2, index, width) && !tapMode) SetOpt("cheat_auto_aim_part", index);
+        ImGui::EndDisabled();
+        RowEnd("Which part Auto Aim locks on in Hold mode: Body (the game's own lock point) or Head. Tap always locks the head.");
     }
     {
         static constexpr const char* kModes[] = {"Hold", "Tap"};
         int index = std::clamp(OptI("cheat_auto_aim_mode"), 0, 1);
         const float width = RowBegin("Lock Mode");
         if (Segments(kModes, 2, index, width)) SetOpt("cheat_auto_aim_mode", index);
-        RowEnd("Hold keeps tracking while you aim. Tap snaps once on each aim press, then lets you aim freely.");
+        RowEnd("Hold keeps tracking while you aim. Tap always locks the head, snaps on each aim press, then lets you aim freely.");
     }
     CheatRow("Auto QTE", "cheat_auto_qte", "Button prompts in cutscenes and fights press themselves.");
 }
