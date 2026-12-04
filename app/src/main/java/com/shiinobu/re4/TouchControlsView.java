@@ -226,6 +226,49 @@ final class TouchControlsView extends View {
             new Button(HOME, "home", TouchGlyphs.HOME, null, null, false, true, 1.25f),
             new Button(PLUS, "plus", TouchGlyphs.OPTIONS, null, "+", false, true, 1.25f),
         };
+        // R is the shoulder button's bit in this class: the resources go by their full name.
+        pictures.put(A, picture(com.shiinobu.re4.R.drawable.touch_action));
+        pictures.put(B, picture(com.shiinobu.re4.R.drawable.touch_run));
+        pictures.put(X, picture(com.shiinobu.re4.R.drawable.touch_partner));
+        pictures.put(Y, picture(com.shiinobu.re4.R.drawable.touch_case));
+        pictures.put(L, picture(com.shiinobu.re4.R.drawable.touch_knife));
+        pictures.put(R, picture(com.shiinobu.re4.R.drawable.touch_aim));
+        final Bitmap map = picture(com.shiinobu.re4.R.drawable.touch_map);
+        pictures.put(ZL, map);
+        pictures.put(ZR, map);
+        pictures.put(MINUS, pictures.get(Y));
+        pictures.put(MENU, picture(com.shiinobu.re4.R.drawable.touch_menu));
+        pictures.put(PLUS, picture(com.shiinobu.re4.R.drawable.touch_pause));
+        firePicture = picture(com.shiinobu.re4.R.drawable.touch_fire);
+        wellPictures = new Bitmap[] {picture(com.shiinobu.re4.R.drawable.touch_lstick_well),
+            picture(com.shiinobu.re4.R.drawable.touch_rstick_well)};
+        knobPictures = new Bitmap[] {picture(com.shiinobu.re4.R.drawable.touch_lstick_knob),
+            picture(com.shiinobu.re4.R.drawable.touch_rstick_knob)};
+    }
+
+    // Modern style's pictures (res/drawable-nodpi/touch_*.png). A control without one (Home), or whose picture
+    // failed to load, keeps its vector face. A shows the pistol instead of the hand while aiming: it fires then.
+    private final android.util.SparseArray<Bitmap> pictures = new android.util.SparseArray<>();
+    private final Bitmap firePicture;
+    private final Bitmap[] wellPictures, knobPictures;  // left, right
+
+    private Bitmap picture(int id) {
+        try {
+            return android.graphics.BitmapFactory.decodeResource(getResources(), id);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** The picture b shows in Modern style now, or null for its vector face. */
+    private Bitmap pictureOf(Button b) {
+        if (style != STYLE_MODERN) return null;
+        if (b.bit == A && aiming() && firePicture != null) return firePicture;
+        return pictures.get(b.bit);
+    }
+
+    private boolean stickPictures(int id) {
+        return style == STYLE_MODERN && wellPictures[id] != null && knobPictures[id] != null;
     }
 
     void setListener(Listener listener) { this.listener = listener; }
@@ -1496,7 +1539,9 @@ final class TouchControlsView extends View {
             final boolean down = shownDown(b);
             final float unit = b.r / 38f;
             final float halfW = (b.halfWidth > b.r * 1.01f ? b.halfWidth : 40f * unit) + 4f * unit;
-            sprite(canvas, key(1, b.bit, down ? 1 : 0), b.x, b.y, halfW, 42f * unit, true,
+            // the picture (A's hand or pistol) is part of the look the sprite keeps
+            final int look = (down ? 1 : 0) | (b.bit == A && style == STYLE_MODERN && aiming() ? 2 : 0);
+            sprite(canvas, key(1, b.bit, look), b.x, b.y, halfW, 42f * unit, true,
                     (c, x, y) -> drawButton(c, b, x, y));
         }
         if (!macroButtons.isEmpty()) {
@@ -1529,15 +1574,21 @@ final class TouchControlsView extends View {
     private void drawStick(Canvas canvas, Stick stick, int id) {
         final boolean active = stick.finger >= 0;
         final boolean itemLiquid = style == STYLE_ITEM_LIQUID;
+        final boolean pictured = stickPictures(id);
         final float half = 42f * stick.r / 38f;
         sprite(canvas, key(3, id, active ? 1 : 0), stick.x, stick.y, half, half, true, (c, x, y) -> {
-            if (itemLiquid) icons.itemLiquidStickWell(c, x, y, stick.r, active);
+            if (pictured) icons.imageWell(c, wellPictures[id], x, y, stick.r, active);
+            else if (itemLiquid) icons.itemLiquidStickWell(c, x, y, stick.r, active);
             else icons.stickWell(c, x, y, stick.r, active);
         });
-        final float[] at = TouchIcons.knobAt(stick.x, stick.y, stick.r, stick.valueX, stick.valueY, itemLiquid);
-        final float knob = TouchIcons.knobHalf(stick.r, itemLiquid);
+        final float[] at = pictured
+                ? TouchIcons.knobAt(stick.x, stick.y, stick.r, stick.valueX, stick.valueY, TouchIcons.IMAGE_KNOB)
+                : TouchIcons.knobAt(stick.x, stick.y, stick.r, stick.valueX, stick.valueY, itemLiquid);
+        final float knob = pictured ? TouchIcons.knobHalf(stick.r, TouchIcons.IMAGE_KNOB)
+                : TouchIcons.knobHalf(stick.r, itemLiquid);
         sprite(canvas, key(4, id, active ? 1 : 0), at[0], at[1], knob, knob, false, (c, x, y) -> {
-            if (itemLiquid) icons.itemLiquidStickKnob(c, x, y, stick.r, active);
+            if (pictured) icons.imageKnob(c, knobPictures[id], x, y, stick.r, active);
+            else if (itemLiquid) icons.itemLiquidStickKnob(c, x, y, stick.r, active);
             else icons.stickKnob(c, x, y, stick.r, active);
         });
     }
@@ -1592,7 +1643,9 @@ final class TouchControlsView extends View {
                         x, y, b.halfWidth, b.r, down);
             }
         } else if (style != STYLE_CLASSIC) {
-            icons.button(canvas, b.bit, b.glyph, b.caption, b.letter, x, y, b.r, down, b.hot, b.small);
+            final Bitmap picture = pictureOf(b);
+            if (picture != null) icons.imageButton(canvas, picture, x, y, b.r, down, b.hot);
+            else icons.button(canvas, b.bit, b.glyph, b.caption, b.letter, x, y, b.r, down, b.hot, b.small);
         } else if (b.halfWidth > b.r * 1.01f) {
             icons.classicPill(canvas, b.bit, b.letter, b.caption, x, y, b.halfWidth, b.r, down, b.hot);
         } else if (b.small) {
