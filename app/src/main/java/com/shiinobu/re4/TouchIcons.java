@@ -484,6 +484,23 @@ final class TouchIcons {
         c.restore();
     }
 
+    /**
+     * The D-pad from four pictures (up, down, left, right, as in pad()), each a small round button with its
+     * arrow, laid out like the vector pad; a held one is drawn a little smaller at full strength.
+     */
+    void imagePad(Canvas c, Bitmap[] img, float cx, float cy, float r, int heldBits) {
+        enter(c, cx, cy, r / R, false);
+        final float dist = 24.5f, ring = 13f, half = ring * 64f / 60f;  // 128 px pictures, ring at 60 px
+        final int[] bits = {TouchControlsView.UP, TouchControlsView.DOWN, TouchControlsView.LEFT, TouchControlsView.RIGHT};
+        final float[][] dirs = {{0f, -1f}, {0f, 1f}, {-1f, 0f}, {1f, 0f}};
+        for (int i = 0; i < 4; i++) {
+            final boolean lit = (heldBits & bits[i]) != 0;
+            picture(c, img[i], 40f + dirs[i][0] * dist, 40f + dirs[i][1] * dist, lit ? 0.94f * half : half,
+                    lit ? 1f : 0.9f, lit);
+        }
+        c.restore();
+    }
+
     private void picture(Canvas c, Bitmap img, float x, float y, float half, float alpha, boolean held) {
         picture.setAlpha(Math.round(255 * Math.max(0f, Math.min(1f, alpha * level(held)))));
         cell.set(x - half, y - half, x + half, y + half);

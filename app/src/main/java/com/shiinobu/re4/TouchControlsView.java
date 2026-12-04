@@ -244,6 +244,9 @@ final class TouchControlsView extends View {
             picture(com.shiinobu.re4.R.drawable.touch_rstick_well)};
         knobPictures = new Bitmap[] {picture(com.shiinobu.re4.R.drawable.touch_lstick_knob),
             picture(com.shiinobu.re4.R.drawable.touch_rstick_knob)};
+        padPictures = new Bitmap[] {picture(com.shiinobu.re4.R.drawable.touch_pad_up),
+            picture(com.shiinobu.re4.R.drawable.touch_pad_down), picture(com.shiinobu.re4.R.drawable.touch_pad_left),
+            picture(com.shiinobu.re4.R.drawable.touch_pad_right)};
     }
 
     // Modern style's pictures (res/drawable-nodpi/touch_*.png). A control without one (Home), or whose picture
@@ -251,6 +254,13 @@ final class TouchControlsView extends View {
     private final android.util.SparseArray<Bitmap> pictures = new android.util.SparseArray<>();
     private final Bitmap firePicture;
     private final Bitmap[] wellPictures, knobPictures;  // left, right
+    private final Bitmap[] padPictures;  // up, down, left, right
+
+    private boolean padPictured() {
+        if (style != STYLE_MODERN) return false;
+        for (Bitmap b : padPictures) if (b == null) return false;
+        return true;
+    }
 
     private Bitmap picture(int id) {
         try {
@@ -1531,6 +1541,7 @@ final class TouchControlsView extends View {
             sprite(canvas, key(2, padBits, 0), padX, padY, padHalf, padHalf, true, (c, x, y) -> {
                 if (itemLiquid) icons.itemLiquidPad(c, x, y, padR, padBits);
                 else if (style == STYLE_CLASSIC) icons.classicPad(c, x, y, padR, padBits);
+                else if (padPictured()) icons.imagePad(c, padPictures, x, y, padR, padBits);
                 else icons.pad(c, x, y, padR, padBits);
             });
         }
