@@ -146,7 +146,7 @@ def main():
     ap.add_argument('--name', default='re4')
     a = ap.parse_args()
 
-    work = ROOT / 'generated' / 'w1' / ('selftest' if a.selftest else a.name)
+    work = ROOT / 'generated' / 'tasks' / 'misc' / 'w1' / ('selftest' if a.selftest else a.name)
     work.mkdir(parents=True, exist_ok=True)
     if a.selftest:
         dol = work / 'selftest.dol'

@@ -12,7 +12,7 @@
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "hle/net/network.h"
-#include "generated/RuntimeConfig.h"
+#include "generated/build/translate/RuntimeConfig.h"
 #include "hle/guest_thread_state.h"
 #include "os_internal.h"
 

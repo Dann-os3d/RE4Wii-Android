@@ -16,7 +16,7 @@ def betaTrackName = betaTrack ? betaTrack.capitalize() : ''
 // text says which); in-game updates always install Stable (Updater).
 // -Pre4Variant=t1|t2 overrides it.
 def crVariant = (project.findProperty('re4Variant') ?: {
-    def marker = file('../generated/build_shards/translation_mode.h')
+    def marker = file('../generated/build/translate/build_shards/translation_mode.h')
     marker.exists() && marker.text =~ /kSplitCr\s*=\s*true/ ? 't2' : 't1'
 }()).toString().toLowerCase()
 if (!(crVariant in ['t1', 't2'])) throw new GradleException('re4Variant: t1 or t2')
@@ -93,9 +93,9 @@ android {
     sourceSets {
         main {
             // libmain.so and the runtime's data files are staged by tools/b-android.ps1 -Mode stage from
-            // the native build (generated/android-build); they are not checked in.
-            jniLibs.srcDirs = ['../generated/android-native/jniLibs']
-            assets.srcDirs = ['../generated/android-native/assets', 'src/main/assets']
+            // the native build (generated/build/android); they are not checked in.
+            jniLibs.srcDirs = ['../generated/build/android-native/jniLibs']
+            assets.srcDirs = ['../generated/build/android-native/assets', 'src/main/assets']
         }
     }
 

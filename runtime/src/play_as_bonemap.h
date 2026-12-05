@@ -1,6 +1,6 @@
 #pragma once
 // Shared Play As stand-in skeleton bone map, generated from Step 1 disc audit
-// (generated/play-as-skeleton/bone_map_*.csv vs Leon pl00.drs entry 0x04, 119 bones).
+// (generated/tasks/2.0/play-as-skeleton/bone_map_*.csv vs Leon pl00.drs entry 0x04, 119 bones).
 // Used by MotionMove (gameplay/weapons/QTE/finishers/cutscenes/Remake), cutscene &
 // radio weight retargeting, eye-joint locking, and hand/face guards.
 #include <cstdint>

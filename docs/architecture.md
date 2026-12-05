@@ -52,7 +52,7 @@ runtime/ (C++, HLE)  +  aurora/ (GX -> WebGPU/Dawn)
 
 ## Diagnostics
 
-- Log: `generated/b/console-live.txt`. Live window: `tools/b-logwindow.ps1`.
+- Log: `generated/logs/console-live.txt`. Live window: `tools/b-logwindow.ps1`.
 - Environment: `RE4_LOG_FPS=1`, `RE4_LOG_PALETTE=1`, `RE4_PROFILE=255:75`.
 - Memory write tracer: `tools/basara.ps1 -Watch ADDR:LEN`.
 - "Show FPS" overlay: fps, CPU/GX ms, draws, CPU/GPU load, temperature, RAM, battery.

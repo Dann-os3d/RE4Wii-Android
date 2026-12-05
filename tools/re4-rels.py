@@ -7,10 +7,10 @@ module id, file then .bss). The runtime's OSLink hook copies the loaded file to 
 there; this tool applies the same relocations offline so the translator sees the linked code.
 
 Outputs (derived from the disc, never committed):
-  generated/rel/rel_region.bin   linked image of [REL_BASE, end)
-  generated/rel/rel_layout.txt   "module <id> <name> <home> <file size> <bss addr> <bss size>" and
+  generated/build/translate/rel/rel_region.bin   linked image of [REL_BASE, end)
+  generated/build/translate/rel/rel_layout.txt   "module <id> <name> <home> <file size> <bss addr> <bss size>" and
                                  "exec <start> <size>" lines for the translator
-  generated/RelHomes.h           module table for the runtime
+  generated/build/translate/RelHomes.h           module table for the runtime
 Usage: python -I tools/re4-rels.py
 """
 import struct
@@ -19,8 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REL_DIR = ROOT / 'assets' / 're4' / 'files' / 'rel'
-OUT = ROOT / 'generated' / 'rel'
-HEADER = ROOT / 'generated' / 'RelHomes.h'
+OUT = ROOT / 'generated' / 'build' / 'translate' / 'rel'
+HEADER = ROOT / 'generated' / 'build' / 'translate' / 'RelHomes.h'
 REL_BASE = 0x96000000
 REL_LIMIT = 0x97000000  # the runtime reserves [REL_BASE, REL_LIMIT) out of the MEM2 arena
 

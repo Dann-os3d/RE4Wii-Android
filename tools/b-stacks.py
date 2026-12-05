@@ -2,7 +2,7 @@ import re
 """Summarise a RE4_PROFILE profile-stacks.txt (Android) with symbols.
 
 Usage: python -I tools/b-stacks.py STACKS LIBMAIN [--top 25] [--scene HEX]
-LIBMAIN is the unstripped generated/android-build/libmain.so of the same build.
+LIBMAIN is the unstripped generated/build/android/libmain.so of the same build.
 Prints: innermost frames (self time), the first libmain frame of samples that sit in another module
 (who calls libc etc.), and inclusive time per libmain function.
 """

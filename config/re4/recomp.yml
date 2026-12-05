@@ -24,8 +24,8 @@ inputs:
   # All RELs linked at fixed homes in MEM2 (0x96000000+): run tools/re4-rels.py first. The runtime's
   # OSLink hook (hle/os/os_rel.cpp) moves each loaded module to the same home.
   rel_region:
-    image: generated/rel/rel_region.bin
-    layout: generated/rel/rel_layout.txt
+    image: generated/build/translate/rel/rel_region.bin
+    layout: generated/build/translate/rel/rel_layout.txt
 
 translation:
   allow_unsupported_instructions: true
@@ -37,7 +37,7 @@ runtime:
   native_abi_directories: []
 
 output:
-  root: generated
+  root: generated/build/translate
   functions: functions
   runtime_config: RuntimeConfig.h
   data_initializer: data_sections_init.cpp

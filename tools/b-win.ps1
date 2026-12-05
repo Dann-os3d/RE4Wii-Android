@@ -1,7 +1,7 @@
 # Windows build (x64, llvm-mingw): configure | build | run | cycle (build + run).
 # Flags from tools/build/NativeBuildFlags.ps1, plus -gline-tables-only for the debugger.
 # run: game files through the junction game -> assets/re4, logs in UserData (portable.txt), console.log
-# copied live to generated/b/console-live.txt (read by tools/b-logwindow.ps1).
+# copied live to generated/logs/console-live.txt (read by tools/b-logwindow.ps1).
 # -Seconds 0 = run until the window is closed.
 param(
     [ValidateSet('configure', 'build', 'run', 'cycle')][string]$Mode = 'cycle',
@@ -14,8 +14,8 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $ws = $root
 $tp = Join-Path $root 'third_party'
-$bd = Join-Path $root 'generated\win-build'
-$logs = Join-Path $root 'generated\b'
+$bd = Join-Path $root 'generated\build\win'
+$logs = Join-Path $root 'generated\logs'
 $cmake = Join-Path $tp 'cmake\bin\cmake.exe'
 $ninja = Join-Path $tp 'ninja\ninja.exe'
 $bin = Join-Path $LlvmMingw 'bin'

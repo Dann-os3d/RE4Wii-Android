@@ -197,7 +197,7 @@ def main():
     code_refs |= {v for at, v, reg in pair_regs
                   if in_text(v) and v not in code_refs and after_jump(v) and used_as_pointer(at, reg)}
     if debug is not None:
-        with open(ROOT / 'generated' / 'b' / 'map_fallback_jt.txt', 'w') as f:
+        with open(ROOT / 'generated' / 'logs' / 'map_fallback_jt.txt', 'w') as f:
             for at, run in debug:
                 f.write('%08X %d %s\n' % (at, len(run), ' '.join('%08X' % x for x in run)))
     starts = sorted(bl | ptr | ptr_unbounded | code_refs | extra | {entry})

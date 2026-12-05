@@ -1,7 +1,7 @@
 # Android build (arm64-v8a): configure | build | stage | stage10.
 # Renderer WebGPU 1.0 (libmain10.so): a second tree built from aurora10/, e.g.
-#   -Mode configure -BuildDir generated\android-build10 -Extra '-DMKW_AURORA_DIR=<root>/aurora10'
-#   -Mode build -BuildDir generated\android-build10, then -Mode stage10 -BuildDir generated\android-build10
+#   -Mode configure -BuildDir generated\build\android10 -Extra '-DMKW_AURORA_DIR=<root>/aurora10'
+#   -Mode build -BuildDir generated\build\android10, then -Mode stage10 -BuildDir generated\build\android10
 # (after the normal stage).
 param(
     [ValidateSet('configure', 'build', 'stage', 'stage10')][string]$Mode = 'build',
@@ -9,7 +9,7 @@ param(
     [int]$TranslatedJobs = 6,
     [string]$Ndk = (Join-Path $env:LOCALAPPDATA 'Android\Sdk\ndk\28.2.13676358'),
     # Another build tree (b-pgo.ps1 keeps the instrumented build apart) and extra -D options.
-    [string]$BuildDir = 'generated\android-build',
+    [string]$BuildDir = 'generated\build\android',
     [string[]]$Extra = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -17,7 +17,7 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $ws = $root
 $tp = Join-Path $root 'third_party'
 $bd = Join-Path $root $BuildDir
-$logs = Join-Path $root 'generated\b'
+$logs = Join-Path $root 'generated\logs'
 $cmake = Join-Path $tp 'cmake\bin\cmake.exe'
 $ninja = Join-Path $tp 'ninja\ninja.exe'
 $deps = Join-Path $tp 'deps'
@@ -50,14 +50,14 @@ if ($Mode -eq 'build') {
 }
 if ($Mode -eq 'stage10') {
     $strip = Join-Path $Ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
-    $libDir = Join-Path $root 'generated\android-native\jniLibs\arm64-v8a'
+    $libDir = Join-Path $root 'generated\build\android-native\jniLibs\arm64-v8a'
     & $strip --strip-unneeded -o (Join-Path $libDir 'libmain10.so') (Join-Path $bd 'libmain.so')
     Get-Item (Join-Path $libDir 'libmain10.so') | ForEach-Object { '{0:N1} MB {1}' -f ($_.Length / 1MB), $_.FullName }
     exit 0
 }
 if ($Mode -eq 'stage') {
     $strip = Join-Path $Ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
-    $native = Join-Path $root 'generated\android-native'
+    $native = Join-Path $root 'generated\build\android-native'
     $libDir = Join-Path $native 'jniLibs\arm64-v8a'
     New-Item -ItemType Directory -Force $libDir | Out-Null
     # libmain.so ships zstd-packed in assets (the app's NativeLib unpacks it once per install):
@@ -77,8 +77,8 @@ if ($Mode -eq 'stage') {
         if (Test-Path $src) { Copy-Item $src $assets } else { "missing: $f" }
     }
     # Pipeline seed (aurora merges it into the player's pipeline cache at start), made from testers'
-    # Share Shader Cache zips with generated/b/merge_seed.py.
-    $seed = Join-Path $root 'generated\shader-seed\initial_pipeline_cache.db'
+    # Share Shader Cache zips with generated/cache/shader-seed/merge_seed.py.
+    $seed = Join-Path $root 'generated\cache\shader-seed\initial_pipeline_cache.db'
     if (Test-Path $seed) { Copy-Item $seed $assets; 'seed {0:N1} MB' -f ((Get-Item $seed).Length / 1MB) } else { 'no pipeline seed' }
     # libadrenotools hooks: loaded from a folder at run time, so they ship as assets (the app copies
     # runtime/ out of the APK) instead of jniLibs, which are not extracted.

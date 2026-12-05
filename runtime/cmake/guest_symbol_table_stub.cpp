@@ -1,4 +1,4 @@
-// Fallback for builds where generated/guest_symbol_table.cpp has not been
+// Fallback for builds where generated/build/translate/guest_symbol_table.cpp has not been
 // produced yet (generate-data-init emits the real table from the project's
 // function map). An empty table simply disables crash-report symbolization.
 #include <cstdint>

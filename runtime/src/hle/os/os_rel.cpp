@@ -3,7 +3,7 @@
 // The game reads a REL into a heap buffer and links it in place (OSLink), so a module's code would
 // sit at a different address on every load. Translated code needs one address per instruction:
 // tools/re4-rels.py gives every module a fixed home in a MEM2 window the boot code keeps out of the
-// arena (kRelRegionBase..kRelRegionLimit, generated/RelHomes.h) and the translator translates the
+// arena (kRelRegionBase..kRelRegionLimit, generated/build/translate/RelHomes.h) and the translator translates the
 // modules linked there. These hooks replace the game's two module wrappers:
 //
 //   0x80117888 Link(rel, bss)  copies the loaded file to its home, links the home copy with the SDK's
@@ -33,7 +33,7 @@
 
 #include "abi_bridge.h"
 #include "custom_cheats.h"
-#include "generated/RelHomes.h"
+#include "generated/build/translate/RelHomes.h"
 #include "hle_stubs.h"
 #include "memory.h"
 #include "ppc_runtime.h"

@@ -3074,7 +3074,7 @@ REGISTER_NATIVE_FUNCTION_AS(0x96DD0A40, PlayAs_AdaFace_96DD0A40, "PlayAs_AdaFace
 // Play As Wesker: cPlWesker::setFace (0x96DDA8E4, pl0d.rel; r3 the player, r4 the face) blends the player
 // archive's shapes 0x62 / 0x63 onto his head (Body +0x7B8 -> +0x10, archive entry 8) for faces 1 / 2. His
 // head has no shape table (entry 8's shape offset is 0 on the disc) while 0x62 / 0x63 are Leon-style shapes
-// (2026-11-22, generated/play-as-audit/tools/face_tables.py), so the blend would move his vertices by
+// (2026-11-22, generated/tasks/2.0/play-as-audit/tools/face_tables.py), so the blend would move his vertices by
 // whatever lies at the head's start: Ada's face went missing that way in a QTE. As for her, the face stays
 // neutral while he stands in (1 / 2 skipped, 0 still ends any blend).
 extern "C" void func_96DDA8E4(CpuContext* ctx);

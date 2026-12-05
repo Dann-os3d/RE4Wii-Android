@@ -528,7 +528,7 @@ endif()
 # files and of optional Retro Rewind artifacts such as code.map.
 if(MKW_BUILD_PRODUCTS)
     set(MKW_TRANSLATED_SHARD_MANIFEST
-        "${CMAKE_CURRENT_LIST_DIR}/../generated/build_shards/shards.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/../generated/build/translate/build_shards/shards.cmake"
         CACHE FILEPATH "Translator-owned aggregate shard manifest")
     # The prebuilt export only needs the aurora/third-party closure configured above, so a
     # packaging machine without a translation stops here instead of failing.
@@ -554,7 +554,7 @@ else()
     if(MKW_PLATFORM_MACOS)
         # Compile-only audit of native runtime sources. It deliberately avoids
         # translated products until their host dependencies are portable.
-        # These sources depend on generated/RuntimeConfig.h, which is emitted for
+        # These sources depend on generated/build/translate/RuntimeConfig.h, which is emitted for
         # a particular game by the translator and is intentionally unavailable
         # in this platform-only configuration.
         set(MKW_MACOS_NATIVE_AUDIT_SOURCES ${SOURCES})

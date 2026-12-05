@@ -14,7 +14,7 @@ Matching is structural instead:
    the GC SDK and the RVL SDK differ.
 5. Gap fill: between two matched functions of one unit, equal function counts on both sides are paired
    in order. Matches out of debug order inside a unit are dropped at the end.
-Writes generated/b/re4_gcnames.csv (address, name, demangled, unit, method, gc_address).
+Writes generated/data/symbols/re4_gcnames.csv (address, name, demangled, unit, method, gc_address).
 
 Usage: python -I tools/re4_gcnames.py
 """
@@ -36,7 +36,7 @@ SRC = GC / 'src'
 SYMMAP = GC / 'config' / 'G4BE08' / 'sym_map.tsv'
 DOL = ROOT / 'assets' / 're4' / 'sys' / 'main.dol'
 MAP = ROOT / 'config' / 're4' / 'MAP.txt'
-OUT = ROOT / 'generated' / 'b' / 're4_gcnames.csv'
+OUT = ROOT / 'generated' / 'data' / 'symbols' / 're4_gcnames.csv'
 
 KEYWORDS = {'if', 'for', 'while', 'switch', 'return', 'sizeof', 'do', 'else', 'case', 'new', 'delete',
             'defined', 'asm', '__asm', 'catch', 'throw', 'static_cast', 'reinterpret_cast', 'const_cast'}

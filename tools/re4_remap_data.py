@@ -5,7 +5,7 @@ Functions whose code matches 1:1 (tools/re4_remap.py checksum) are walked in par
 side references (lis+addi/ori, lis base + load/store displacement, r13/r2 SDA offsets) and every bl target is paired
 with the other side's (and an initialised pointer at a paired address pairs its value). A constant with no direct pair takes the offset of the nearest paired addresses around it
 when both agree (same object, same layout).
---apply rewrites 0x80XXXXXX tokens outside comments; writes generated/b/re4_data_map.csv.
+--apply rewrites 0x80XXXXXX tokens outside comments; writes generated/data/symbols/re4_data_map.csv.
 
 Usage: python -I tools/re4_remap_data.py [--apply]
 """
@@ -172,7 +172,7 @@ def main():
         w = csv.writer(fh)
         w.writerow(['file', 'line', 'basara', 'how', 're4'])
         w.writerows(rows)
-    print('constants:', dict(stats), '-> generated/b/re4_data_map.csv')
+    print('constants:', dict(stats), '-> generated/data/symbols/re4_data_map.csv')
     if a.apply:
         print('apply:', dict(changed))
 

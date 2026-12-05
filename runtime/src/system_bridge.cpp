@@ -1,5 +1,5 @@
 #include <algorithm>
-#include "generated/RelHomes.h"
+#include "generated/build/translate/RelHomes.h"
 #include "system_bridge.h"
 
 #include <cctype>
@@ -70,7 +70,7 @@ std::optional<TranslatedFunctionInfo> FindNearestTranslatedFunction(uint32_t add
     return std::nullopt;
 }
 
-// generated/guest_symbol_table.cpp (or the stub when it is absent): the
+// generated/build/translate/guest_symbol_table.cpp (or the stub when it is absent): the
 // project's function-map names, sorted by address, for crash symbolization.
 extern "C" {
 extern const uint32_t kGuestMapSymbolCount;

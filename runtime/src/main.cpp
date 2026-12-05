@@ -90,8 +90,8 @@
 #include "fiber_manager.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
-#if __has_include("generated/build_shards/translation_mode.h")
-#include "generated/build_shards/translation_mode.h"
+#if __has_include("generated/build/translate/build_shards/translation_mode.h")
+#include "generated/build/translate/build_shards/translation_mode.h"
 #else
 namespace RuntimeConfig {
 inline constexpr bool kSplitCr = false;

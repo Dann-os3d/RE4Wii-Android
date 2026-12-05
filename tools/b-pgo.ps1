@@ -1,10 +1,10 @@
 # Profile-guided build of libmain.so (Android).
-#   -Step gen    instrumented build in generated\android-build-pgogen, staged for the APK
+#   -Step gen    instrumented build in generated\build\android-pgogen, staged for the APK
 #                (install it, play the battle you want optimized; counters go to
 #                /sdcard/re4wii-beta/libmain.profraw every 30 s, or the app's data dir)
-#   -Step pull   adb pull of every profraw given/found, merged into generated\b\pgo\libmain.profdata
-#   -Step use    reconfigures generated\android-build with that profile (+ ThinLTO) and builds it
-#   -Step off    reconfigures generated\android-build back to a plain build
+#   -Step pull   adb pull of every profraw given/found, merged into generated\cache\pgo\libmain.profdata
+#   -Step use    reconfigures generated\build\android with that profile (+ ThinLTO) and builds it
+#   -Step off    reconfigures generated\build\android back to a plain build
 param(
     [ValidateSet('gen', 'pull', 'use', 'off')][string]$Step,
     [string]$Serial = $env:RE4_ADB_SERIAL,
@@ -18,17 +18,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $android = Join-Path $PSScriptRoot 'b-android.ps1'
-$pgoDir = Join-Path $root 'generated\b\pgo'
+$pgoDir = Join-Path $root 'generated\cache\pgo'
 $profdata = Join-Path $pgoDir 'libmain.profdata'
 New-Item -ItemType Directory -Force $pgoDir | Out-Null
 
 switch ($Step) {
     'gen' {
-        & $android -Mode configure -BuildDir 'generated\android-build-pgogen' -Extra '-DMKW_PGO=generate' -TranslatedJobs $TranslatedJobs
+        & $android -Mode configure -BuildDir 'generated\build\android-pgogen' -Extra '-DMKW_PGO=generate' -TranslatedJobs $TranslatedJobs
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        & $android -Mode build -BuildDir 'generated\android-build-pgogen' -Jobs $Jobs
+        & $android -Mode build -BuildDir 'generated\build\android-pgogen' -Jobs $Jobs
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        & $android -Mode stage -BuildDir 'generated\android-build-pgogen'
+        & $android -Mode stage -BuildDir 'generated\build\android-pgogen'
         'Instrumented libmain.so staged; build the APK, play, then: tools\b-pgo.ps1 -Step pull'
     }
     'pull' {
@@ -57,7 +57,7 @@ switch ($Step) {
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         # ninja does not track the .profdata: objects left from an older profile carry another
         # ProfileSummary and ThinLTO refuses to link them with the new ones.
-        & (Join-Path $root 'third_party\ninja\ninja.exe') -C (Join-Path $root 'generated\android-build') -t clean | Out-Null
+        & (Join-Path $root 'third_party\ninja\ninja.exe') -C (Join-Path $root 'generated\build\android') -t clean | Out-Null
         & $android -Mode build -Jobs $Jobs
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         & $android -Mode stage

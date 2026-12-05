@@ -7,7 +7,7 @@
    candidate nearest the address predicted from the closest uniquely matched neighbour; else, when the matched
    neighbours on both sides share one offset, the same offset.
 3. --apply: rewrite matched addresses; wrap the rest (and every hook in hle/basara_*.cpp) in "#if 0".
-Writes generated/b/re4_hooks.csv.
+Writes generated/data/symbols/re4_hooks.csv.
 
 Usage: python -I tools/re4_remap.py [--apply]
 """
@@ -31,7 +31,7 @@ R_DOL = ROOT / 'assets' / 're4' / 'sys' / 'main.dol'
 R_MAP = ROOT / 'config' / 're4' / 'MAP.txt'
 br.DSY = BASARA / 'refs' / 'NWiiRecomp' / 'third_party' / 'dolphin-sigdb' / 'totaldb.dsy'
 RT = ROOT / 'runtime' / 'src'
-OUT = ROOT / 'generated' / 'b'
+OUT = ROOT / 'generated' / 'data' / 'symbols'
 CAP = 0x8000
 
 

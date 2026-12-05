@@ -180,7 +180,7 @@ return command switch
 int RunCheckBaseModAwareness(string[] argsTail)
 {
     var metadataPath = OptionValue(argsTail, "--translation-output-metadata")
-        ?? Path.Combine(root, "generated", "base_translation_output.json");
+        ?? Path.Combine(root, "generated", "build", "translate", "base_translation_output.json");
     var codePul = OptionValue(argsTail, "--code-pul") ?? profile?.CodePul;
     if (string.IsNullOrWhiteSpace(codePul))
     {
@@ -220,9 +220,9 @@ int RunCheckBaseModAwareness(string[] argsTail)
 
 int RunEmitBuildShards(string[] argsTail)
 {
-    var baseMetadata = OptionValue(argsTail, "--base-metadata") ?? Path.Combine(root, "generated", "base_translation_output.json");
-    var baseFunctions = OptionValue(argsTail, "--base-functions-dir") ?? Path.Combine(root, "generated", "functions");
-    var output = OptionValue(argsTail, "--out") ?? Path.Combine(root, "generated", "build_shards");
+    var baseMetadata = OptionValue(argsTail, "--base-metadata") ?? Path.Combine(root, "generated", "build", "translate", "base_translation_output.json");
+    var baseFunctions = OptionValue(argsTail, "--base-functions-dir") ?? Path.Combine(root, "generated", "build", "translate", "functions");
+    var output = OptionValue(argsTail, "--out") ?? Path.Combine(root, "generated", "build", "translate", "build_shards");
     var nativeSources = OptionValue(argsTail, "--native-source-dir") ?? Path.Combine(root, "runtime", "src");
     var resolvedProfile = OptionValue(argsTail, "--resolved-profile");
     var retroCpp = OptionValue(argsTail, "--retro-cpp-dir");
@@ -1658,7 +1658,7 @@ int RunTranslateModCore(string[] argsTail, string? outputDirectoryOverride)
 
     var modRoot = OptionValue(argsTail, "--mod-root") ?? profile?.ModRoot;
     var baseTranslationOutputMetadataPath = OptionValue(argsTail, "--base-translation-output-metadata")
-        ?? Path.Combine(root, "generated", "base_translation_output.json");
+        ?? Path.Combine(root, "generated", "build", "translate", "base_translation_output.json");
     // The base translation bakes mod-safety decisions (leaf-inlining blocks, residency fences)
     // around the patch set it knew about; a base tree that never saw this Code.pul can splice
     // mod-patched callee bodies inline, silently running vanilla code where the mod's hooks must
@@ -1960,7 +1960,7 @@ int RunTranslateModCore(string[] argsTail, string? outputDirectoryOverride)
         WriteResolvedDispatchProfile(
             outDir,
             RequireProject().Output.Functions,
-            Path.Combine(root, "generated", "functions_manifest.txt"),
+            Path.Combine(root, "generated", "build", "translate", "functions_manifest.txt"),
             baseTranslationOutputMetadataPath,
             Path.Combine(outDir, "cpp"),
             RequireProject().Runtime.NativeRegistrationRoot,
@@ -2894,7 +2894,7 @@ int RunGenerateDataInit()
     return 0;
 }
 
-// Writes generated/guest_symbol_table.cpp: sorted guest addresses paired with function-map names,
+// Writes generated/build/translate/guest_symbol_table.cpp: sorted guest addresses paired with function-map names,
 // skipping unnamed rows. Reuses the map already loaded at startup rather than re-parsing the file;
 // the hand-rolled loop this replaced split on spaces only and silently lost tab-separated entries.
 int EmitGuestSymbolTable(FunctionMap? map, string outputPath)
@@ -3667,7 +3667,7 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     "emit-base-manifest" => (null, new CommandOption[]
     {
         new("--out", "path"),
-        new("--functions-dir", "generated/functions"),
+        new("--functions-dir", "generated/build/translate/functions"),
         new("--translation-output-metadata", "path"),
         new("--region", "P")
     }),
@@ -3678,7 +3678,7 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--native-source-dir", "path"),
         new("--resolved-profile", "path"),
         new("--retro-cpp-dir", "path"),
-        new("--out", "generated/build_shards")
+        new("--out", "generated/build/translate/build_shards")
     }),
     _ => null
 };

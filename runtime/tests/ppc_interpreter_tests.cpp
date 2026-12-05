@@ -5,7 +5,7 @@
 //   clang++ -std=gnu++17 -O2 -fno-fast-math -ffp-contract=off -march=x86-64-v3
 //       -I runtime/include -I runtime/src/gecko
 //       runtime/tests/ppc_interpreter_tests.cpp runtime/src/gecko/ppc_interpreter.cpp
-//       -o generated/tools-tmp/gecko-asm/ppc_interpreter_tests.exe
+//       -o generated/tasks/2.0/gecko-asm/ppc_interpreter_tests.exe
 
 #include "isa/ppc_isa_cr.h"
 #include "isa/ppc_isa_float.h"
