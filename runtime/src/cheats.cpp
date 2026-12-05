@@ -2248,11 +2248,24 @@ extern "C" void func_80108948(CpuContext* ctx);      // PrimBuffInit
 namespace {
 constexpr uint32_t kWiiPlDataAddr = 0x804F0000u;
 constexpr uint32_t kWiiPlDataRoom = 0x144000u;
+constexpr uint32_t kWiiPlEvtArcAddr = 0x926C0000u;
+// func_800764F8 creates a MEM2 ExpHeap at 0x92844000 (0x184000 above 0x926C0000).
+constexpr uint32_t kWiiPlEvtArcRoom = 0x180000u;
 constexpr uint32_t kPlayerGlobalPtr = 0x8043DEA0u;   // pPL (r13 - 0x6B80)
 constexpr uint32_t kPlayerSubArcOffset = 0x37Cu;     // cEm::subArc on Wii (func_80072648 stores 0x804F0000 here)
 constexpr uint32_t kPlayerSubArc2Offset = 0x380u;    // cEm::subArc2 on Wii
 constexpr uint32_t kMem2ArenaLoAddr = 0x8043D894u;   // __OSMEM2ArenaLo (r13 - 29068)
 constexpr uint32_t kMem2ArenaHiAddr = 0x8043E47Cu;   // __OSMEM2ArenaHi (r13 - 26020)
+uint32_t g_bigPlayerMainUsed = 0u;
+uint32_t g_bigPlayerEvtArcAddr = 0u;
+
+bool BigPlayerEvtArcEnabled() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("RE4_BIG_PLAYER_EVT_ARC");
+        return v == nullptr || v[0] != '0';
+    }();
+    return s_on;
+}
 
 void LogMem2ArenaIfTracing(const char* tag) {
     static const bool s_trace = [] {
@@ -2303,6 +2316,8 @@ void SyncPlayerSubArcToGlobal() {
 // Disc-size player archives stay at 0x804F0000 unchanged.
 extern "C" void BigPlayer_DvdReadN_8009525C(CpuContext* ctx) {
     if (ctx->lr == 0x80141328u && ctx->gpr[4] == kWiiPlDataAddr && DvdBigPlayerModsEnabled()) {
+        g_bigPlayerMainUsed = 0u;
+        g_bigPlayerEvtArcAddr = 0u;
         const uint32_t pathPtr = ctx->gpr[3];
         std::string path;
         for (uint32_t i = 0; i < 128u; ++i) {
@@ -2315,6 +2330,7 @@ extern "C" void BigPlayer_DvdReadN_8009525C(CpuContext* ctx) {
             const uint32_t part0Size = DvdGetDrsPart0Size(path[0] == '/' ? path : "/" + path);
             if (part0Size > kWiiPlDataRoom && part0Size <= kBigPlayerSize) {
                 ctx->gpr[4] = kBigPlayerAddr;
+                g_bigPlayerMainUsed = (part0Size + 0xFFFFu) & ~0xFFFFu;
                 uint32_t pG = 0;
                 if (Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG)) {
                     Memory::TryWrite32(pG + 0x50u, kBigPlayerAddr);
@@ -2328,6 +2344,40 @@ extern "C" void BigPlayer_DvdReadN_8009525C(CpuContext* ctx) {
                 return;
             }
         }
+    }
+    // ReadPlayerData's second read (lr 0x801414CC, costume 4 secondary archive for cutscenes) targets
+    // 0x926C0000, only 0x184000 bytes below the MEM2 ExpHeap at 0x92844000 (func_800764F8). An oversized
+    // pl00/pl08/pl09 mod overflows 0x92844000 and corrupts the heap's OSMutex, causing wild pointers and
+    // an eventual MMIO read at 0xCC000006. Redirect oversized reads into kBigPlayerAddr instead.
+    if (ctx->lr == 0x801414CCu && ctx->gpr[4] == kWiiPlEvtArcAddr && DvdBigPlayerModsEnabled()) {
+        g_bigPlayerEvtArcAddr = 0u;
+        const uint32_t pathPtr = ctx->gpr[3];
+        std::string path;
+        for (uint32_t i = 0; i < 128u; ++i) {
+            if (!Memory::Contains(pathPtr + i)) break;
+            const uint8_t ch = Memory::Read8(pathPtr + i);
+            if (ch == 0u) break;
+            path.push_back(static_cast<char>(ch));
+        }
+        const uint32_t part0Size = !path.empty() ? DvdGetDrsPart0Size(path[0] == '/' ? path : "/" + path) : 0u;
+        if (BigPlayerEvtArcEnabled() && part0Size > kWiiPlEvtArcRoom &&
+            g_bigPlayerMainUsed < kBigPlayerSize && part0Size <= kBigPlayerSize - g_bigPlayerMainUsed) {
+            const uint32_t dst = kBigPlayerAddr + g_bigPlayerMainUsed;
+            ctx->gpr[4] = dst;
+            g_bigPlayerEvtArcAddr = dst;
+            RT_LOGF(RT_TAG_DVD,
+                    "DVD: costume 4 event archive %s of %u bytes (fixed place %u), read to 0x%08X (avoiding 0x92844000 heap)\n",
+                    path.c_str(), part0Size, kWiiPlEvtArcRoom, dst);
+        }
+        uint32_t heapBefore = 0, heapAfter = 0;
+        Memory::TryRead32(0x92844000u, heapBefore);
+        func_8009525C(ctx);
+        Memory::TryRead32(0x92844000u, heapAfter);
+        if (part0Size > kWiiPlEvtArcRoom) {
+            RT_LOGF(RT_TAG_DVD, "DVD: costume 4 read done (%s, p0=%u, dst=0x%08X): 0x92844000 0x%08X -> 0x%08X\n",
+                    path.c_str(), part0Size, ctx->gpr[4], heapBefore, heapAfter);
+        }
+        return;
     }
     func_8009525C(ctx);
 }
@@ -2373,6 +2423,19 @@ REGISTER_NATIVE_FUNCTION_AS(0x80108948, BigPlayer_PrimBuffInit_80108948, "BigPla
 
 extern "C" void PlayAs_ReadPlayerData_80141160(CpuContext* ctx) {
     uint32_t pG = 0, sys = 0, word = 0;
+#if !defined(__ANDROID__)
+    // Windows test-only: RE4_TEST_COSTUME=<0..4> forces pG->pl_costume before ReadPlayerData.
+    static const int s_testCostume = [] {
+        const char* e = std::getenv("RE4_TEST_COSTUME");
+        return (e && *e) ? std::atoi(e) : -1;
+    }();
+    if (s_testCostume >= 0 && Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+        Memory::TryRead32(pG + Cheats::kPlTypeOffset, word)) {
+        Memory::TryWrite32(pG + Cheats::kPlTypeOffset,
+                           (word & 0xFF00FFFFu) | (static_cast<uint32_t>(s_testCostume & 0xFF) << 16));
+        ctx->gpr[4] = static_cast<uint32_t>(s_testCostume);
+    }
+#endif
     // Always run in Leon's story even when cheats are off (Speedrun Mode / Netplay): activeWant becomes 0
     // so a save made as a stand-in (pl_type 2..5) returns cleanly to Leon instead of running un-hooked
     // (broken case icons from omk_pzzl.dat, T-pose, and black screen on equip; Poco X3 NFC 1.2 report).
@@ -3977,6 +4040,18 @@ extern "C" void PlayAs_ExeBeginEvt_800F4F2C(CpuContext* ctx) {
                     return;
                 }
             }
+        }
+        // If costume 4's oversized secondary archive was redirected out of 0x926C0000, point
+        // ExeBeginEvt at it via pG->pPlayer with pl_costume temporarily 0 (so loc_800F5004 is skipped).
+        if (g_bigPlayerEvtArcAddr != 0u && Memory::TryRead32(Cheats::kPGAddress, pG) && Cheats::GuestPointer(pG) &&
+            Memory::TryRead32(pG + Cheats::kPlTypeOffset, word) && (word >> 24) == 0u &&
+            ((word >> 16) & 0xFFu) == 4u && Memory::TryRead32(pG + kPlayerArcOffset, arc)) {
+            Memory::TryWrite32(pG + Cheats::kPlTypeOffset, word & 0xFF00FFFFu);
+            Memory::TryWrite32(pG + kPlayerArcOffset, g_bigPlayerEvtArcAddr);
+            func_800F4F2C(ctx);
+            Memory::TryWrite32(pG + Cheats::kPlTypeOffset, word);
+            Memory::TryWrite32(pG + kPlayerArcOffset, arc);
+            return;
         }
         func_800F4F2C(ctx);
         return;

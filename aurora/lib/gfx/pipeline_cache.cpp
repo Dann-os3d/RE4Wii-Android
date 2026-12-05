@@ -1710,11 +1710,12 @@ void initialize_pipeline_cache() {
   }
 
   load_pipeline_cache();
-  // OpenGL ES on PowerVR (Auto renderer on Android < 11): no compile worker, so the prewarm built 5
-  // programs at the end of every frame, ~350 ms each on an Infinix X656 (GE8320): FPS 1 (frame max
-  // 1776 ms) with 13981 left, and a force close after 5+ minutes (2026-11-30 test). There a pipeline
-  // builds only when a draw first needs it. AURORA_GL_PREWARM=1 keeps the prewarm.
-  if (!g_hasPipelineThread && aurora_gpu_is_powervr()) {
+  // OpenGL / OpenGL ES has no compile worker and Dawn's GL backend does not persist glProgramBinary
+  // across runs: keeping the boot prewarm re-queued all ~13K-14K recipes from pipeline_cache.db on
+  // every launch and compiled 5 programs/frame on the render thread from 0 (PowerVR GE8320 FPS 1 /
+  // force close 2026-11-30; Adreno 512 #73 recompiling 12,868 from 0 every start). Build pipelines
+  // on first draw instead. AURORA_GL_PREWARM=1 restores the old synchronous prewarm.
+  if (!g_hasPipelineThread) {
     const char* keep = std::getenv("AURORA_GL_PREWARM");
     if (keep == nullptr || keep[0] != '1') {
       size_t dropped = 0;
@@ -1725,7 +1726,8 @@ void initialize_pipeline_cache() {
           g_prewarmActive.store(false, std::memory_order_release);
         }
       }
-      Log.info("OpenGL ES on PowerVR: prewarm off, {} cached pipelines build on first draw", dropped);
+      Log.info("Single-threaded renderer (no compile worker): prewarm off, {} cached pipelines build on first draw",
+               dropped);
     }
   }
   // PowerVR B-Series on Vulkan 1.1/1.2 (SB3Utage 32757c8/e26e64b/93f3a69): drop boot prewarm so

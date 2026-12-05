@@ -139,6 +139,13 @@ JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeTouchLook(JNIEnv
     GameTweaks::TouchLook(yawDelta, lookUp, held == JNI_TRUE);
 }
 
+// GameActivity.nativeTouchAimDelta: direct touch aim deltas (GameTweaks::TouchAimDelta).
+JNIEXPORT void JNICALL Java_com_shiinobu_re4_GameActivity_nativeTouchAimDelta(JNIEnv*, jclass, jfloat yawDelta,
+                                                                              jfloat pitchDelta)
+{
+    GameTweaks::TouchAimDelta(yawDelta, pitchDelta);
+}
+
 // GameActivity.nativeApplyDisplaySettings: the Display menu. The aspect (0 original 4:3, 1 16:9,
 // 2 fill the screen) and the render scale (480 lines per 1x) apply at the next frame; 4:3 versus a
 // widescreen mode only at the next start, since the game reads it at boot.

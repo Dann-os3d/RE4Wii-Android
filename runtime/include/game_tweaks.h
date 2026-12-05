@@ -145,5 +145,9 @@ bool RifleAimed();
 void TouchLook(float yawDelta, float lookUp, bool held);
 // Applies TouchLook after the game's calcDepressionRatio (qfps = CamCtrl.m_QuasiFPS). Guest thread.
 void ApplyTouchLook(uint32_t qfps);
+// Direct touch aim deltas (radians yaw, normalized pitch in -1..1, +pitch = aim up) accumulated from
+// touch drags while aiming, applied in PlWepLockCtrl without the analog stick rate/repCtr cap.
+void TouchAimDelta(float yawDelta, float pitchDelta);
+void ApplyTouchAimDelta(uint32_t pl);
 
 } // namespace GameTweaks

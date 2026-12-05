@@ -2250,6 +2250,70 @@ void OnRetrace() {
             Memory::TryWrite32(0x8043D2E8u, (word & 0x00FFFFFFu) | (static_cast<uint32_t>(testBlur & 0xFF) << 24));
         }
     }
+    // RE4_LOG_ROCK_SPRINT=1 (test-only): log boulder chase sprint/dodge QTE state once per retrace.
+    static const int s_logRock = [] {
+        const char* e = std::getenv("RE4_LOG_ROCK_SPRINT");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (s_logRock > 0) {
+        static uint32_t s_rockFrame = 0;
+        static uint32_t s_emiDumpedPtr = 0;
+        ++s_rockFrame;
+        uint32_t actWord = 0, pg = 0, rno = 0, pl = 0, mode = 0;
+        Memory::TryRead32(0x803295E4u, actWord);
+        const uint8_t disp = static_cast<uint8_t>(actWord >> 16);
+        Memory::TryRead32(0x8043D580u, pg);
+        if (GuestPointer(pg)) {
+            uint32_t rw = 0, emi = 0, rnoW = 0;
+            Memory::TryRead32(pg + 0x4FACu, rw);
+            Memory::TryRead32(pg + 0x20u, rnoW);
+            const uint16_t curRoom = static_cast<uint16_t>(rw >> 16);
+            if ((rnoW >> 24) == 3u && curRoom != 0 && Memory::TryRead32(pg + 0x4F30u, emi) && GuestPointer(emi) &&
+                emi != s_emiDumpedPtr) {
+                uint32_t ecnt = 0;
+                if (Memory::TryRead32(emi, ecnt) && ecnt > 0 && ecnt < 256u) {
+                    s_emiDumpedPtr = emi;
+                    for (uint32_t i = 0; i < ecnt; ++i) {
+                        const uint32_t base = emi + 8u + i * 0x40u;
+                        uint32_t w0 = 0;
+                        if (Memory::TryRead32(base, w0)) {
+                            const uint8_t et = static_cast<uint8_t>(w0 >> 24);
+                            if (et == 6u || et == 8u) {
+                                RT_LOGF(RT_TAG_RUNTIME, "[rock-emi] room=%03x emi=%08x idx=%u et=%u pos=(%.0f,%.0f,%.0f)\n",
+                                        curRoom, emi, i, et, ReadFloatAt(base + 4u, 0.0f), ReadFloatAt(base + 8u, 0.0f),
+                                        ReadFloatAt(base + 12u, 0.0f));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (disp == 2u || disp == 3u || disp == 4u || (s_logRock >= 2 && (s_rockFrame % 30u) == 0u)) {
+            if (GuestPointer(pg)) Memory::TryRead32(pg + 0x20u, rno);
+            Memory::TryRead32(0x8043DEA0u, pl);
+            Memory::TryRead32(0x8043E1FCu, mode);
+            uint32_t onHi = 0, onLo = 0, trgHi = 0, trgLo = 0;
+            Memory::TryRead32(0x80332E80u + 0x00u, onHi);
+            Memory::TryRead32(0x80332E80u + 0x04u, onLo);
+            Memory::TryRead32(0x80332E80u + 0x18u, trgHi);
+            Memory::TryRead32(0x80332E80u + 0x1Cu, trgLo);
+            uint32_t spd = 0, cnt = 0, lvlWord = 0, roomWord = 0;
+            if (GuestPointer(pl)) {
+                Memory::TryRead32(pl + 0x404u, spd);
+                Memory::TryRead32(pl + 0x414u, cnt);
+            }
+            if (GuestPointer(pg)) {
+                Memory::TryRead32(pg + 0x4F98u, lvlWord);
+                Memory::TryRead32(pg + 0x4FACu, roomWord);
+            }
+            const uint8_t lvl = static_cast<uint8_t>(lvlWord >> 24);
+            const uint16_t room = static_cast<uint16_t>(roomWord >> 16);
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "[rock-sprint] f=%u room=%03x disp=%u rno0=%u menu=%d mode=%u on=%08x:%08x trg=%08x:%08x spd=%d cnt=%d lvl=%u\n",
+                    s_rockFrame, room, disp, rno >> 24, MenuScreen() ? 1 : 0, mode,
+                    onHi, onLo, trgHi, trgLo, static_cast<int32_t>(spd), static_cast<int32_t>(cnt), lvl);
+        }
+    }
     // RE4_TEST_THERMO=<file> (research): while that file exists, Status_flg STA_THERMO_GRAPH (37: pG +
     // 0x5020, 0x04000000) every retrace, so the infrared scope's thermal pass shows without the scope.
     static const char* testThermo = std::getenv("RE4_TEST_THERMO");
@@ -2264,6 +2328,83 @@ void OnRetrace() {
         uint32_t pg = 0, word = 0;
         if (Memory::TryRead32(0x8043D580u, pg) && GuestPointer(pg) && Memory::TryRead32(pg + 0x5020u, word)) {
             Memory::TryWrite32(pg + 0x5020u, word | 0x04000000u);
+        }
+    }
+    // Infinite Health: cSubChar::damageCheck (pl_npc) sets r_no_0=1, m_Work0=7/9 on shotgun/rifle/
+    // explosion hits (dmg.m_Wep 0xD/0x12/0x13) regardless of ashley_life, and move_R0_1 (r_no_1==2)
+    // then directly zeroes pG->ashley_life (+0x4FB8) when the fall ends, bypassing LifeDownSet2.
+    // Switching m_Work0 7->8 / 9->10 (the non-lethal knockback variants) lets Ashley get back up.
+    static const bool s_ashleyInfFix = [] {
+        const char* e = std::getenv("RE4_ASHLEY_INF_FIX");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (s_ashleyInfFix && Cheats::InfiniteHealth() && !SpeedrunMode()) {
+        uint32_t pg = 0, sub = 0, rno = 0, work0 = 0;
+        if (Memory::TryRead32(0x8043D580u, pg) && GuestPointer(pg) &&
+            static_cast<int16_t>(Memory::Read16(pg + 0x4FB8u)) > 0 &&
+            Memory::TryRead32(0x8043DEA4u, sub) && GuestPointer(sub) &&
+            Memory::TryRead32(sub + 0xFCu, rno) && ((rno >> 24) & 0xFFu) == 1u &&
+            Memory::TryRead32(sub + 0x534u, work0) && (work0 == 7u || work0 == 9u)) {
+            const uint32_t next = work0 + 1u; // 7->8 (front get-up), 9->10 (back get-up)
+            Memory::TryWrite32(sub + 0x534u, next);
+            RT_LOGF(RT_TAG_OS, "cheats: infinite health: kept Ashley alive on lethal knockback (m_Work0 %u -> %u)\n",
+                    work0, next);
+        }
+    }
+#if !defined(__ANDROID__)
+    // Windows test-only: RE4_TEST_ASHLEY_HIT=<wep hex> injects one cSubChar::dmg hit once Ashley is idle.
+    static const int s_testAshleyHit = [] {
+        const char* e = std::getenv("RE4_TEST_ASHLEY_HIT");
+        return (e && *e) ? static_cast<int>(std::strtol(e, nullptr, 0)) : -1;
+    }();
+    static bool s_testAshleyFired = false;
+    if (s_testAshleyHit >= 0 && !s_testAshleyFired) {
+        uint32_t sub = 0, rno = 0;
+        if (Memory::TryRead32(0x8043DEA4u, sub) && GuestPointer(sub) &&
+            Memory::TryRead32(sub + 0xFCu, rno) && ((rno >> 24) & 0xFFu) == 0u && ((rno >> 16) & 0xFFu) >= 1u) {
+            s_testAshleyFired = true;
+            Memory::Write8(sub + 0x328u, 1u); // dmg.m_Flag = 1
+            Memory::Write8(sub + 0x32Au, static_cast<uint8_t>(s_testAshleyHit)); // dmg.m_Wep
+            Memory::TryWrite32(sub + 0x338u, BitsOf(100.0f)); // dmg.m_Dist = 100.0f (< 9e6)
+            RT_LOGF(RT_TAG_RUNTIME, "[ashley-test] injected dmg.m_Wep=0x%02X on sub=0x%08X\n",
+                    s_testAshleyHit, sub);
+        }
+    }
+#endif
+    // RE4_LOG_ASHLEY_LIFE=1 (test-only): watch pG->ashley_life (+0x4FB8) and pSUB state per retrace.
+    static const bool s_logAshley = [] {
+        const char* e = std::getenv("RE4_LOG_ASHLEY_LIFE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_logAshley) {
+        static int32_t s_prevLife = -99999;
+        static uint32_t s_prevRno = 0xFFFFFFFFu;
+        static int32_t s_prevWork0 = -99999;
+        static uint32_t s_prevSub = 0u;
+        uint32_t pg = 0, sub = 0;
+        if (Memory::TryRead32(0x8043D580u, pg) && GuestPointer(pg)) {
+            const auto life = static_cast<int16_t>(Memory::Read16(pg + 0x4FB8u));
+            const auto maxLife = static_cast<int16_t>(Memory::Read16(pg + 0x4FBAu));
+            Memory::TryRead32(0x8043DEA4u, sub);
+            uint32_t rno = 0, work0 = 0;
+            uint8_t dmgWep = 0, dmgFlag = 0;
+            if (GuestPointer(sub)) {
+                Memory::TryRead32(sub + 0xFCu, rno);
+                Memory::TryRead32(sub + 0x534u, work0);
+                dmgFlag = Memory::Read8(sub + 0x328u);
+                dmgWep = Memory::Read8(sub + 0x32Au);
+            }
+            if (life != s_prevLife || rno != s_prevRno || static_cast<int32_t>(work0) != s_prevWork0 ||
+                sub != s_prevSub) {
+                RT_LOGF(RT_TAG_RUNTIME,
+                        "[ashley-watch] life=%d/%d sub=0x%08X rno=%u/%u/%u/%u work0=%d dmgFlag=%u dmgWep=0x%02X inf=%d\n",
+                        life, maxLife, sub, (rno >> 24) & 0xFFu, (rno >> 16) & 0xFFu, (rno >> 8) & 0xFFu,
+                        rno & 0xFFu, static_cast<int32_t>(work0), dmgFlag, dmgWep, Cheats::InfiniteHealth() ? 1 : 0);
+                s_prevLife = life;
+                s_prevRno = rno;
+                s_prevWork0 = static_cast<int32_t>(work0);
+                s_prevSub = sub;
+            }
         }
     }
     // RE4_DISP_FLG=<hex> (research): bits OR'd into pG->Disp_flg (+0x58, the GameCube's DPF_* display
@@ -2561,6 +2702,110 @@ void ApplyTouchLook(uint32_t qfps) {
     }
 }
 
+namespace {
+std::atomic<float> g_touchAimYaw{0.0f};
+std::atomic<float> g_touchAimPitch{0.0f};
+// When PlWepLockCtrl last ran (steady ms): deltas sent while it is not running (the scope, a menu, the
+// first frame of aiming) are dropped instead of being saved up and applied as one jump later.
+std::atomic<int64_t> g_touchAimLastApplyMs{0};
+
+int64_t TouchAimNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+constexpr uint32_t kM3rAddr = 0x80327A34u;  // m3r (+0x00 current, +0x04 target, +0x08 step)
+
+bool TouchAimDirectEnabled() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("RE4_TOUCH_AIM_DIRECT");
+        return e == nullptr || e[0] != '0';
+    }();
+    return s_on;
+}
+} // namespace
+
+void TouchAimDelta(float yawDelta, float pitchDelta) {
+    if (TouchAimNowMs() - g_touchAimLastApplyMs.load(std::memory_order_relaxed) > 200) return;
+    if (std::isfinite(yawDelta) && yawDelta != 0.0f) {
+        float cur = g_touchAimYaw.load(std::memory_order_relaxed);
+        while (!g_touchAimYaw.compare_exchange_weak(cur, cur + yawDelta, std::memory_order_relaxed)) {
+        }
+    }
+    if (std::isfinite(pitchDelta) && pitchDelta != 0.0f) {
+        float cur = g_touchAimPitch.load(std::memory_order_relaxed);
+        while (!g_touchAimPitch.compare_exchange_weak(cur, cur + pitchDelta, std::memory_order_relaxed)) {
+        }
+    }
+}
+
+void ApplyTouchAimDelta(uint32_t pl) {
+    // Test-only: RE4_TOUCH_AIM_TEST=slow|fast injects equal total delta (0.60 rad yaw, 0.40 pitch)
+    // over 20 frames (slow) vs 4 frames (fast) once aiming starts, logging start and end angles.
+    static const int s_testMode = [] {
+        const char* e = std::getenv("RE4_TOUCH_AIM_TEST");
+        if (e == nullptr) return 0;
+        if (std::strcmp(e, "slow") == 0) return 1;
+        if (std::strcmp(e, "fast") == 0) return 2;
+        return 0;
+    }();
+    static int s_testFrames = 0;
+    static float s_testStartYaw = 0.0f, s_testStartPitch = 0.0f;
+    if (s_testMode != 0 && GuestPointer(pl)) {
+        const int totalFrames = (s_testMode == 1) ? 20 : 4;
+        if (s_testFrames == 0) {
+            uint32_t yb = 0, pb = 0;
+            if (Memory::TryRead32(pl + 0xA4u, yb)) s_testStartYaw = FloatOf(yb);
+            if (Memory::TryRead32(kM3rAddr + 4u, pb)) s_testStartPitch = FloatOf(pb);
+        }
+        if (s_testFrames < totalFrames) {
+            TouchAimDelta(0.60f / static_cast<float>(totalFrames), 0.40f / static_cast<float>(totalFrames));
+            ++s_testFrames;
+        }
+    }
+
+    g_touchAimLastApplyMs.store(TouchAimNowMs(), std::memory_order_relaxed);
+    const float dyaw = g_touchAimYaw.exchange(0.0f, std::memory_order_relaxed);
+    const float dpitch = g_touchAimPitch.exchange(0.0f, std::memory_order_relaxed);
+    if (!TouchAimDirectEnabled() || !GuestPointer(pl) || (dyaw == 0.0f && dpitch == 0.0f)) return;
+
+    if (dyaw != 0.0f) {
+        uint32_t bits = 0;
+        if (Memory::TryRead32(pl + 0xA4u, bits)) {
+            float a = FloatOf(bits) + dyaw;
+            if (std::isfinite(a)) {
+                a = std::remainder(a, 2.0f * kPi);
+                Memory::TryWrite32(pl + 0xA4u, BitsOf(a));
+            }
+        }
+    }
+    if (dpitch != 0.0f) {
+        uint32_t targetBits = 0, stepBits = 0;
+        if (Memory::TryRead32(kM3rAddr + 4u, targetBits)) {
+            const float signedPitch = AimReversed() ? -dpitch : dpitch;
+            float p = std::clamp(FloatOf(targetBits) + signedPitch, -1.0f, 1.0f);
+            if (std::isfinite(p)) {
+                Memory::TryWrite32(kM3rAddr + 4u, BitsOf(p));
+                if (Memory::TryRead32(kM3rAddr + 8u, stepBits) && FloatOf(stepBits) == 0.0f) {
+                    Memory::TryWrite32(kM3rAddr, BitsOf(p));
+                }
+            }
+        }
+    }
+    if (s_testMode != 0) {
+        const int totalFrames = (s_testMode == 1) ? 20 : 4;
+        if (s_testFrames == totalFrames) {
+            uint32_t yb = 0, pb = 0;
+            const float endYaw = Memory::TryRead32(pl + 0xA4u, yb) ? FloatOf(yb) : 0.0f;
+            const float endPitch = Memory::TryRead32(kM3rAddr + 4u, pb) ? FloatOf(pb) : 0.0f;
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "[touch-aim-test] mode=%s frames=%d dyaw=%.4f dpitch=%.4f\n",
+                    s_testMode == 1 ? "slow" : "fast", totalFrames,
+                    std::remainder(endYaw - s_testStartYaw, 2.0f * kPi), endPitch - s_testStartPitch);
+            ++s_testFrames;  // log once
+        }
+    }
+}
+
 } // namespace GameTweaks
 
 extern "C" void func_8007FC04(CpuContext* ctx);
@@ -2593,6 +2838,15 @@ extern "C" void TouchLook_CalcDepressionRatio_80089E8C(CpuContext* ctx) {
     GameTweaks::ApplyTouchLook(qfps);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80089E8C, TouchLook_CalcDepressionRatio_80089E8C, "TouchLook_CalcDepressionRatio_80089E8C");
+
+// PlWepLockCtrl 0x8013B004 (r3 cPlayer*): apply direct touch aim deltas before the game's stick
+// update and motion blend so fast swipes are not capped by [-1, 1] stick clamping or repCtr.
+extern "C" void func_8013B004(CpuContext* ctx);
+extern "C" void TouchAim_PlWepLockCtrl_8013B004(CpuContext* ctx) {
+    GameTweaks::ApplyTouchAimDelta(ctx->gpr[3]);
+    func_8013B004(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8013B004, TouchAim_PlWepLockCtrl_8013B004, "TouchAim_PlWepLockCtrl_8013B004");
 
 // Fill Screen crop and the game's display copy setup. 0x80116DF8 (no arguments) reads the crop bit
 // (*pSys word 0, kPSysCropBars) and sets the copy source and Y scale from it, but the game only calls it
@@ -2707,15 +2961,34 @@ extern "C" void func_8009FAFC(CpuContext* ctx);
 extern "C" void LifeDownSet2_8009FAFC(CpuContext* ctx) {
     constexpr uint32_t kPGPointer = 0x8043D580u;
     const uint32_t em = ctx->gpr[3];
+    const int32_t dmgArg = static_cast<int32_t>(ctx->gpr[4]);
+    const uint32_t callerLr = ctx->lr;
     uint32_t pG = 0, lifeAddr = 0;
-    if (Cheats::InfiniteHealth() && !GameTweaks::SpeedrunMode() && Memory::Contains(em + 0x100u, 1u) &&
+    uint8_t emId = 0xFFu;
+    if (Memory::Contains(em + 0x100u, 1u)) emId = Memory::Read8(em + 0x100u);
+    if (Cheats::InfiniteHealth() && !GameTweaks::SpeedrunMode() && emId != 0xFFu &&
         Memory::TryRead32(kPGPointer, pG) && Memory::Contains(pG + 0x4FB4u, 8u)) {
-        const uint8_t id = Memory::Read8(em + 0x100u);
-        lifeAddr = id == 0 ? pG + 0x4FB4u : (id <= 0xDu ? pG + 0x4FB8u : 0u);
+        lifeAddr = emId == 0 ? pG + 0x4FB4u : (emId <= 0xDu ? pG + 0x4FB8u : 0u);
     }
     // Only a living target is refilled: a hit on a player already at 0 (dying) changes nothing.
     const bool alive = lifeAddr != 0 && static_cast<int16_t>(Memory::Read16(lifeAddr)) > 0;
+    int16_t ashBefore = -1;
+    uint32_t pGLog = 0;
+    static const bool s_logAshley = [] {
+        const char* e = std::getenv("RE4_LOG_ASHLEY_LIFE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_logAshley && emId >= 1u && emId <= 0xDu && Memory::TryRead32(kPGPointer, pGLog) &&
+        Memory::Contains(pGLog + 0x4FB8u, 2u)) {
+        ashBefore = static_cast<int16_t>(Memory::Read16(pGLog + 0x4FB8u));
+    }
     func_8009FAFC(ctx);
+    if (s_logAshley && emId >= 1u && emId <= 0xDu && Memory::Contains(pGLog + 0x4FB8u, 2u)) {
+        const auto ashAfter = static_cast<int16_t>(Memory::Read16(pGLog + 0x4FB8u));
+        RT_LOGF(RT_TAG_RUNTIME,
+                "[ashley-life] LifeDownSet2 lr=0x%08X em=0x%08X id=%u dmg=%d before=%d after=%d alive=%d inf=%d\n",
+                callerLr, em, emId, dmgArg, ashBefore, ashAfter, alive ? 1 : 0, Cheats::InfiniteHealth() ? 1 : 0);
+    }
     if (!alive) {
         return;
     }

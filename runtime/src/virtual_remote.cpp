@@ -1603,14 +1603,40 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
         }
         // Gyro Aim (Android): gated on native aiming from any source (physical gamepad R/L, touch,
         // keyboard, mouse, or Toggle Aim), not only touch.aiming().
-        const float gx = g_gyroAim[0].load(std::memory_order_relaxed);
-        const float gy = g_gyroAim[1].load(std::memory_order_relaxed);
-        if ((gx != 0.0f || gy != 0.0f) &&
-            ((intent.cl & (kClL | kClR)) != 0 || GameTweaks::PlayerAiming()) &&
-            !GameTweaks::MenuScreen()) {
+        float gx = g_gyroAim[0].load(std::memory_order_relaxed);
+        float gy = g_gyroAim[1].load(std::memory_order_relaxed);
+        // Test-only: RE4_FAKE_GYRO=<x>,<y> feeds a synthetic gyro tilt and logs the gate state.
+        static const struct FakeGyro {
+            bool on = false;
+            float x = 0.0f;
+            float y = 0.0f;
+        } s_fakeGyro = [] {
+            FakeGyro fg;
+            if (const char* e = std::getenv("RE4_FAKE_GYRO"); e != nullptr && *e != '\0') {
+                if (std::sscanf(e, "%f,%f", &fg.x, &fg.y) == 2) fg.on = true;
+            }
+            return fg;
+        }();
+        if (s_fakeGyro.on) {
+            gx = s_fakeGyro.x;
+            gy = s_fakeGyro.y;
+        }
+        const bool gyroAimGate = (intent.cl & (kClL | kClR)) != 0 || GameTweaks::PlayerAiming();
+        const bool gyroMenuGate = GameTweaks::MenuScreen();
+        if ((gx != 0.0f || gy != 0.0f) && gyroAimGate && !gyroMenuGate) {
             const float gyGame = GameTweaks::AimReversed() ? -gy : gy;
             intent.lStick[0] = std::clamp(intent.lStick[0] + gx, -1.0f, 1.0f);
             intent.lStick[1] = std::clamp(intent.lStick[1] + gyGame, -1.0f, 1.0f);
+        }
+        if (s_fakeGyro.on) {
+            static uint32_t s_fgTick = 0;
+            if (++s_fgTick % 30u == 0u) {
+                RT_LOGF(RT_TAG_RUNTIME,
+                        "[gyro-test] room=%04X cl=%04X plAim=%d menu=%d applied=%d lstick=(%.2f,%.2f)\n",
+                        GameTweaks::CurrentRoom(), intent.cl, GameTweaks::PlayerAiming() ? 1 : 0,
+                        gyroMenuGate ? 1 : 0, (gyroAimGate && !gyroMenuGate) ? 1 : 0,
+                        intent.lStick[0], intent.lStick[1]);
+            }
         }
         ApplyMouseMotionLocked(intent);
         ApplyWheelZoomLocked(intent);
@@ -1669,6 +1695,24 @@ bool Sample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
             if ((qte & (Cheats::kQteStickL | Cheats::kQteStickR)) != 0) {
                 intent.lStick[0] = (qte & Cheats::kQteStickL) ? -1.0f : 1.0f;  // the gacha's flick
                 intent.lStick[1] = 0.0f;
+            }
+        }
+        static const bool s_logRockSample = [] {
+            const char* e = std::getenv("RE4_LOG_ROCK_SPRINT");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        if (s_logRockSample) {
+            uint32_t actWord = 0;
+            if (Memory::TryRead32(0x803295E4u, actWord)) {
+                const uint8_t disp = static_cast<uint8_t>(actWord >> 16);
+                if (disp == 2u || disp == 3u || disp == 4u) {
+                    const uint64_t tap = g_tapQteNs.load(std::memory_order_relaxed);
+                    const int64_t tapAgeMs = tap ? static_cast<int64_t>((nowNs - tap) / 1'000'000ull) : -1;
+                    RT_LOGF(RT_TAG_RUNTIME,
+                            "[rock-sample] ms=%llu disp=%u qteAct=%d qte=0x%x cl=0x%04x tapAge=%lld\n",
+                            static_cast<unsigned long long>(nowNs / 1'000'000ull), disp, qteActive ? 1 : 0,
+                            qte, intent.cl, static_cast<long long>(tapAgeMs));
+                }
             }
         }
         // Binoculars: D-pad up/down zoom only under the RE4_SCOPE_TOUCH_ZOOM=0 kill switch.

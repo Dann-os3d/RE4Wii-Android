@@ -44,9 +44,75 @@ if ($Mode -eq 'configure') {
 }
 if ($Mode -eq 'build') {
     $ErrorActionPreference = 'Continue'
-    & $cmake --build $bd --target WiiCompiled --parallel $Jobs -- -k 0 2>&1 |
-        ForEach-Object { "$_" } | Out-File (Join-Path $logs 'build.log') -Encoding utf8
-    "build exit $LASTEXITCODE"; exit $LASTEXITCODE
+    # Full output goes to build.log. The console shows one progress line, redrawn in place (bar,
+    # percent, ninja's done/total, elapsed time, an estimate of the time left, the current step),
+    # and every error line at once.
+    # The log is opened shared (an editor or a build still exiting may hold it); if it is locked, the
+    # run writes build-<time>.log instead.
+    $logPath = Join-Path $logs 'build.log'
+    try { $fs = New-Object IO.FileStream($logPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) }
+    catch {
+        $logPath = Join-Path $logs ('build-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+        $fs = New-Object IO.FileStream($logPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    }
+    $log = New-Object IO.StreamWriter($fs, (New-Object Text.UTF8Encoding($true)))
+    $logShown = 'generated/logs/' + (Split-Path $logPath -Leaf)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $E = [char]27
+    $c = @{ Bar = "$E[38;5;39m"; Rest = "$E[38;5;238m"; Pct = "$E[1;97m"; Dim = "$E[38;5;245m"; Ok = "$E[38;5;78m";
+            Bad = "$E[38;5;203m"; Off = "$E[0m" }
+    $oldEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+    $state = @{ Errors = 0; Drawn = $false; Steps = 0 }
+    function Format-Span([double]$s) {
+        $t = [TimeSpan]::FromSeconds([math]::Max(0, $s))
+        if ($t.TotalHours -ge 1) { '{0}:{1:00}:{2:00}' -f [int][math]::Floor($t.TotalHours), $t.Minutes, $t.Seconds }
+        else { '{0:00}:{1:00}' -f $t.Minutes, $t.Seconds }
+    }
+    function Clear-Line { [Console]::Write("`r$E[2K") }
+    function Get-Width { try { [Console]::WindowWidth } catch { 120 } }
+    [Console]::Write("$E[?25l")
+    try {
+        & $cmake --build $bd --target WiiCompiled --parallel $Jobs -- -k 0 2>&1 | ForEach-Object {
+            $line = "$_"
+            $log.WriteLine($line)
+            if ($line -match '^\[(\d+)/(\d+)\]\s*(.*)$') {
+                $done = [int]$Matches[1]; $total = [int]$Matches[2]; $state.Steps = $total
+                $frac = if ($total -gt 0) { [math]::Min(1.0, [double]$done / $total) } else { 0.0 }
+                $el = $sw.Elapsed.TotalSeconds
+                $left = if ($done -ge 3 -and $el -ge 5) { '~' + (Format-Span ($el * ($total - $done) / $done)) + ' left' } else { 'estimating' }
+                $width = 28
+                $fill = [int][math]::Floor($width * $frac)
+                $bar = "$($c.Bar)$([string][char]0x2588 * $fill)$($c.Rest)$([string][char]0x2591 * ($width - $fill))$($c.Off)"
+                $info = '{0,3}%' -f [int][math]::Floor(100 * $frac)
+                $meta = "$done/$total  $([char]0x00B7)  $(Format-Span $el)  $([char]0x00B7)  $left"
+                $what = Split-Path (($Matches[3] -replace '^(Building \S+ object|Linking \S+( \S+)? (library|executable)?)\s*', '')) -Leaf
+                $room = (Get-Width) - 1 - (2 + $width + 2 + $info.Length + 2 + $meta.Length + 2)
+                $tail = if ($room -gt 8) { if ($what.Length -gt $room) { '...' + $what.Substring($what.Length - $room + 3) } else { $what } } else { '' }
+                Clear-Line
+                [Console]::Write("  $bar  $($c.Pct)$info$($c.Off)  $($c.Dim)$meta$($c.Off)  $($c.Rest)$tail$($c.Off)")
+                $state.Drawn = $true
+            } elseif ($line -match '^FAILED:|\berror\b|: fatal ') {
+                $state.Errors++
+                if ($state.Drawn) { Clear-Line; $state.Drawn = $false }
+                [Console]::WriteLine("  $($c.Bad)$line$($c.Off)")
+            }
+        }
+            $code = $LASTEXITCODE
+    } finally {
+        if ($log) { $log.Dispose() }
+        if ($state.Drawn) { Clear-Line }
+        [Console]::Write("$E[?25h")
+    }
+    $time = Format-Span $sw.Elapsed.TotalSeconds
+    if ($code -eq 0) {
+        [Console]::WriteLine("  $($c.Ok)$([char]0x2714) Android build done$($c.Off)  $($c.Dim)$time  $([char]0x00B7)  $($state.Steps) steps$($c.Off)")
+    } else {
+        [Console]::WriteLine("  $($c.Bad)$([char]0x2716) Android build failed (exit $code)$($c.Off)  $($c.Dim)$time  $([char]0x00B7)  $($state.Errors) error lines  $([char]0x00B7)  $logShown$($c.Off)")
+    }
+    [Console]::OutputEncoding = $oldEncoding
+    "build exit $code"
+    exit $code
 }
 if ($Mode -eq 'stage10') {
     $strip = Join-Path $Ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'

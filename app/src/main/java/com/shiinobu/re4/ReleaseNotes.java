@@ -35,6 +35,17 @@ final class ReleaseNotes {
     }
 
     private static final Entry[] ALL = {
+        new Entry("2.1", "Fixes from the 2.0 reports", "2026-12-05",
+                new String[] {},
+                new String[] {
+                    "Infinite Health keeps Ashley alive when Leon's shotgun or rifle hits her or an explosion catches her: she falls and gets back up instead of dying.",
+                    "A crash some time after loading a save with a large Leon mod (for example Leon RE4R) while Leon wears Special Costume 2.",
+                    "Touch aiming follows the finger: a fast swipe now moves the sight as far as a slow swipe of the same length. Aim Sensitivity still applies; the scope works as before.",
+                    "OpenGL ES renderer: no more compiling every shader again at each start; shaders are built when the game first needs them."},
+                new String[] {
+                    "Separate Ways boulder chase: Easy QTE and Auto QTE may still not be enough on some phones. Being looked into.",
+                    "Play As: in the rope cut scene after Del Lago, the character's face can look see-through. Being looked into.",
+                    "Gyro Aim does not work in the shooting range minigame yet."}),
         new Entry("2.0", "Settings redesign, mods, smoother 60 FPS", "2026-12-02",
                 new String[] {
                     "Settings redesigned with tabs on the left, sub-tabs per section, and an info button (i) on every setting explaining what it does.",

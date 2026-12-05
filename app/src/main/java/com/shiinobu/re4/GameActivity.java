@@ -49,6 +49,7 @@ public final class GameActivity extends SDLActivity
     /** A gamepad key of a pad Android lists only as buttons (dispatchKeyEvent): SDL_GamepadButton, 30/31 = L2/R2. */
     static native void nativeButtonsPad(int sdlButton, boolean down, String name);
     static native void nativeTouchLook(float yawDelta, float lookUp, boolean held);
+    static native void nativeTouchAimDelta(float yawDelta, float pitchDelta);
 
     /** The Display menu: aspect, render scale (480 lines per 1x), FPS counter (DisplaySettings). */
     static native void nativeApplyDisplaySettings(int aspect, float renderScale, boolean showFps,
@@ -1374,6 +1375,16 @@ public final class GameActivity extends SDLActivity
             nativeTouchLook(yawDelta, lookUp, held);
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "touch look bridge missing from libmain.so", e);
+        }
+    }
+
+    @Override
+    public void onTouchAimDelta(float yawDelta, float pitchDelta) {
+        if (!nativeReady) return;
+        try {
+            nativeTouchAimDelta(yawDelta, pitchDelta);
+        } catch (UnsatisfiedLinkError e) {
+            Log.e(TAG, "touch aim bridge missing from libmain.so", e);
         }
     }
 

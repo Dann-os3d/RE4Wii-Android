@@ -67,6 +67,8 @@ final class TouchControlsView extends View {
     private static final float CAMERA_HOLD_MIN_TILT = 0.15f;
     /** Swipe: radians Leon turns for a sideways drag one screen height long, at sensitivity 100%. */
     private static final float SWIPE_TURN = (float) Math.PI;
+    /** Touch aim: a drag of the view's height moves the sight this much of its -1..1 pitch range. */
+    private static final float AIM_PITCH_PER_HEIGHT = 2f;
     /** Swipe: a vertical drag this share of the screen height from where the finger landed tilts the
      *  camera fully up or down (divided by the sensitivity); past it the centre trails the finger. */
     private static final float SWIPE_PITCH_RANGE = 0.25f;
@@ -84,6 +86,9 @@ final class TouchControlsView extends View {
         /** Touch camera, Swipe: yawDelta radians to turn the player (+ left), lookUp -1..1 the pitch
          *  held while held (+1 as the stick pushed up). */
         void onTouchLook(float yawDelta, float lookUp, boolean held);
+        /** Touch aim while aiming (not the scope): yawDelta radians (+ left), pitchDelta in the
+         *  sight's -1..1 range (+ up), both from the drag distance. */
+        void onTouchAimDelta(float yawDelta, float pitchDelta);
         void onMenu();
         /** A tap on the game while its menus are up (menu mode), as fractions of the view. */
         void onTap(float x, float y);
@@ -1213,7 +1218,16 @@ final class TouchControlsView extends View {
         final float h = getHeight();
         if (dt <= 0 || h <= 0 || rightStick.finger >= 0) return;
         final float scale = 1000f / (dt * h * CAMERA_FULL_SPEED);
-        if (aiming()) {
+        if (aiming() && !zoomView && listener != null) {
+            // Aim follows the finger like a mouse (#70): the drag distance turns the aim directly in
+            // PlWepLockCtrl (game_tweaks.cpp ApplyTouchAimDelta), so a fast swipe is no longer capped
+            // by the stick's full tilt. The scope keeps the stick path below.
+            aimX = aimY = 0f;
+            rightStick.valueX = rightStick.valueY = 0f;
+            final float yaw = -(x - cameraLastX) / h * SWIPE_TURN * aimSensitivity;
+            final float pitch = -(y - cameraLastY) / h * AIM_PITCH_PER_HEIGHT * aimSensitivity;
+            listener.onTouchAimDelta(yaw, pitch);
+        } else if (aiming()) {
             // RE4's sight is a rate control: the drag speed is the tilt, analog, the finger's way.
             aimX = aimAxis((x - cameraLastX) * scale * aimSensitivity);
             aimY = aimAxis((y - cameraLastY) * scale * aimSensitivity);
