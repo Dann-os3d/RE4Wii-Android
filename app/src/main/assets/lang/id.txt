@@ -103,9 +103,10 @@ Not available: needs Android 12 or newer with a thermal sensor report.	Tidak ter
 Touch Controls	Kontrol Sentuh
 The on-screen Classic Controller.	Classic Controller di layar.
 Button Style	Gaya Tombol
-Modern: clean monochrome icons. Item Liquid: glossy black liquid gamepad style with controller X/A/B/Y & analog sticks, curved ergonomic L/R triggers, and thin rounded rectangle utility buttons.	Modern: ikon monokrom polos. Item Liquid: gaya gamepad hitam mengilap dengan tombol X/A/B/Y & stik analog, trigger L/R melengkung, dan tombol tipis membulat.
-Modern	Modern
-Item Liquid	Item Liquid
+Line Art: white line pictures with rings. Minimal: clean monochrome icons (the 2.0 look). Liquid: glossy black liquid gamepad style with controller X/A/B/Y & analog sticks, curved ergonomic L/R triggers, and thin rounded rectangle utility buttons.	Line Art: gambar garis putih dengan lingkaran. Minimal: ikon monokrom polos (tampilan 2.0). Liquid: gaya gamepad hitam mengilap dengan tombol X/A/B/Y & stik analog, trigger L/R melengkung, dan tombol tipis membulat.
+Line Art	Line Art
+Minimal	Minimal
+Liquid	Liquid
 Touch Control Opacity	Transparansi Kontrol Sentuh
 Touch Control Layout	Tata Letak Kontrol Sentuh
 Move and resize the controls while playing: Back > Edit Controls Layout.	Pindah dan ubah ukuran kontrol saat main: Kembali > Edit Controls Layout.
@@ -1190,4 +1191,12 @@ Speedrun Mode: shows Loadless Time (LRT), In-Game Time (IGT, keeps running throu
 Speedrun LiveSplit layout: full panel with split list, green/red delta vs personal best, gold best segments, previous segment, sum of best (saved to speedrun-pb.json), per-clock pause rules, color themes, and placement inside the 4:3 / 16:9 game picture.	Tata letak LiveSplit Speedrun: panel lengkap berisi daftar split, selisih hijau/merah terhadap rekor pribadi, segmen terbaik emas, segmen sebelumnya, jumlah terbaik (disimpan di speedrun-pb.json), aturan jeda per jam, tema warna, dan penempatan di dalam gambar game 4:3 / 16:9.
 Present Every Refresh (recording / streaming) in Settings > Performance and F10: re-presents the last frame on idle display refreshes so screen recordings and live streams stay smooth (off by default).	Tampilkan Tiap Refresh (rekam / streaming) di Pengaturan > Performa dan F10: menampilkan ulang frame terakhir pada refresh kosong agar rekaman layar dan live streaming tetap mulus (mati secara bawaan).
 Keyboard & Mouse on Android: right-click aiming on combo keyboard+mouse dongles no longer triggers a stray Enter / OK press.	Keyboard & Mouse di Android: membidik klik kanan pada dongle kombo keyboard+mouse tidak lagi memicu tekanan Enter / OK nyasar.
+Keyboard & Mouse on Android: a right click on combo keyboard+mouse dongles no longer presses OK in the attache case.	Keyboard & Mouse di Android: klik kanan pada dongle kombo keyboard+mouse tidak lagi menekan OK di attache case.
+Touch Button Style: new Line Art pictures (by datfooldive) are the default for everyone; the 2.0 icons are now called Minimal, and Item Liquid is now Liquid (Settings > Controls > Touch).	Gaya Tombol Sentuh: gambar Line Art baru (oleh datfooldive) jadi default untuk semua; ikon 2.0 sekarang bernama Minimal, dan Item Liquid sekarang Liquid (Settings > Controls > Touch).
+Speedrun timer: a save loaded near the end now also stops the timer at the chosen end point instead of running through the credits.	Timer speedrun: save yang di-load menjelang akhir kini juga menghentikan timer di titik akhir yang dipilih, tidak terus berjalan sampai credits.
 Keyboard & Mouse: aiming with the mouse inside a rifle scope or binoculars is now smooth instead of jumping in coarse steps.	Keyboard & Mouse: membidik dengan mouse di dalam scope senapan atau teropong kini mulus tanpa melompat kasar.
+Play As: in the rope cutscene after Del Lago, the stand-in character's face no longer turns see-through.	Play As: di cutscene tali setelah Del Lago, wajah karakter pengganti tidak lagi tembus pandang.
+Infinite Health: survives heavy single hits larger than remaining health (such as Krauser's knife on Professional); instant-death moves still kill as before.	Darah Tak Terbatas: tetap bertahan dari satu serangan berat yang lebih besar dari sisa darah (seperti pisau Krauser di Professional); serangan mati instan tetap membunuh seperti biasa.
+Game Language	Bahasa Game
+In-game text and subtitles from the US disc (voices stay English). Takes effect after restarting the game.	Teks dan subtitle dalam game dari disc US (suara tetap bahasa Inggris). Berlaku setelah game dimulai ulang.
+Game Language: choose Spanish, French, German, Italian, or Japanese text from the US disc (voices stay English; restart to apply).	Bahasa Game: pilih teks Spanyol, Prancis, Jerman, Italia, atau Jepang dari disc US (suara tetap bahasa Inggris; mulai ulang untuk menerapkan).

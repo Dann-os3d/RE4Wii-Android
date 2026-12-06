@@ -73,5 +73,7 @@ uint32_t QtePromptButtons();
 // adds the cleared-game weapons to the merchant's stock; max money holds the pesetas at 99,999,999.
 // Auto aim sets the game's own lock-on option (Config_flg CFG_LOCK_ON), cleared once when turned off.
 void Apply();
+// One-Shot Kills pre-damage step, called from the single LifeDownSet2 (0x8009FAFC) native hook.
+void ApplyOneShotBeforeDamage(uint32_t model);
 
 } // namespace Cheats

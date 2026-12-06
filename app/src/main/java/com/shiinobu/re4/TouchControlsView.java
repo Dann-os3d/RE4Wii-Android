@@ -254,7 +254,7 @@ final class TouchControlsView extends View {
             picture(com.shiinobu.re4.R.drawable.touch_pad_right)};
     }
 
-    // Modern style's pictures (res/drawable-nodpi/touch_*.png). A control without one (Home), or whose picture
+    // Line Art style's pictures (res/drawable-nodpi/touch_*.png, PR #84). A control without one (Home), or whose picture
     // failed to load, keeps its vector face. A shows the pistol instead of the hand while aiming: it fires then.
     private final android.util.SparseArray<Bitmap> pictures = new android.util.SparseArray<>();
     private final Bitmap firePicture;
@@ -262,7 +262,7 @@ final class TouchControlsView extends View {
     private final Bitmap[] padPictures;  // up, down, left, right
 
     private boolean padPictured() {
-        if (style != STYLE_MODERN) return false;
+        if (style != STYLE_LINE_ART) return false;
         for (Bitmap b : padPictures) if (b == null) return false;
         return true;
     }
@@ -275,15 +275,15 @@ final class TouchControlsView extends View {
         }
     }
 
-    /** The picture b shows in Modern style now, or null for its vector face. */
+    /** The picture b shows in Line Art style now, or null for its vector face. */
     private Bitmap pictureOf(Button b) {
-        if (style != STYLE_MODERN) return null;
+        if (style != STYLE_LINE_ART) return null;
         if (b.bit == A && aiming() && firePicture != null) return firePicture;
         return pictures.get(b.bit);
     }
 
     private boolean stickPictures(int id) {
-        return style == STYLE_MODERN && wellPictures[id] != null && knobPictures[id] != null;
+        return style == STYLE_LINE_ART && wellPictures[id] != null && knobPictures[id] != null;
     }
 
     void setListener(Listener listener) { this.listener = listener; }
@@ -305,11 +305,13 @@ final class TouchControlsView extends View {
 
     boolean fixedStick() { return fixedStick; }
 
-    /** Button faces: Modern (pictures, default), Classic (colored letters), or Item Liquid (black glossy gamepad). */
-    static final int STYLE_MODERN = 0, STYLE_CLASSIC = 1, STYLE_ITEM_LIQUID = 2;
-    private int style = STYLE_MODERN;
+    /** Button faces: Line Art (pictures, default), Modern (vector icons, shown as "Minimal"), Classic (colored
+     * letters, not offered) or Liquid (black glossy gamepad). Line Art draws Modern's vector face where it has no
+     * picture. */
+    static final int STYLE_MODERN = 0, STYLE_CLASSIC = 1, STYLE_ITEM_LIQUID = 2, STYLE_LINE_ART = 3;
+    private int style = STYLE_LINE_ART;
     void setStyle(int style) {
-        final int clamped = style >= STYLE_MODERN && style <= STYLE_ITEM_LIQUID ? style : STYLE_MODERN;
+        final int clamped = style >= STYLE_MODERN && style <= STYLE_LINE_ART ? style : STYLE_LINE_ART;
         if (this.style == clamped) return;
         this.style = clamped;
         layoutControls(getWidth(), getHeight());
@@ -1568,7 +1570,7 @@ final class TouchControlsView extends View {
             final float unit = b.r / 38f;
             final float halfW = (b.halfWidth > b.r * 1.01f ? b.halfWidth : 40f * unit) + 4f * unit;
             // the picture (A's hand or pistol) is part of the look the sprite keeps
-            final int look = (down ? 1 : 0) | (b.bit == A && style == STYLE_MODERN && aiming() ? 2 : 0);
+            final int look = (down ? 1 : 0) | (b.bit == A && style == STYLE_LINE_ART && aiming() ? 2 : 0);
             sprite(canvas, key(1, b.bit, look), b.x, b.y, halfW, 42f * unit, true,
                     (c, x, y) -> drawButton(c, b, x, y));
         }

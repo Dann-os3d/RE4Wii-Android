@@ -2085,6 +2085,44 @@ uint32_t DvdGetDrsPart0Size(const std::string& dvdPath) {
 // a read through a file info that was never opened names it (DvdReadFatal).
 extern "C" void func_80182E54(CpuContext* ctx);
 std::string g_lastMissingPath;
+namespace {
+// Finds the 3-character language folder offset inside "SS/<lang>/..." or "Etc/<lang>/..." (with optional
+// leading '/'), returning npos when the path is not a non-English localized path.
+size_t LocalizedLangDirOffset(const std::string& path, bool& isSubScreen) {
+    isSubScreen = false;
+    size_t pos = 0;
+    if (pos < path.size() && (path[pos] == '/' || path[pos] == '\\')) ++pos;
+    auto eq3 = [&](size_t off, const char* s) {
+        if (off + 3 > path.size()) return false;
+        for (size_t i = 0; i < 3; ++i) {
+            if (std::tolower(static_cast<unsigned char>(path[off + i])) != s[i]) return false;
+        }
+        return true;
+    };
+    size_t langOff = std::string::npos;
+    if (pos + 7 < path.size() &&
+        std::tolower(static_cast<unsigned char>(path[pos])) == 's' &&
+        std::tolower(static_cast<unsigned char>(path[pos + 1])) == 's' &&
+        (path[pos + 2] == '/' || path[pos + 2] == '\\')) {
+        isSubScreen = true;
+        langOff = pos + 3;
+    } else if (pos + 8 < path.size() && eq3(pos, "etc") &&
+               (path[pos + 3] == '/' || path[pos + 3] == '\\')) {
+        langOff = pos + 4;
+    } else {
+        return std::string::npos;
+    }
+    if (langOff + 3 >= path.size() || (path[langOff + 3] != '/' && path[langOff + 3] != '\\')) {
+        return std::string::npos;
+    }
+    if (eq3(langOff, "ger") || eq3(langOff, "fra") || eq3(langOff, "esp") ||
+        eq3(langOff, "ita") || eq3(langOff, "jpn")) {
+        return langOff;
+    }
+    return std::string::npos;
+}
+}  // namespace
+
 extern "C" void Dvd_ConvertPathToEntrynum_80182E54(CpuContext* ctx) {
     const uint32_t pathPtr = ctx->gpr[3];
     const uint32_t caller = static_cast<uint32_t>(ctx->lr);
@@ -2097,6 +2135,56 @@ extern "C" void Dvd_ConvertPathToEntrynum_80182E54(CpuContext* ctx) {
         path.push_back(static_cast<char>(c));
     }
     if (static_cast<int32_t>(ctx->gpr[3]) >= 0) return;
+
+    // Localized file missing on the US disc (e.g. SS/{ger,fra,esp,ita}/chapter.dat, tel*.fcv, title.snd,
+    // or Etc/<lang>/...): retry under eng (and cmn for SS/) without mutating the caller's path buffer.
+    static const bool s_langFallback = [] {
+        const char* e = std::getenv("RE4_LANG_FALLBACK");
+        return e == nullptr || e[0] != '0';
+    }();
+    bool isSubScreen = false;
+    const size_t langOff = s_langFallback ? LocalizedLangDirOffset(path, isSubScreen) : std::string::npos;
+    if (langOff != std::string::npos && Memory::Contains(pathPtr + static_cast<uint32_t>(langOff), 3u)) {
+        const uint8_t orig[3] = {
+            Memory::Read8(pathPtr + static_cast<uint32_t>(langOff)),
+            Memory::Read8(pathPtr + static_cast<uint32_t>(langOff) + 1u),
+            Memory::Read8(pathPtr + static_cast<uint32_t>(langOff) + 2u),
+        };
+        const char* fallbacks[2] = {"eng", isSubScreen ? "cmn" : nullptr};
+        for (const char* fb : fallbacks) {
+            if (!fb) break;
+            Memory::Write8(pathPtr + static_cast<uint32_t>(langOff), static_cast<uint8_t>(fb[0]));
+            Memory::Write8(pathPtr + static_cast<uint32_t>(langOff) + 1u, static_cast<uint8_t>(fb[1]));
+            Memory::Write8(pathPtr + static_cast<uint32_t>(langOff) + 2u, static_cast<uint8_t>(fb[2]));
+            ctx->gpr[3] = pathPtr;
+            ctx->lr = caller;
+            func_80182E54(ctx);
+            if (static_cast<int32_t>(ctx->gpr[3]) >= 0) {
+                Memory::Write8(pathPtr + static_cast<uint32_t>(langOff), orig[0]);
+                Memory::Write8(pathPtr + static_cast<uint32_t>(langOff) + 1u, orig[1]);
+                Memory::Write8(pathPtr + static_cast<uint32_t>(langOff) + 2u, orig[2]);
+                std::string resolved = path;
+                resolved[langOff] = fb[0];
+                resolved[langOff + 1] = fb[1];
+                resolved[langOff + 2] = fb[2];
+                RT_LOGF(RT_TAG_DVD, "language fallback: %s -> %s (entry %d, caller %08X)\n",
+                        path.c_str(), resolved.c_str(), static_cast<int32_t>(ctx->gpr[3]), caller);
+                return;
+            }
+        }
+        Memory::Write8(pathPtr + static_cast<uint32_t>(langOff), orig[0]);
+        Memory::Write8(pathPtr + static_cast<uint32_t>(langOff) + 1u, orig[1]);
+        Memory::Write8(pathPtr + static_cast<uint32_t>(langOff) + 2u, orig[2]);
+        ctx->gpr[3] = static_cast<uint32_t>(-1);
+    }
+
+    static const bool s_logMissing = [] {
+        const char* e = std::getenv("RE4_LOG_MISSING_DVD");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_logMissing) {
+        RT_LOGF(RT_TAG_DVD, "missing path: %s (caller %08X)\n", path.c_str(), caller);
+    }
     char where[24];
     std::snprintf(where, sizeof where, " (caller %08X)", caller);
     static std::mutex s_mutex;

@@ -629,10 +629,15 @@ final class AppSettings {
     boolean haptics() { return prefs.getBoolean("haptics", true); }
     void setHaptics(boolean on) { edit().putBoolean("haptics", on).commit(); }
     boolean touchCamera() { return prefs.getBoolean("touch_camera", false); }
-    /** TouchControlsView.STYLE_MODERN (default) or STYLE_ITEM_LIQUID; anything else (Classic) is Modern. */
+    /** TouchControlsView.STYLE_LINE_ART (default), STYLE_MODERN ("Minimal") or STYLE_ITEM_LIQUID; Classic is Line
+     * Art. 2.1 moves everyone to Line Art once (touch_style_21); a style picked after that stays. */
     int touchStyle() {
-        return prefs.getInt("touch_style_re4", TouchControlsView.STYLE_MODERN) == TouchControlsView.STYLE_ITEM_LIQUID
-                ? TouchControlsView.STYLE_ITEM_LIQUID : TouchControlsView.STYLE_MODERN;
+        if (!prefs.getBoolean("touch_style_21", false)) {
+            edit().putInt("touch_style_re4", TouchControlsView.STYLE_LINE_ART).putBoolean("touch_style_21", true).commit();
+        }
+        final int style = prefs.getInt("touch_style_re4", TouchControlsView.STYLE_LINE_ART);
+        return style == TouchControlsView.STYLE_ITEM_LIQUID || style == TouchControlsView.STYLE_MODERN
+                ? style : TouchControlsView.STYLE_LINE_ART;
     }
     void setTouchStyle(int style) { edit().putInt("touch_style_re4", style).commit(); }
     /** TouchIcons.COLOR_*: gold, red, blue or white; A, B, X and Y keep their own colours. */
@@ -904,6 +909,34 @@ final class AppSettings {
     /** The launcher's language: Tr.AUTO (from the phone's region), Tr.ENGLISH or Tr.INDONESIAN. */
     int language() { return prefs.getInt("language", Tr.AUTO); }
     void setLanguage(int language) { edit().putInt("language", language).commit(); }
+
+    /**
+     * In-game text language from the US disc: 0 English (default), 1 es, 2 fr, 3 de, 4 it, 5 ja, 6 Auto.
+     * Old configs without the key stay 0 (English). Takes effect after restarting the game.
+     */
+    int gameLanguage() { return Math.max(0, Math.min(6, prefs.getInt("game_language", 0))); }
+    void setGameLanguage(int lang) { edit().putInt("game_language", Math.max(0, Math.min(6, lang))).commit(); }
+
+    /** Resolved Wii pSys->language string ("0" jpn, "1" eng, "3" ger, "4" fra, "5" esp, "6" ita) for RE4_GAME_LANGUAGE. */
+    String gameLanguageEnv() {
+        switch (gameLanguage()) {
+            case 1: return "5";  // Español -> esp
+            case 2: return "4";  // Français -> fra
+            case 3: return "3";  // Deutsch -> ger
+            case 4: return "6";  // Italiano -> ita
+            case 5: return "0";  // 日本語 -> jpn
+            case 6: {            // Auto -> phone locale
+                final String code = java.util.Locale.getDefault().getLanguage();
+                if ("es".equals(code)) return "5";
+                if ("fr".equals(code)) return "4";
+                if ("de".equals(code)) return "3";
+                if ("it".equals(code)) return "6";
+                if ("ja".equals(code)) return "0";
+                return "1";
+            }
+            default: return "1"; // English
+        }
+    }
 
     /** The build whose release notes the player has seen ("" before the first). */
     String notesSeen() { return prefs.getString("notes_seen", ""); }

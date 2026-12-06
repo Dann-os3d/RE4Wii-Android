@@ -592,6 +592,8 @@ public final class GameActivity extends SDLActivity
             android.system.Os.setenv("RE4_60FPS", s.sixtyFpsEnv(), true);
             // Display > 4:3 Full Screen: display_settings.cpp stretches the 4:3 picture to the screen.
             android.system.Os.setenv("RE4_STRETCH_43", s.aspectMode() == AppSettings.ASPECT_4_3_FULL ? "1" : "0", true);
+            // Display > Game Language: game_tweaks.cpp reads RE4_GAME_LANGUAGE at boot (US disc languages).
+            android.system.Os.setenv("RE4_GAME_LANGUAGE", s.gameLanguageEnv(), true);
         } catch (android.system.ErrnoException e) {
             Log.e(TAG, "RE4_60FPS not set", e);
         }

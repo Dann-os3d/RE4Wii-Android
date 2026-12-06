@@ -2227,7 +2227,7 @@ struct GameOptionDefault {
     double value;
 };
 constexpr GameOptionDefault kGameOptionDefaults[] = {
-    {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
+    {"real_widescreen", 0},   {"game_language", 0},     {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
     {"remake_features", 1},   {"quick_slots", 0},         {"gecko_asm", 0},         {"macro_buttons", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
     {"speedrun_shows", 31},   {"speedrun_pauses", 7},     {"speedrun_pause_igt", 6}, {"speedrun_pause_rta", 0},
@@ -2263,6 +2263,7 @@ bool g_cheatsFromConfig = false;
 int g_startTextureFilter = 0;
 int g_startRemakeFeatures = 0;
 int g_startQuickSlots = 0;
+int g_startGameLanguage = 0;
 
 #if defined(__ANDROID__)
 // Android: AppSettings (SharedPreferences) owns every option except keyboard / mouse (which F10 owns
@@ -2274,6 +2275,7 @@ std::unordered_map<std::string, double> g_pendingAppOptions;
 bool g_startTextureFilterSet = false;
 bool g_startRemakeFeaturesSet = false;
 bool g_startQuickSlotsSet = false;
+bool g_startGameLanguageSet = false;
 int g_startSixtyFpsMode = 0;
 bool g_startSixtyFpsModeSet = false;
 std::atomic<bool> g_openPhoneSettings{false};
@@ -2709,6 +2711,15 @@ constexpr const char* kSensitivityLabels[] = {"25%",  "50%",  "75%", "100%", "12
 // --- tabs ---------------------------------------------------------------------------------------------
 
 void ScreenRows() {
+    {
+        static constexpr const char* kLangLabels[] = {
+            "English", "Espanol", "Francais", "Deutsch", "Italiano", "Japanese", "Auto",
+        };
+        const float width = RowBegin("Game Language", kTagRestart, "game_language");
+        int lang = std::clamp(OptI("game_language"), 0, 6);
+        if (Stepper(kLangLabels, 7, lang, width)) SetOpt("game_language", lang);
+        RowEnd("In-game text and subtitles from the US disc (voices stay English). Takes effect after restarting the game.");
+    }
 #if defined(__ANDROID__)
     {
         // Values 0 4:3, 1 16:9, 2 Fill, 4 4:3 Full; 3 (Fill + Bars, removed in 2.0) shows as Fill.
@@ -3808,6 +3819,12 @@ std::vector<std::pair<const char*, std::string>> PendingRestarts() {
     if (OptI("quick_slots") != g_startQuickSlots) {
         pending.emplace_back("Quick Change", OptI("quick_slots") != 0 ? "On" : "Off");
     }
+    if (OptI("game_language") != g_startGameLanguage) {
+        static constexpr const char* kLangLabels[] = {
+            "English", "Espanol", "Francais", "Deutsch", "Italiano", "Japanese", "Auto",
+        };
+        pending.emplace_back("Game Language", kLangLabels[std::clamp(OptI("game_language"), 0, 6)]);
+    }
     return pending;
 }
 
@@ -4221,6 +4238,7 @@ void InitializeRuntimeSettings() noexcept {
     g_startTextureFilter = OptI("texture_filter");
     g_startRemakeFeatures = Remake::Setting() == Remake::kSettingOn ? Remake::kSettingOn : Remake::kSettingOff;
     g_startQuickSlots = OptI("quick_slots") != 0 ? 1 : 0;
+    g_startGameLanguage = std::clamp(OptI("game_language"), 0, 6);
     aurora_set_texture_filter(g_startTextureFilter);
     for (const char* key : {"cheat_unlock_all", "cheat_infinite_health", "cheat_infinite_ammo", "cheat_play_as",
                             "cheat_special_weapons", "cheat_max_money", "cheat_auto_aim", "cheat_auto_aim_part",
@@ -4564,6 +4582,10 @@ void SetAppOptions(const std::string& entries) noexcept {
                     if (!g_startQuickSlotsSet && key == "quick_slots") {
                         g_startQuickSlots = std::lround(value) != 0 ? 1 : 0;
                         g_startQuickSlotsSet = true;
+                    }
+                    if (!g_startGameLanguageSet && key == "game_language") {
+                        g_startGameLanguage = std::clamp(static_cast<int>(std::lround(value)), 0, 6);
+                        g_startGameLanguageSet = true;
                     }
                     if (!g_startSixtyFpsModeSet && key == "sixty_fps_mode") {
                         g_startSixtyFpsMode = static_cast<int>(std::lround(value));

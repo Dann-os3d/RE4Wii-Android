@@ -4,6 +4,7 @@
 #include "runtime_log.h"
 
 #include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_scancode.h>
 
 #include <algorithm>
@@ -183,7 +184,9 @@ std::string KeyLabel(int action) {
 // Like CubeEvil4's fixed keys: Enter and Keypad Enter confirm (A) in every menu while no action has them.
 // Not while a mouse button is held or was just let go: some keyboard + mouse dongles (Instant USB
 // Keyboard 30fa:2031, KBM report 11-26) send Return with every click, so aiming (right click = R)
-// fired the gun (R + A).
+// fired the gun (R + A). The live SDL mouse state is checked too: KeyboardIntent runs before
+// MouseButtonsLocked stores this frame's buttons, so on the click's first frame g_mouseButtons was still
+// 0 and Enter passed as A for one frame (2.1 report: right click pressed OK in the attache case).
 static bool FixedHeldLocked(int action, const bool* keys, int count) {
     if (action != kA) return false;
     for (const SDL_Scancode fixed : {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER}) {
@@ -193,7 +196,7 @@ static bool FixedHeldLocked(int action, const bool* keys, int count) {
         });
         if (bound) continue;
         const uint64_t releasedMs = g_mouseReleasedMs.load(std::memory_order_relaxed);
-        if (g_mouseButtons.load(std::memory_order_relaxed) != 0 ||
+        if (g_mouseButtons.load(std::memory_order_relaxed) != 0 || SDL_GetMouseState(nullptr, nullptr) != 0 ||
             (releasedMs != 0 && SteadyMs() - releasedMs < 150)) {
             static std::atomic<bool> s_logged{false};
             if (!s_logged.exchange(true, std::memory_order_relaxed)) {

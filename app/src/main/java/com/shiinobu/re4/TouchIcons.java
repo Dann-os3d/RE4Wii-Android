@@ -11,13 +11,13 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 
 /**
- * The touch controls' faces, in three styles (Modern default, Classic, and optional Item Liquid):
+ * The touch controls' faces, in three styles (Modern default, Classic, and optional Liquid):
  * <ul>
  * <li>Modern: round buttons with a layered metal ring, a silhouette with a vertical gradient
  * (TouchGlyphs), a caption inside and the controller letter in a badge.</li>
  * <li>Classic: no pictures. A large gradient letter with a small caption, a seal dot toward the
  * outside of the diamond, pill shoulders and a cross D-pad.</li>
- * <li>Item Liquid: glossy black liquid gamepad style with controller X/A/B/Y & analog sticks,
+ * <li>Liquid: glossy black liquid gamepad style with controller X/A/B/Y & analog sticks,
  * curved ergonomic L/R triggers, and thin rounded rectangle utility buttons.</li>
  * </ul>
  * Every control is drawn in an 80x80 box centred on 40,40 and scaled onto the screen, so the shaders
@@ -86,7 +86,7 @@ final class TouchIcons {
     /** Button radius in the box: the ring's outer edge. */
     private static final float R = 38f, D = 2f * R;
     private static final float WELL = 38f, KNOB = 0.18f * 2f * WELL;
-    /** Item Liquid physical gamepad thumbstick cap radius (fuller than minimal knob). */
+    /** Liquid physical gamepad thumbstick cap radius (fuller than minimal knob). */
     private static final float STICK_KNOB = 0.23f * 2f * WELL;
     /** Modern's picture knob: the stick picture's centre circle, at the well picture's scale. */
     static final float IMAGE_KNOB = 20f;
@@ -109,7 +109,7 @@ final class TouchIcons {
     private static final Path CHEV_RIGHT = svg("M 61 35.5 L 66.5 40 L 61 44.5");
     private static final Path HOUSE = svg("M 5 11.5 L 12 5 L 19 11.5 M 7.5 10 V 18.5 H 16.5 V 10");
 
-    // Item Liquid: rounded cross D-pad (6px rounded tips + 3px concave inner fillets).
+    // Liquid: rounded cross D-pad (6px rounded tips + 3px concave inner fillets).
     private static final Path LIQUID_CROSS = svg("M 35 6 H 45 A 6 6 0 0 1 51 12 V 26 Q 51 29 54 29 H 68 "
             + "A 6 6 0 0 1 74 35 V 45 A 6 6 0 0 1 68 51 H 54 Q 51 51 51 54 V 68 "
             + "A 6 6 0 0 1 45 74 H 35 A 6 6 0 0 1 29 68 V 54 Q 29 51 26 51 H 12 "
@@ -134,7 +134,7 @@ final class TouchIcons {
     private final Shader wellShade = new RadialGradient(40f, 40f, WELL, argb(0.05f, 0), argb(0.32f, 0),
             Shader.TileMode.CLAMP);
 
-    // Item Liquid shaders (pre-allocated in 80x80 box space; knob shaders in 0,0 space).
+    // Liquid shaders (pre-allocated in 80x80 box space; knob shaders in 0,0 space).
     private final Shader liquidBase = new RadialGradient(40f, 26f, 56f,
             new int[] {rgb(0x282E38), rgb(0x0E1117), rgb(0x05070A)},
             new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
@@ -637,10 +637,10 @@ final class TouchIcons {
         c.drawPath(path, line);
     }
 
-    // --- Item Liquid (Jet-black glossy gamepad style: controller X/A/B/Y & sticks, curved L/R,
+    // --- Liquid (Jet-black glossy gamepad style: controller X/A/B/Y & sticks, curved L/R,
     //                  thin rounded rectangle utility buttons) -----------------------------------
 
-    /** Classic controller color accent for X/A/B/Y in Item Liquid (0 = neutral jet-black liquid). */
+    /** Classic controller color accent for X/A/B/Y in Liquid (0 = neutral jet-black liquid). */
     private static int itemLiquidFaceAccent(int bit) {
         switch (bit) {
             case TouchControlsView.A: return 0x4CD97B;  // A: gamepad green
@@ -734,7 +734,7 @@ final class TouchIcons {
         c.drawCircle(40f, 40f, R - 4.2f, line);
     }
 
-    /** Crisp icon fill for thin rounded utility buttons in Item Liquid style. */
+    /** Crisp icon fill for thin rounded utility buttons in Liquid style. */
     private void liquidGlyph(Canvas c, Path glyph, float size, boolean down) {
         final float k = size / TouchGlyphs.BOX;
         c.save();
@@ -775,7 +775,7 @@ final class TouchIcons {
         text.setTypeface(fontCondensed);
     }
 
-    /** Item Liquid X, A, B, Y face button: glossy black controller cap with crisp gamepad letter. */
+    /** Liquid X, A, B, Y face button: glossy black controller cap with crisp gamepad letter. */
     void itemLiquidFaceButton(Canvas c, int bit, String letter, float cx, float cy, float r, boolean down) {
         enter(c, cx, cy, r / R, down);
         final int accent = itemLiquidFaceAccent(bit);
@@ -794,7 +794,7 @@ final class TouchIcons {
     }
 
     /**
-     * Item Liquid L / R curved trigger: ergonomic rounded bumper/trigger shape that is wider and fuller
+     * Liquid L / R curved trigger: ergonomic rounded bumper/trigger shape that is wider and fuller
      * at the bottom and curves smoothly upward (mirrored symmetrically for L vs R).
      */
     void itemLiquidTrigger(Canvas c, String label, float cx, float cy, float hw, float hh,
@@ -866,7 +866,7 @@ final class TouchIcons {
     }
 
     /**
-     * Item Liquid thin rounded rectangle for utility buttons (ZL, ZR, −, +, HOME, Menu gear).
+     * Liquid thin rounded rectangle for utility buttons (ZL, ZR, −, +, HOME, Menu gear).
      */
     void itemLiquidThinRect(Canvas c, int bit, String label, Path glyph, float cx, float cy,
             float hw, float hh, boolean down) {
@@ -939,7 +939,7 @@ final class TouchIcons {
         c.restore();
     }
 
-    /** Item Liquid D-pad: physical black glossy controller rounded cross with recessed center pivot. */
+    /** Liquid D-pad: physical black glossy controller rounded cross with recessed center pivot. */
     void itemLiquidPad(Canvas c, float cx, float cy, float r, int heldBits) {
         enter(c, cx, cy, r / 34f, false);
         final boolean up = (heldBits & TouchControlsView.UP) != 0;
@@ -1003,7 +1003,7 @@ final class TouchIcons {
         c.drawPath(path, line);
     }
 
-    /** Item Liquid analog stick socket: recessed dark gamepad gate well with subtle cardinal notches. */
+    /** Liquid analog stick socket: recessed dark gamepad gate well with subtle cardinal notches. */
     void itemLiquidStickWell(Canvas c, float cx, float cy, float r, boolean active) {
         enter(c, cx, cy, r / WELL, false);
 
@@ -1051,7 +1051,7 @@ final class TouchIcons {
         c.restore();
     }
 
-    /** Item Liquid analog thumbstick cap: sculpted 3D black gamepad stick with concave dish & grip rim. */
+    /** Liquid analog thumbstick cap: sculpted 3D black gamepad stick with concave dish & grip rim. */
     void itemLiquidStickKnob(Canvas c, float cx, float cy, float r, boolean active) {
         c.save();
         c.translate(cx, cy);

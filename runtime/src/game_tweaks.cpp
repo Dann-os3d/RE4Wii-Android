@@ -1421,6 +1421,9 @@ void UpdateSpeedrun() {
     static bool s_r333MovieSeen = false;
     static bool s_r333MovieEnded = false;
     static bool s_r333ResultsSeen = false;
+    // A loaded save (no timed run) still shows the game clock; it stops at the end point too (2.1 report:
+    // save loaded in r333, LRT kept running through the credits). No CSV / PB for it.
+    static bool s_viewFrozen = false;
 
     const auto resetR333State = [&]() {
         s_r333EvtStarted = false;
@@ -1579,6 +1582,7 @@ void UpdateSpeedrun() {
         s_runActive = false;
         s_splitIgt = 0;
         s_splitMain = 0;
+        s_viewFrozen = false;
         resetR333State();
         {
             std::lock_guard<std::mutex> lock(g_srPbMutex);
@@ -1751,7 +1755,17 @@ void UpdateSpeedrun() {
     };
 
     const auto finishRun = [&](const char* reason, uint32_t lrtVal, uint32_t igtVal) {
-        if (!s_runActive || g_srRtaEndMs.load(std::memory_order_relaxed) != 0) return;
+        if (g_srRtaEndMs.load(std::memory_order_relaxed) != 0) return;
+        if (!s_runActive) {
+            if (!s_viewFrozen) {
+                s_viewFrozen = true;
+                g_srIgt.store(lrtVal, std::memory_order_relaxed);
+                g_srGameIgt.store(igtVal, std::memory_order_relaxed);
+                RT_LOGF(RT_TAG_RUNTIME, "speedrun: end reached on a loaded save (%s, lrt %u, igt %u), clock stopped\n",
+                        reason, lrtVal, igtVal);
+            }
+            return;
+        }
         const uint64_t curNs = HostSuspend::PausedNanoseconds();
         const uint64_t baseNs = g_srHostPauseBaseNs.load(std::memory_order_relaxed);
         g_srHostPausedAtEndMs.store(curNs > baseNs ? static_cast<int64_t>((curNs - baseNs) / 1'000'000ull) : 0,
@@ -1777,7 +1791,8 @@ void UpdateSpeedrun() {
     };
 
     // Track proven r333 jetski ending milestones (even across rno0 == 3 -> 4 at end of GameResult).
-    if (s_runActive && !finished && room == 0x333u) {
+    if ((s_runActive || !g_srWaiting.load(std::memory_order_relaxed)) && !finished && !s_viewFrozen &&
+        room == 0x333u) {
         const bool evt0 = StatusBit(pg, 19);
         const bool mov0 = StatusBit(pg, 3);
         if (!s_r333EvtStarted && rno0 == 3u && evt0 && stopFlg == 0x80440100u) {
@@ -1861,6 +1876,7 @@ void UpdateSpeedrun() {
         s_ctrlFrames = 0;
         s_runActive = false;
         s_splitMain = 0;
+        s_viewFrozen = false;
         resetR333State();
         {
             std::lock_guard<std::mutex> lock(g_srPbMutex);
@@ -1964,7 +1980,7 @@ void UpdateSpeedrun() {
         s_splitMain = mainTotal;
     }
     s_lastRawIgt = rawIgt;
-    if (!finishedNow && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
+    if (!finishedNow && !s_viewFrozen && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
         g_srIgt.store(shownLrt, std::memory_order_relaxed);
         g_srGameIgt.store(shownIgt, std::memory_order_relaxed);
     }
@@ -2600,7 +2616,10 @@ namespace {
 void ApplyRoomJump();  // below, beside RequestRoomJump
 } // namespace
 
+void EnforceGameLanguageOnRetrace();
+
 void OnRetrace() {
+    EnforceGameLanguageOnRetrace();
     Minimap::OnRetrace();
     // The current room (pG +0x4FAC, room id in the high half) to the pipeline cache: it records the
     // pipelines each room draws, and when a room starts while the boot prewarm is still running (no shader
@@ -3436,6 +3455,16 @@ extern "C" void LifeDownSet2_8009FAFC(CpuContext* ctx) {
         Memory::Contains(pGLog + 0x4FB8u, 2u)) {
         ashBefore = static_cast<int16_t>(Memory::Read16(pGLog + 0x4FB8u));
     }
+    static const bool s_clampEnabled = [] {
+        const char* e = std::getenv("RE4_INF_HEALTH_CLAMP");
+        return e == nullptr || e[0] != '0';
+    }();
+    Cheats::ApplyOneShotBeforeDamage(em);
+    // Keep 1 HP inside LifeDownSet2 itself (flag bit 0) so a single hit larger than remaining HP
+    // (e.g. Krauser's knife on Professional) never drops pl_life/ashley_life to 0 before post-hit refill.
+    if (alive && s_clampEnabled) {
+        ctx->gpr[6] |= 1u;
+    }
     func_8009FAFC(ctx);
     if (s_logAshley && emId >= 1u && emId <= 0xDu && Memory::Contains(pGLog + 0x4FB8u, 2u)) {
         const auto ashAfter = static_cast<int16_t>(Memory::Read16(pGLog + 0x4FB8u));
@@ -3638,4 +3667,172 @@ extern "C" void ExecOt_HLE_8016AC88(CpuContext* ctx) {
     ctx->gpr[3] = count;
 }
 PPC_NATIVE_OVERRIDE_VOID(8016AC88, ExecOt_HLE_8016AC88, (CpuContext* ctx), (ctx));
+
+// Game Language override (US disc RB4E08):
+// systemStartInit (0x80115154) runs inlined setLanguage (0x80115984) which forces pSys->language = 1,
+// pSys->eff_country = 1, pG->game_country = 1, and immediately calls func_80095150 (sole caller).
+// Later inside systemStartInit, func_80115488 (sole caller) copies pSys->language -> pG->game_country.
+// We override pSys->language at 0x80095150 and keep eff_country = 1 and game_country = 1 after 0x80115488
+// so US gameplay/gore rules stay active for every language (including Japanese = 0).
+namespace {
+// Maps setting value (0=en, 1=es, 2=fr, 3=de, 4=it, 5=ja, 6=auto) to Wii pSys->language (0=jpn, 1=eng,
+// 3=ger, 4=fra, 5=esp, 6=ita), or -1 when English (no override needed).
+int MapAutoGameLanguage() {
+#if defined(_WIN32)
+    switch (PRIMARYLANGID(::GetUserDefaultUILanguage())) {
+        case LANG_SPANISH:  return 5;
+        case LANG_FRENCH:   return 4;
+        case LANG_GERMAN:   return 3;
+        case LANG_ITALIAN:  return 6;
+        case LANG_JAPANESE: return 0;
+        default:            return -1;
+    }
+#else
+    return -1;
+#endif
+}
+
+int SettingToWiiLanguage(int setting) {
+    switch (setting) {
+        case 1:  return 5;  // es -> esp
+        case 2:  return 4;  // fr -> fra
+        case 3:  return 3;  // de -> ger
+        case 4:  return 6;  // it -> ita
+        case 5:  return 0;  // ja -> jpn
+        case 6:  return MapAutoGameLanguage();
+        default: return -1; // 0 (en) -> default US English
+    }
+}
+
+int ParseEnvGameLanguage(const char* env) {
+    if (!env || !env[0]) return -2;  // unset
+    std::string s(env);
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "en" || s == "eng") return -1;
+    if (s == "es" || s == "esp") return 5;
+    if (s == "fr" || s == "fra") return 4;
+    if (s == "de" || s == "ger") return 3;
+    if (s == "it" || s == "ita") return 6;
+    if (s == "ja" || s == "jpn") return 0;
+    if (s == "auto") return MapAutoGameLanguage();
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end != env && *end == '\0' && v >= 0 && v <= 6) {
+        return v == 1 ? -1 : static_cast<int>(v);
+    }
+    return -2;
+}
+
+// Resolved once at boot so changing game_language in F10 never switches language live.
+int ResolveBootGameLanguage() {
+    static const int s_lang = [] {
+        const int fromEnv = ParseEnvGameLanguage(std::getenv("RE4_GAME_LANGUAGE"));
+        if (fromEnv != -2) return fromEnv;
+        const int cfg = static_cast<int>(std::lround(RuntimeConfigFile::GameValue("game_language", 0.0)));
+        return SettingToWiiLanguage(cfg);
+    }();
+    return s_lang;
+}
+
+void ApplyBootGameLanguage(const char* stage, bool setLang) {
+    const int lang = ResolveBootGameLanguage();
+    if (lang < 0) return;
+    constexpr uint32_t kPSysAddr = 0x8043D584u;
+    constexpr uint32_t kPGAddr = 0x8043D580u;
+    constexpr uint32_t kGameCountryOffset = 0x4FA3u;
+    uint32_t pSys = 0, pG = 0;
+    if (Memory::TryRead32(kPSysAddr, pSys) && (pSys & 0xFE000000u) == 0x80000000u) {
+        if (setLang) {
+            Memory::Write8(pSys + 8u, static_cast<uint8_t>(lang));
+        }
+        Memory::Write8(pSys + 9u, 1u);
+    }
+    if (Memory::TryRead32(kPGAddr, pG) && (pG & 0xFE000000u) == 0x80000000u) {
+        Memory::Write8(pG + kGameCountryOffset, 1u);
+    }
+    const uint8_t curLang = (pSys & 0xFE000000u) == 0x80000000u ? Memory::Read8(pSys + 8u) : 0xFFu;
+    const uint8_t curEff = (pSys & 0xFE000000u) == 0x80000000u ? Memory::Read8(pSys + 9u) : 0xFFu;
+    const uint8_t curGc = (pG & 0xFE000000u) == 0x80000000u ? Memory::Read8(pG + kGameCountryOffset) : 0xFFu;
+    RT_LOGF(RT_TAG_OS, "game language (%s): language=%u eff_country=%u game_country=%u\n",
+            stage, curLang, curEff, curGc);
+}
+}  // namespace
+
+namespace GameTweaks {
+void EnforceGameLanguageOnRetrace() {
+    const int lang = ResolveBootGameLanguage();
+    if (lang < 0) return;
+    constexpr uint32_t kPSysAddr = 0x8043D584u;
+    constexpr uint32_t kPGAddr = 0x8043D580u;
+    constexpr uint32_t kGameCountryOffset = 0x4FA3u;
+    uint32_t pSys = 0, pG = 0;
+    if (Memory::TryRead32(kPSysAddr, pSys) && (pSys & 0xFE000000u) == 0x80000000u && Memory::Contains(pSys + 8u, 2u)) {
+        if (Memory::Read8(pSys + 8u) != static_cast<uint8_t>(lang)) {
+            Memory::Write8(pSys + 8u, static_cast<uint8_t>(lang));
+        }
+        if (Memory::Read8(pSys + 9u) != 1u) {
+            Memory::Write8(pSys + 9u, 1u);
+        }
+    }
+    if (Memory::TryRead32(kPGAddr, pG) && (pG & 0xFE000000u) == 0x80000000u &&
+        Memory::Contains(pG + kGameCountryOffset, 1u)) {
+        if (Memory::Read8(pG + kGameCountryOffset) != 1u) {
+            Memory::Write8(pG + kGameCountryOffset, 1u);
+        }
+    }
+}
+}  // namespace GameTweaks
+
+extern "C" void func_80095150(CpuContext* ctx);
+extern "C" void GameLang_AfterSetLanguage_80095150(CpuContext* ctx) {
+    ApplyBootGameLanguage("boot", true);
+    func_80095150(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80095150, GameLang_AfterSetLanguage_80095150, "GameLang_AfterSetLanguage_80095150");
+
+extern "C" void func_80115488(CpuContext* ctx);
+extern "C" void GameLang_AfterSubInit_80115488(CpuContext* ctx) {
+    func_80115488(ctx);
+    ApplyBootGameLanguage("post-subinit", false);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80115488, GameLang_AfterSubInit_80115488, "GameLang_AfterSubInit_80115488");
+
+// cCard::loadSystemFile (0x8002235C) runs memcpy(pSys, pSysBuf + 0x1E40, 56) when loading bh4_system
+// from NAND, overwriting pSys->language and pSys->eff_country with the saved US values. Restore our
+// configured language immediately on return so cCard and subsequent screens stay in the chosen language.
+extern "C" void func_8002235C(CpuContext* ctx);
+extern "C" void GameLang_AfterLoadSystemSave_8002235C(CpuContext* ctx) {
+    func_8002235C(ctx);
+    if (ResolveBootGameLanguage() >= 0) {
+        GameTweaks::EnforceGameLanguageOnRetrace();
+        return;
+    }
+    // English: bh4_system written while another Game Language was on stores that language; put the
+    // US disc's own values back (setLanguage forces 1 / 1), or switching back to English never sticks.
+    uint32_t pSys = 0;
+    if (Memory::TryRead32(0x8043D584u, pSys) && (pSys & 0xFE000000u) == 0x80000000u &&
+        Memory::Contains(pSys + 8u, 2u) && (Memory::Read8(pSys + 8u) != 1u || Memory::Read8(pSys + 9u) != 1u)) {
+        RT_LOGF(RT_TAG_OS, "game language: system save had language=%u eff_country=%u, back to English\n",
+                Memory::Read8(pSys + 8u), Memory::Read8(pSys + 9u));
+        Memory::Write8(pSys + 8u, 1u);
+        Memory::Write8(pSys + 9u, 1u);
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8002235C, GameLang_AfterLoadSystemSave_8002235C, "GameLang_AfterLoadSystemSave_8002235C");
+
+// func_800272D0 = "language is European" (pSys->language 2..6 plus a check at 0x80027334). The title screen
+// uses it to add a 5th LANGUAGE SELECT entry (func_8015D038 menu_num 4 -> 5) and in its cursor/select code.
+// With Game Language on, that in-game picker is always overridden by our setting, so answer "no" to callers
+// in the title module (0x8015D038..0x801623FF: init, cursor, select, unit visibility) and keep the US menu.
+extern "C" void func_800272D0(CpuContext* ctx);
+extern "C" void GameLang_TitleNoLangSelect_800272D0(CpuContext* ctx) {
+    const uint32_t lr = ctx->lr;
+    if (ResolveBootGameLanguage() >= 0 && lr >= 0x8015D038u && lr < 0x80162400u) {
+        ctx->gpr[3] = 0;
+        return;
+    }
+    func_800272D0(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x800272D0, GameLang_TitleNoLangSelect_800272D0, "GameLang_TitleNoLangSelect_800272D0");
+
 

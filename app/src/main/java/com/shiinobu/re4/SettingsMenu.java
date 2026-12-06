@@ -201,6 +201,16 @@ final class SettingsMenu {
                     changed();  // drawn again in the new language
                     if (languageChanged != null) languageChanged.run();  // the tabs, title and buttons too
                 });
+        final String[] gameLangOptions = {"English", "Español", "Français", "Deutsch", "Italiano", "日本語", Tr.t("Auto")};
+        restart(null);
+        choiceRow(Tr.t("Game Language"), Tr.t("In-game text and subtitles from the US disc (voices stay English). "
+                        + "Takes effect after restarting the game."),
+                gameLangOptions, settings.gameLanguage(), true, which -> {
+                    final int before = settings.gameLanguage();
+                    settings.setGameLanguage(which);
+                    confirmRestart(Tr.t("Game Language"), gameLangOptions[which], gameLangOptions[before],
+                            () -> settings.setGameLanguage(before));
+                }, false);
         // The choices' values: 3 (Fill Screen + Bars, removed in 2.0) is skipped, a saved 3 reads as Fill.
         final int[] aspectValues = {AppSettings.ASPECT_4_3, AppSettings.ASPECT_16_9, AppSettings.ASPECT_FILL,
                 AppSettings.ASPECT_4_3_FULL};
@@ -1825,14 +1835,17 @@ final class SettingsMenu {
                         settings.setTouchShow(which == 1 ? 1 : 0);
                     }
                 });
-        // Two looks: Modern (default) and Item Liquid (PR #42). Classic stays in the code but is not offered.
-        choiceRow(Tr.t("Button Style"), Tr.t("Modern: clean monochrome icons. "
-                        + "Item Liquid: glossy black liquid gamepad style with controller X/A/B/Y & analog sticks, "
-                        + "curved ergonomic L/R triggers, and thin rounded rectangle utility buttons."),
-                new String[] {Tr.t("Modern"), Tr.t("Item Liquid")},
-                settings.touchStyle() == TouchControlsView.STYLE_ITEM_LIQUID ? 1 : 0, settings.touchControls(),
-                which -> settings.setTouchStyle(which == 1 ? TouchControlsView.STYLE_ITEM_LIQUID
-                        : TouchControlsView.STYLE_MODERN));
+        // Three looks: Line Art (default, PR #84), Minimal (STYLE_MODERN, the 2.0 icons) and Liquid (PR #42).
+        // Classic stays in the code but is not offered.
+        final int[] touchStyles = {TouchControlsView.STYLE_LINE_ART, TouchControlsView.STYLE_MODERN,
+                TouchControlsView.STYLE_ITEM_LIQUID};
+        final int touchStyle = settings.touchStyle();
+        choiceRow(Tr.t("Button Style"), Tr.t("Line Art: white line pictures with rings. Minimal: clean monochrome "
+                        + "icons (the 2.0 look). Liquid: glossy black liquid gamepad style with controller X/A/B/Y & "
+                        + "analog sticks, curved ergonomic L/R triggers, and thin rounded rectangle utility buttons."),
+                new String[] {Tr.t("Line Art"), Tr.t("Minimal"), Tr.t("Liquid")},
+                touchStyle == TouchControlsView.STYLE_MODERN ? 1 : touchStyle == TouchControlsView.STYLE_ITEM_LIQUID ? 2 : 0,
+                settings.touchControls(), which -> settings.setTouchStyle(touchStyles[Math.max(0, Math.min(2, which))]));
         final int cameraByTouch = !settings.touchCamera() ? 0 : (settings.swipeCamera() ? 1 : 2);
         choiceRow(Tr.t("Camera by Touch"),
                 Tr.t("Drag on the empty right side of the screen to move the camera (hides the right touch stick). "

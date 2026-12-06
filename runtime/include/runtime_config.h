@@ -828,6 +828,17 @@ inline std::map<std::string, double>& GameValues() {
                     if (value.is_integer()) out[key] = static_cast<double>(value.as_integer());
                     else if (value.is_floating()) out[key] = value.as_floating();
                     else if (value.is_boolean()) out[key] = value.as_boolean() ? 1.0 : 0.0;
+                    else if (key == "game_language" && value.is_string()) {
+                        std::string s = value.as_string();
+                        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (s == "es" || s == "esp") out[key] = 1.0;
+                        else if (s == "fr" || s == "fra") out[key] = 2.0;
+                        else if (s == "de" || s == "ger") out[key] = 3.0;
+                        else if (s == "it" || s == "ita") out[key] = 4.0;
+                        else if (s == "ja" || s == "jpn") out[key] = 5.0;
+                        else if (s == "auto") out[key] = 6.0;
+                        else out[key] = 0.0;
+                    }
                 }
             }
         } catch (const std::exception&) {

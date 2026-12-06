@@ -1108,21 +1108,20 @@ void TestArmTick(CpuContext* ctx) {
 } // namespace Cheats
 #endif
 
-extern "C" void OneShot_Damage_8009FAFC(CpuContext* ctx) {
-    static const bool s_env = Cheats::EnvOn("RE4_ONE_SHOT");
-    const uint32_t model = ctx->gpr[3];
-    if ((s_env || Cheats::g_oneShotKills.load(std::memory_order_relaxed)) && CheatsAllowed() &&
-        Cheats::GuestPointer(model) && Memory::Contains(model + 0x322u, 2)) {
+namespace Cheats {
+void ApplyOneShotBeforeDamage(uint32_t model) {
+    static const bool s_env = EnvOn("RE4_ONE_SHOT");
+    if ((s_env || g_oneShotKills.load(std::memory_order_relaxed)) && CheatsAllowed() &&
+        GuestPointer(model) && Memory::Contains(model + 0x322u, 2)) {
         uint32_t idWord = 0;
         uint16_t life = 0;
-        if (Memory::TryRead32(model + 0x100u, idWord) && Cheats::Read16(model + 0x322u, life)) {
+        if (Memory::TryRead32(model + 0x100u, idWord) && Read16(model + 0x322u, life)) {
             const uint32_t id = idWord >> 24;
             if (id >= 0x10u && id < 0x50u && static_cast<int16_t>(life) > 1) Memory::Write16(model + 0x322u, 1);
         }
     }
-    func_8009FAFC(ctx);
 }
-REGISTER_NATIVE_FUNCTION_AS(0x8009FAFC, OneShot_Damage_8009FAFC, "OneShot_Damage_8009FAFC");
+} // namespace Cheats
 
 // Steady Aim: 0x8013BDD0 updates the aim pointer. With r4 bit 0 set it stores the caller's position as
 // the pointer (r31+40/44) and returns; otherwise it writes the stored pointer plus a random shake
@@ -4280,6 +4279,31 @@ extern "C" void PlayAs_EvtShp_800F4780(CpuContext* ctx) {
     func_800F4780(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x800F4780, PlayAs_EvtShp_800F4780, "PlayAs_EvtShp_800F4780");
+
+// ModelInfoSetTrans 0x8011B83C (r3 cModel*, r4 modelInfoNo, r5 flag): cutscene callbacks (r10bs20/21/22
+// after Del Lago, r227, r317) call ModelInfoSetTrans(pl0000, 2, 0) and (..., 6, 0) to hide Leon's knife
+// sheath (ev000e at index 2, pl000l at index 6). On a stand-in's own body (g_ownBodyScene), pModelInfo[1..]
+// holds the stand-in's own parts (pxprt0..N: index 2 is Ada's and Wesker's face, Krauser's krModel[0],
+// HUNK's right hand), so hiding index 2 made the face vanish/see-through. Skip non-root part toggles on
+// the stand-in's event body (kill switch RE4_PLAY_AS_EVT_TRANS=0).
+extern "C" void func_8011B83C(CpuContext* ctx);
+extern "C" void PlayAs_ModelInfoSetTrans_8011B83C(CpuContext* ctx) {
+    static const bool s_fix = [] {
+        const char* e = std::getenv("RE4_PLAY_AS_EVT_TRANS");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (s_fix && g_ownBodyScene && StandInPlaying() != 0 && ctx->gpr[4] != 0u) {
+        uint32_t info = 0, model = 0;
+        if (Cheats::GuestPointer(ctx->gpr[3]) && Memory::TryRead32(ctx->gpr[3] + 0x15Cu, info) &&
+            Cheats::GuestPointer(info) && Memory::TryRead32(info + 0x0Cu, model) && model == g_ownBodyBin) {
+            RT_LOGF(RT_TAG_OS, "cheats: play as: skipped ModelInfoSetTrans(pl0000, %u, %u) on stand-in body\n",
+                    ctx->gpr[4], ctx->gpr[5]);
+            return;
+        }
+    }
+    func_8011B83C(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8011B83C, PlayAs_ModelInfoSetTrans_8011B83C, "PlayAs_ModelInfoSetTrans_8011B83C");
 
 // SetObj18 0x8012869C (r3 bin, r4 tpl, r5 pos, r6 rot, r7 type; returns the obj): a scene's body "pl0000"
 // (type 1, Leon's) gets light mask 1, the player's lights, only while pl_type is 0 (Leon); otherwise 0x40,
