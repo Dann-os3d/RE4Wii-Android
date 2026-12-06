@@ -219,6 +219,11 @@ void aurora_note_display_vsync(int64_t vsyncNanos, int64_t periodNanos);
 // AURORA_PICTURE_HOLD=1 turns it on at start. Any thread.
 void aurora_set_picture_hold(bool on);
 bool aurora_get_picture_hold(void);
+// Present Every Refresh (recording / streaming): re-presents the last finished frame on display refreshes
+// with no new game picture, keeping a steady 60 Hz swapchain stream for screen recorders. Off by default;
+// AURORA_PRESENT_EVERY_REFRESH=1 turns it on at start. Any thread.
+void aurora_set_present_every_refresh(bool on);
+bool aurora_get_present_every_refresh(void);
 // Menus, title, Load screen: 60 FPS Lite gives way to the full interpolation replay.
 void aurora_set_frame_gen_lite_held(bool held);
 void aurora_set_frame_interpolation_held(bool held);

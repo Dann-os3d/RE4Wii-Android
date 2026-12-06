@@ -6,6 +6,7 @@
 #include <dolphin/gx/GXAurora.h>
 #include "det_clock.h"
 #include "display_settings.h"
+#include "host_suspend.h"
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "minimap.h"
@@ -1106,33 +1107,62 @@ void FarCameraAfterHitCheck(uint32_t ofs, uint32_t prm) {
 // Splits go to console.log and speedrun.csv beside Config.toml. Cheats and Stage Select are off while it
 // is on (cheats.cpp, RequestRoomJump).
 std::atomic<bool> g_speedrun{false};
-std::atomic<uint32_t> g_srShows{kSpeedrunShowDefault};   // Settings > Speedrun: kSpeedrunShow* bits
-std::atomic<uint32_t> g_srPauses{kSpeedrunPauseDefault}; // Settings > Speedrun: kSpeedrunPause* bits
-std::atomic<int> g_srStartMode{kSpeedrunStartNewGame};   // Settings > Speedrun: 0 New Game, 1 Player Control, 2 Manual
+std::atomic<uint32_t> g_srShows{kSpeedrunShowDefault};         // Settings > Speedrun: kSpeedrunShow* bits
+std::atomic<uint32_t> g_srPauses{kSpeedrunPauseDefault};       // LRT pause bits (Doors | Menu | F10/Bg)
+std::atomic<uint32_t> g_srPausesIgt{kSpeedrunPauseIgtDefault}; // IGT pause bits (Menu | F10/Bg)
+std::atomic<uint32_t> g_srPausesRta{kSpeedrunPauseRtaDefault}; // RTA pause bits (none)
+std::atomic<int> g_srStartMode{kSpeedrunStartNewGame};         // 0 New Game, 1 Player Control, 2 Manual
+std::atomic<int> g_srEndPoint{kSpeedrunEndJetskiCutsceneEnd};  // 0..4 proven end points
+std::atomic<int> g_srLayout{kSpeedrunLayoutCompact};           // 0 Compact, 1 LiveSplit
+std::atomic<int> g_srMainClock{kSpeedrunMainLrt};              // 0 LRT, 1 IGT, 2 RTA
+std::atomic<uint32_t> g_srComponents{kSpeedrunCompDefault};    // LiveSplit component bits
+std::atomic<int> g_srSplitRows{5};                             // visible split rows in LiveSplit
+std::atomic<int> g_srColorPreset{kSpeedrunColorClassic};       // 0..3 theme preset
+std::atomic<int> g_srOffsetX{0}, g_srOffsetY{0}, g_srMargin{6};
 constexpr uint32_t kGameStartTimeOffset = 0x5Cu;
 constexpr uint32_t kStopFlgOffset = 0x170u;
 constexpr uint32_t kChapterOffset = 0x4F9Au;
 constexpr uint32_t kPlayTimeOffset = 0x4FA4u;
 constexpr uint32_t kRoomIdWordOffset = 0x4FACu;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
-constexpr int kMainChapters[] = {3, 3, 4, 4, 4};  // 1-1 .. 5-4
-constexpr uint32_t kMainChapterCount = 18;
+constexpr int kMainChapters[] = {3, 3, 4, 4, 4};  // 1-1 .. 5-4 (0..17), plus Final Chapter (18)
+constexpr uint32_t kMainChapterCount = kSpeedrunChapterCount; // 19
 
 // Pause reasons tracked per run.
 constexpr uint32_t kPauseReasonDoor = 1u;
 constexpr uint32_t kPauseReasonMenu = 2u;
 
-std::atomic<uint32_t> g_srIgt{kNone};
+std::atomic<uint32_t> g_srIgt{kNone};      // LRT (Loadless Time)
+std::atomic<uint32_t> g_srGameIgt{kNone};  // IGT (In-Game Time since run start)
 std::atomic<uint32_t> g_srChapter{kNone};
 std::atomic<int64_t> g_srRtaStartMs{0};   // 0: no active run (loaded save or waiting to start)
 std::atomic<int64_t> g_srRtaEndMs{0};     // 0: running
-std::atomic<int64_t> g_srPausedMs{0};     // total paused host ms for RTA (doors + pause menu)
-std::atomic<int64_t> g_srPauseStartMs{0}; // non-zero while currently paused (host steady ms)
+std::atomic<int64_t> g_srPausedMs{0};     // total paused host ms (doors + pause menu) for logging
+std::atomic<int64_t> g_srDoorPausedMs{0}; // total host ms paused in doors/room loads
+std::atomic<int64_t> g_srMenuPausedMs{0}; // total host ms paused in game pause menu (rno0 == 6)
+std::atomic<int64_t> g_srDoorPauseStartMs{0};
+std::atomic<int64_t> g_srMenuPauseStartMs{0};
+std::atomic<uint64_t> g_srHostPauseBaseNs{0};
+std::atomic<int64_t> g_srHostPausedAtEndMs{0};
+std::atomic<int64_t> g_srPauseStartMs{0}; // non-zero while currently paused (door or menu)
 std::atomic<bool> g_srWaiting{false};     // true when waiting at 0:00 (Player Control or Manual start)
 std::atomic<uint32_t> g_srLastSplit{kNone};
 std::atomic<uint32_t> g_srLastChapter{kNone};
 std::atomic<bool> g_srManualStartReq{false};
 std::atomic<bool> g_srManualResetReq{false};
+
+// LiveSplit PB / best-segment state (protected by g_srPbMutex; zero heap allocations on read).
+std::mutex g_srPbMutex;
+bool g_srPbLoaded = false;
+uint32_t g_srPbTotalSec = 0;
+uint32_t g_srPbSplits[kMainChapterCount]{};
+uint32_t g_srBestSegs[kMainChapterCount]{};
+uint32_t g_srRunSplits[kMainChapterCount]{};
+uint32_t g_srRunSegs[kMainChapterCount]{};
+int32_t g_srPrevSegDeltaSec = 0;
+bool g_srPrevSegHasDelta = false;
+bool g_srPrevSegGold = false;
+bool g_srRunActiveFlag = false;
 
 int64_t SteadyMs() {
     using namespace std::chrono;
@@ -1149,8 +1179,12 @@ uint32_t GuestSeconds() {
     return static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | lo) / TimeBaseContract::kTicksPerSecond);
 }
 
-// "2-1" for the chapter after `ended` chapters of the main game, "end" after 5-4.
+// "1-1".."5-4" for 0..17, "Final" for 18 (Saddler + Jetski escape), "end" after.
 void ChapterLabel(uint32_t ended, char* out, size_t size) {
+    if (ended == 18u) {
+        std::snprintf(out, size, "Final");
+        return;
+    }
     if (ended >= kMainChapterCount) {
         std::snprintf(out, size, "end");
         return;
@@ -1163,6 +1197,122 @@ void ChapterLabel(uint32_t ended, char* out, size_t size) {
         }
         left -= kMainChapters[c];
     }
+}
+
+std::filesystem::path PbJsonPath() {
+    return RuntimeConfigFile::ResolveConfigPath().parent_path() / "speedrun-pb.json";
+}
+
+void ClearRunSplitsLocked() {
+    for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+        g_srRunSplits[i] = kNone;
+        g_srRunSegs[i] = kNone;
+    }
+    g_srPrevSegDeltaSec = 0;
+    g_srPrevSegHasDelta = false;
+    g_srPrevSegGold = false;
+}
+
+void LoadPbLocked() {
+    if (g_srPbLoaded) return;
+    g_srPbLoaded = true;
+    g_srPbTotalSec = 0;
+    for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+        g_srPbSplits[i] = kNone;
+        g_srBestSegs[i] = kNone;
+        g_srRunSplits[i] = kNone;
+        g_srRunSegs[i] = kNone;
+    }
+    FILE* f = std::fopen(RuntimeConfigFile::PathToUtf8(PbJsonPath()).c_str(), "rb");
+    if (!f) return;
+    std::string text;
+    char buf[512];
+    while (const size_t n = std::fread(buf, 1, sizeof(buf), f)) text.append(buf, n);
+    std::fclose(f);
+    const auto parseU32After = [&](const char* key, uint32_t& out) {
+        const size_t pos = text.find(key);
+        if (pos == std::string::npos) return;
+        const size_t colon = text.find(':', pos);
+        if (colon == std::string::npos) return;
+        out = static_cast<uint32_t>(std::strtoul(text.c_str() + colon + 1, nullptr, 10));
+    };
+    const auto parseArrAfter = [&](const char* key, uint32_t* dst) {
+        const size_t pos = text.find(key);
+        if (pos == std::string::npos) return;
+        const size_t open = text.find('[', pos);
+        const size_t close = open != std::string::npos ? text.find(']', open) : std::string::npos;
+        if (open == std::string::npos || close == std::string::npos) return;
+        const char* p = text.c_str() + open + 1;
+        const char* end = text.c_str() + close;
+        for (uint32_t i = 0; i < kMainChapterCount && p < end; ++i) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) ++p;
+            if (p >= end) break;
+            if (*p == '-') {
+                dst[i] = kNone;
+                while (p < end && *p != ',') ++p;
+            } else {
+                char* next = nullptr;
+                const unsigned long v = std::strtoul(p, &next, 10);
+                dst[i] = (next > p) ? static_cast<uint32_t>(v) : kNone;
+                p = next > p ? next : p + 1;
+            }
+        }
+    };
+    parseU32After("\"pb_total_s\"", g_srPbTotalSec);
+    parseArrAfter("\"pb_splits\"", g_srPbSplits);
+    parseArrAfter("\"best_segments\"", g_srBestSegs);
+}
+
+void SavePbLocked() {
+    FILE* f = std::fopen(RuntimeConfigFile::PathToUtf8(PbJsonPath()).c_str(), "wb");
+    if (!f) return;
+    std::fprintf(f, "{\n  \"pb_total_s\": %u,\n  \"pb_splits\": [", g_srPbTotalSec);
+    for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+        if (i > 0) std::fputs(", ", f);
+        if (g_srPbSplits[i] == kNone) std::fputs("-1", f);
+        else std::fprintf(f, "%u", g_srPbSplits[i]);
+    }
+    std::fputs("],\n  \"best_segments\": [", f);
+    for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+        if (i > 0) std::fputs(", ", f);
+        if (g_srBestSegs[i] == kNone) std::fputs("-1", f);
+        else std::fprintf(f, "%u", g_srBestSegs[i]);
+    }
+    std::fputs("]\n}\n", f);
+    std::fclose(f);
+}
+
+void RecordSplitPb(uint32_t chapter, uint32_t totalSec, uint32_t segSec, bool isFinish) {
+    std::lock_guard<std::mutex> lock(g_srPbMutex);
+    LoadPbLocked();
+    bool dirty = false;
+    if (chapter < kMainChapterCount) {
+        g_srRunSplits[chapter] = totalSec;
+        g_srRunSegs[chapter] = segSec;
+        const uint32_t prevBest = g_srBestSegs[chapter];
+        g_srPrevSegGold = (prevBest == kNone || segSec < prevBest);
+        if (prevBest != kNone) {
+            g_srPrevSegDeltaSec = static_cast<int32_t>(segSec) - static_cast<int32_t>(prevBest);
+            g_srPrevSegHasDelta = true;
+        } else if (g_srPbSplits[chapter] != kNone) {
+            g_srPrevSegDeltaSec = static_cast<int32_t>(totalSec) - static_cast<int32_t>(g_srPbSplits[chapter]);
+            g_srPrevSegHasDelta = true;
+        } else {
+            g_srPrevSegHasDelta = false;
+        }
+        if (prevBest == kNone || segSec < prevBest) {
+            g_srBestSegs[chapter] = segSec;
+            dirty = true;
+        }
+    }
+    if (isFinish && (g_srPbTotalSec == 0 || totalSec < g_srPbTotalSec)) {
+        g_srPbTotalSec = totalSec;
+        for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+            if (g_srRunSplits[i] != kNone) g_srPbSplits[i] = g_srRunSplits[i];
+        }
+        dirty = true;
+    }
+    if (dirty) SavePbLocked();
 }
 
 void FormatTime(uint32_t s, char* out, size_t size) {
@@ -1180,33 +1330,53 @@ void AppendSplitCsv(const char* line) {
     std::error_code ec;
     const bool fresh = !std::filesystem::exists(path, ec);
     if (FILE* f = std::fopen(RuntimeConfigFile::PathToUtf8(path).c_str(), "a")) {
-        if (fresh) std::fputs("time,event,chapter,igt_s,rta_s,split_igt_s,game_igt_s\n", f);
+        if (fresh) std::fputs("time,event,chapter,lrt_s,igt_s,rta_s,split_lrt_s,game_igt_s\n", f);
         std::fputs(line, f);
         std::fclose(f);
     }
 }
 
-void CsvLine(const char* event, uint32_t chapter, uint32_t igt, int64_t rtaMs, uint32_t split, uint32_t gameIgt) {
+void CsvLine(const char* event, uint32_t chapter, uint32_t lrt, uint32_t igt, int64_t rtaMs, uint32_t split,
+             uint32_t gameIgt) {
     const std::time_t now = std::time(nullptr);
     char stamp[24] = "";
     if (const std::tm* t = std::localtime(&now)) std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", t);
     char label[8];
     ChapterLabel(chapter, label, sizeof(label));
-    char line[192];
-    std::snprintf(line, sizeof(line), "%s,%s,%s,%u,%.1f,%s,%u\n", stamp, event, label, igt,
+    char line[224];
+    std::snprintf(line, sizeof(line), "%s,%s,%s,%u,%u,%.1f,%s,%u\n", stamp, event, label, lrt, igt,
                   rtaMs >= 0 ? rtaMs / 1000.0 : -1.0, split == kNone ? "" : std::to_string(split).c_str(), gameIgt);
     AppendSplitCsv(line);
 }
 
-// Active RTA elapsed ms (paused time removed, held while paused).
+// Active RTA elapsed ms (respecting g_srPausesRta: Doors / Pause Menu / F10-Bg).
 int64_t ActiveRtaMs(int64_t nowMs) {
     const int64_t start = g_srRtaStartMs.load(std::memory_order_relaxed);
     if (start == 0) return -1;
     const int64_t end = g_srRtaEndMs.load(std::memory_order_relaxed);
-    const int64_t pauseAt = g_srPauseStartMs.load(std::memory_order_relaxed);
-    const int64_t paused = g_srPausedMs.load(std::memory_order_relaxed);
-    const int64_t ref = end != 0 ? end : (pauseAt != 0 ? pauseAt : nowMs);
-    return std::max<int64_t>(0, ref - start - paused);
+    const uint32_t mask = g_srPausesRta.load(std::memory_order_relaxed) & kSpeedrunPauseDefault;
+    const int64_t ref = end != 0 ? end : nowMs;
+    int64_t subMs = 0;
+    if ((mask & kSpeedrunPauseDoors) != 0u) {
+        subMs += g_srDoorPausedMs.load(std::memory_order_relaxed);
+        const int64_t dp = g_srDoorPauseStartMs.load(std::memory_order_relaxed);
+        if (end == 0 && dp != 0 && ref > dp) subMs += (ref - dp);
+    }
+    if ((mask & kSpeedrunPauseMenu) != 0u) {
+        subMs += g_srMenuPausedMs.load(std::memory_order_relaxed);
+        const int64_t mp = g_srMenuPauseStartMs.load(std::memory_order_relaxed);
+        if (end == 0 && mp != 0 && ref > mp) subMs += (ref - mp);
+    }
+    if ((mask & kSpeedrunPauseHost) != 0u) {
+        if (end != 0) {
+            subMs += g_srHostPausedAtEndMs.load(std::memory_order_relaxed);
+        } else {
+            const uint64_t curNs = HostSuspend::PausedNanoseconds();
+            const uint64_t baseNs = g_srHostPauseBaseNs.load(std::memory_order_relaxed);
+            if (curNs > baseNs) subMs += static_cast<int64_t>((curNs - baseNs) / 1'000'000ull);
+        }
+    }
+    return std::max<int64_t>(0, ref - start - subMs);
 }
 
 // True on the first frame the player has free movement control in the room:
@@ -1245,6 +1415,19 @@ void UpdateSpeedrun() {
     static bool s_armedControl = false;      // New Game seen in r120/r100; waiting for Player Control
     static uint32_t s_ctrlFrames = 0;        // consecutive retraces with free control in r100 (skips 1-frame pre-cutscene gap)
     static bool s_runActive = false;         // true once a timed run is active
+    static uint32_t s_splitMain = 0;         // main-clock total at previous split
+    // r333 ending state machine (proven via RE4_SPEEDRUN_TRACE=1 on r333).
+    static bool s_r333EvtStarted = false;
+    static bool s_r333MovieSeen = false;
+    static bool s_r333MovieEnded = false;
+    static bool s_r333ResultsSeen = false;
+
+    const auto resetR333State = [&]() {
+        s_r333EvtStarted = false;
+        s_r333MovieSeen = false;
+        s_r333MovieEnded = false;
+        s_r333ResultsSeen = false;
+    };
 
     static const bool s_trace = [] {
         const char* e = std::getenv("RE4_SPEEDRUN_TRACE");
@@ -1269,16 +1452,24 @@ void UpdateSpeedrun() {
 
     const auto clearRun = [&]() {
         g_srIgt.store(kNone, std::memory_order_relaxed);
+        g_srGameIgt.store(kNone, std::memory_order_relaxed);
         g_srChapter.store(kNone, std::memory_order_relaxed);
         g_srRtaStartMs.store(0, std::memory_order_relaxed);
         g_srRtaEndMs.store(0, std::memory_order_relaxed);
         g_srPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPausedMs.store(0, std::memory_order_relaxed);
+        g_srMenuPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srMenuPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srHostPauseBaseNs.store(0, std::memory_order_relaxed);
+        g_srHostPausedAtEndMs.store(0, std::memory_order_relaxed);
         g_srPauseStartMs.store(0, std::memory_order_relaxed);
         g_srWaiting.store(false, std::memory_order_relaxed);
         g_srLastSplit.store(kNone, std::memory_order_relaxed);
         g_srLastChapter.store(kNone, std::memory_order_relaxed);
         s_lastRawIgt = kNone;
         s_splitIgt = 0;
+        s_splitMain = 0;
         s_chapter = kNone;
         s_igtBaseSec = 0;
         s_igtPausedMs = 0;
@@ -1290,6 +1481,12 @@ void UpdateSpeedrun() {
         s_armedControl = false;
         s_ctrlFrames = 0;
         s_runActive = false;
+        resetR333State();
+        {
+            std::lock_guard<std::mutex> lock(g_srPbMutex);
+            g_srRunActiveFlag = false;
+            ClearRunSplitsLocked();
+        }
     };
 
     const bool on = g_speedrun.load(std::memory_order_relaxed);
@@ -1298,29 +1495,79 @@ void UpdateSpeedrun() {
         g_srManualStartReq.store(false, std::memory_order_relaxed);
         g_srManualResetReq.store(false, std::memory_order_relaxed);
         s_was = false;
-        return;
+        if (!s_trace) return;
+    } else {
+        s_was = true;
     }
-    s_was = true;
 
     const int64_t nowMs = SteadyMs();
-    const uint32_t pauseMask = g_srPauses.load(std::memory_order_relaxed) & kSpeedrunPauseDefault;
+    const uint32_t pauseLrt = g_srPauses.load(std::memory_order_relaxed) & kSpeedrunPauseDefault;
+    const uint32_t pauseIgt = g_srPausesIgt.load(std::memory_order_relaxed) & kSpeedrunPauseDefault;
+    const uint32_t pauseRta = g_srPausesRta.load(std::memory_order_relaxed) & kSpeedrunPauseDefault;
     const int startMode = g_srStartMode.load(std::memory_order_relaxed);
+    const int endPoint = g_srEndPoint.load(std::memory_order_relaxed);
+    const int mainClock = g_srMainClock.load(std::memory_order_relaxed);
+
+    const auto startNewRun = [&](int64_t rtaStart, uint32_t igtBase, uint32_t initChapter, uint32_t initLrt,
+                                 uint32_t initIgt, uint32_t rawIgtVal) {
+        g_srRtaStartMs.store(rtaStart, std::memory_order_relaxed);
+        g_srRtaEndMs.store(0, std::memory_order_relaxed);
+        g_srPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPausedMs.store(0, std::memory_order_relaxed);
+        g_srMenuPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srMenuPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srHostPauseBaseNs.store(HostSuspend::PausedNanoseconds(), std::memory_order_relaxed);
+        g_srHostPausedAtEndMs.store(0, std::memory_order_relaxed);
+        g_srPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srWaiting.store(false, std::memory_order_relaxed);
+        g_srLastSplit.store(kNone, std::memory_order_relaxed);
+        g_srLastChapter.store(kNone, std::memory_order_relaxed);
+        s_igtBaseSec = igtBase;
+        s_igtPausedMs = 0;
+        s_frozenIgt = 0;
+        s_pauseReason = 0;
+        s_splitIgt = 0;
+        s_splitMain = 0;
+        s_chapter = initChapter;
+        s_runActive = true;
+        s_armedControl = false;
+        s_ctrlFrames = 0;
+        s_lastRawIgt = rawIgtVal;
+        resetR333State();
+        {
+            std::lock_guard<std::mutex> lock(g_srPbMutex);
+            LoadPbLocked();
+            g_srRunActiveFlag = true;
+            ClearRunSplitsLocked();
+        }
+        g_srIgt.store(initLrt, std::memory_order_relaxed);
+        g_srGameIgt.store(initIgt, std::memory_order_relaxed);
+        g_srChapter.store(initChapter, std::memory_order_relaxed);
+    };
 
     // Handle explicit Reset Timer request (F10 > Speedrun).
-    if (g_srManualResetReq.exchange(false, std::memory_order_relaxed)) {
+    if (on && g_srManualResetReq.exchange(false, std::memory_order_relaxed)) {
         if (s_runActive && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
-            const uint32_t shown = g_srIgt.load(std::memory_order_relaxed);
+            const uint32_t shownLrt = g_srIgt.load(std::memory_order_relaxed);
+            const uint32_t shownIgt = g_srGameIgt.load(std::memory_order_relaxed);
             const uint32_t raw = s_lastRawIgt != kNone ? s_lastRawIgt : 0u;
-            CsvLine("reset", s_chapter != kNone ? s_chapter : 0u, shown != kNone ? shown : 0u, ActiveRtaMs(nowMs),
-                    kNone, raw);
-            RT_LOGF(RT_TAG_RUNTIME, "speedrun: timer reset (igt %u, game_igt %u)\n",
-                    shown != kNone ? shown : 0u, raw);
+            CsvLine("reset", s_chapter != kNone ? s_chapter : 0u, shownLrt != kNone ? shownLrt : 0u,
+                    shownIgt != kNone ? shownIgt : 0u, ActiveRtaMs(nowMs), kNone, raw);
+            RT_LOGF(RT_TAG_RUNTIME, "speedrun: timer reset (lrt %u, igt %u, game_igt %u)\n",
+                    shownLrt != kNone ? shownLrt : 0u, shownIgt != kNone ? shownIgt : 0u, raw);
         } else {
             RT_LOGF(RT_TAG_RUNTIME, "speedrun: timer reset (idle)\n");
         }
         g_srRtaStartMs.store(0, std::memory_order_relaxed);
         g_srRtaEndMs.store(0, std::memory_order_relaxed);
         g_srPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPausedMs.store(0, std::memory_order_relaxed);
+        g_srMenuPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srMenuPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srHostPauseBaseNs.store(0, std::memory_order_relaxed);
+        g_srHostPausedAtEndMs.store(0, std::memory_order_relaxed);
         g_srPauseStartMs.store(0, std::memory_order_relaxed);
         g_srLastSplit.store(kNone, std::memory_order_relaxed);
         g_srLastChapter.store(kNone, std::memory_order_relaxed);
@@ -1331,9 +1578,17 @@ void UpdateSpeedrun() {
         s_inDoorLoad = false;
         s_runActive = false;
         s_splitIgt = 0;
+        s_splitMain = 0;
+        resetR333State();
+        {
+            std::lock_guard<std::mutex> lock(g_srPbMutex);
+            g_srRunActiveFlag = false;
+            ClearRunSplitsLocked();
+        }
         if (startMode == kSpeedrunStartManual || startMode == kSpeedrunStartPlayerControl) {
             g_srWaiting.store(true, std::memory_order_relaxed);
             g_srIgt.store(0u, std::memory_order_relaxed);
+            g_srGameIgt.store(0u, std::memory_order_relaxed);
         } else {
             g_srWaiting.store(false, std::memory_order_relaxed);
             s_chapter = kNone;
@@ -1349,11 +1604,13 @@ void UpdateSpeedrun() {
         if (startMode == kSpeedrunStartManual && !s_runActive) {
             g_srWaiting.store(true, std::memory_order_relaxed);
             g_srIgt.store(0u, std::memory_order_relaxed);
+            g_srGameIgt.store(0u, std::memory_order_relaxed);
         }
         return;
     }
 
     const uint32_t rno0 = rnoWord >> 24;
+    const uint32_t rno1 = (rnoWord >> 16) & 0xFFu;
     const uint16_t room = static_cast<uint16_t>(roomWord >> 16);
     const uint32_t nowSec = GuestSeconds();
     const uint32_t rawIgt = nowSec - start + played;
@@ -1362,23 +1619,32 @@ void UpdateSpeedrun() {
     const bool hasControl = PlayerHasControl(pg, rno0, sys, stopFlg);
 
     if (s_trace) {
-        static uint32_t s_trLast = 0xFFFFFFFFu;
+        static uint64_t s_trLast = 0xFFFFFFFFFFFFFFFFull;
+        static uint32_t s_trLastStop = 0xFFFFFFFFu, s_trLastPlay = 0xFFFFFFFFu;
         uint32_t pl = 0, plRno = 0;
         if (Memory::TryRead32(0x8043DEA0u, pl) && GuestPointer(pl)) Memory::TryRead32(pl + 0xFCu, plRno);
-        const uint32_t sig = (rno0 << 24) | (static_cast<uint32_t>(room) << 8) |
+        const uint64_t sig = (static_cast<uint64_t>(rno0) << 56) | (static_cast<uint64_t>(rno1) << 48) |
+                             (static_cast<uint64_t>(chapter & 0xFFu) << 40) |
+                             (static_cast<uint64_t>(room) << 24) |
+                             (static_cast<uint64_t>((plRno >> 16) & 0xFFFFu) << 8) |
                              (hasControl ? 1u : 0u) | (StatusBit(pg, 13) ? 2u : 0u) |
                              (StatusBit(pg, 19) ? 4u : 0u) | (StatusBit(pg, 76) ? 8u : 0u) |
-                             ((stopFlg & 0x90000000u) ? 16u : 0u) | (StatusBit(pg, 3) || StatusBit(pg, 5) ? 32u : 0u);
-        if (sig != s_trLast) {
+                             (StatusBit(pg, 3) ? 16u : 0u) | (StatusBit(pg, 5) ? 32u : 0u) |
+                             (StatusBit(pg, 80) ? 64u : 0u) | ((sys & 0x80000000u) ? 128u : 0u);
+        if (sig != s_trLast || stopFlg != s_trLastStop || played != s_trLastPlay) {
             s_trLast = sig;
+            s_trLastStop = stopFlg;
+            s_trLastPlay = played;
             RT_LOGF(RT_TAG_RUNTIME,
-                    "speedrun trace: rno0=%u room=%03X ctrl=%d rawIgt=%u play=%u start=%u stop=%08X sys=%08X "
-                    "sub=%d evt=%d/%d mov=%d pl=%u/%u\n",
-                    rno0, room, hasControl ? 1 : 0, rawIgt, played, start, stopFlg, sys,
+                    "speedrun trace: rno=%u/%u ch=%u room=%03X ctrl=%d rawIgt=%u play=%u start=%u stop=%08X sys=%08X "
+                    "sub=%d evt=%d/%d mov=%d/%d title=%d pl=%u/%u\n",
+                    rno0, rno1, chapter, room, hasControl ? 1 : 0, rawIgt, played, start, stopFlg, sys,
                     StatusBit(pg, 13) ? 1 : 0, StatusBit(pg, 19) ? 1 : 0, StatusBit(pg, 76) ? 1 : 0,
-                    (StatusBit(pg, 3) || StatusBit(pg, 5)) ? 1 : 0, plRno >> 24, (plRno >> 16) & 0xFFu);
+                    StatusBit(pg, 3) ? 1 : 0, StatusBit(pg, 5) ? 1 : 0, StatusBit(pg, 80) ? 1 : 0,
+                    plRno >> 24, (plRno >> 16) & 0xFFu);
         }
     }
+    if (!on) return;
 
     // Track room transitions (door / ladder / window / elevator / post-cutscene room jump / Continue):
     // every room change enters Rno0 4 (gameDoordemo) -> 1 (gameStageInit) -> 2 (gameRoomInit) -> 3 (gameMainLoop).
@@ -1403,25 +1669,8 @@ void UpdateSpeedrun() {
     // Handle explicit Start Timer request (F10 button or Windows F9 hotkey).
     if (g_srManualStartReq.exchange(false, std::memory_order_relaxed)) {
         if (!s_runActive && rno0 == 3u && !title && room != 0u) {
-            g_srRtaStartMs.store(nowMs, std::memory_order_relaxed);
-            g_srRtaEndMs.store(0, std::memory_order_relaxed);
-            g_srPausedMs.store(0, std::memory_order_relaxed);
-            g_srPauseStartMs.store(0, std::memory_order_relaxed);
-            g_srWaiting.store(false, std::memory_order_relaxed);
-            g_srLastSplit.store(kNone, std::memory_order_relaxed);
-            g_srLastChapter.store(kNone, std::memory_order_relaxed);
-            s_igtBaseSec = rawIgt;
-            s_igtPausedMs = 0;
-            s_frozenIgt = 0;
-            s_pauseReason = 0;
-            s_splitIgt = 0;
-            s_chapter = chapter;
-            s_runActive = true;
-            s_armedControl = false;
-            s_lastRawIgt = rawIgt;
-            g_srIgt.store(0u, std::memory_order_relaxed);
-            g_srChapter.store(chapter, std::memory_order_relaxed);
-            CsvLine("start", chapter, 0u, 0, kNone, rawIgt);
+            startNewRun(nowMs, rawIgt, chapter, 0u, 0u, rawIgt);
+            CsvLine("start", chapter, 0u, 0u, 0, kNone, rawIgt);
             RT_LOGF(RT_TAG_RUNTIME, "speedrun: run started (manual, room %03X, game_igt %u)\n", room, rawIgt);
         } else if (!s_runActive) {
             // Keep pending until back in play if pressed while F10 paused or loading.
@@ -1429,75 +1678,176 @@ void UpdateSpeedrun() {
         }
     }
 
-    // Pause edge handling while a timed run is active (runs even when rno0 != 3!).
+    // Track independent door-load and pause-menu spans while a timed run is active.
     if (s_runActive && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
-        uint32_t wantPause = 0u;
-        if ((pauseMask & kSpeedrunPauseDoors) != 0u && s_inDoorLoad) wantPause |= kPauseReasonDoor;
-        if ((pauseMask & kSpeedrunPauseMenu) != 0u && inPauseMenu) wantPause |= kPauseReasonMenu;
-
-        if (wantPause != 0u && s_pauseReason == 0u) {
-            s_pauseReason = wantPause;
-            g_srPauseStartMs.store(nowMs, std::memory_order_relaxed);
+        // Door / room load span
+        if (s_inDoorLoad && g_srDoorPauseStartMs.load(std::memory_order_relaxed) == 0) {
+            g_srDoorPauseStartMs.store(nowMs, std::memory_order_relaxed);
+            s_pauseStartRawIgt = s_lastRawIgt != kNone ? s_lastRawIgt : rawIgt;
             s_frozenIgt = g_srIgt.load(std::memory_order_relaxed);
             if (s_frozenIgt == kNone) s_frozenIgt = 0u;
-            s_pauseStartRawIgt = s_lastRawIgt != kNone ? s_lastRawIgt : rawIgt;
-            if (wantPause & kPauseReasonDoor) {
-                RT_LOGF(RT_TAG_RUNTIME, "speedrun: pause start (door/load from r%03X, rno0=%u, igt %u, game_igt %u)\n",
-                        s_pauseFromRoom, rno0, s_frozenIgt, s_pauseStartRawIgt);
-            } else {
-                RT_LOGF(RT_TAG_RUNTIME, "speedrun: pause start (pause menu, r%03X, rno0=%u, igt %u, game_igt %u)\n",
-                        room, rno0, s_frozenIgt, s_pauseStartRawIgt);
-            }
-        } else if (wantPause != 0u && s_pauseReason != wantPause) {
-            // Transitioned directly between pause reasons (kept paused without losing start ms).
-            s_pauseReason |= wantPause;
-        } else if (wantPause == 0u && s_pauseReason != 0u) {
-            const int64_t pauseStart = g_srPauseStartMs.exchange(0, std::memory_order_relaxed);
-            const int64_t spanMs = pauseStart != 0 ? std::max<int64_t>(0, nowMs - pauseStart) : 0;
+            RT_LOGF(RT_TAG_RUNTIME, "speedrun: pause start (door/load from r%03X, rno0=%u, lrt %u, game_igt %u)\n",
+                    s_pauseFromRoom, rno0, s_frozenIgt, s_pauseStartRawIgt);
+        } else if (!s_inDoorLoad && g_srDoorPauseStartMs.load(std::memory_order_relaxed) != 0) {
+            const int64_t pStart = g_srDoorPauseStartMs.exchange(0, std::memory_order_relaxed);
+            const int64_t spanMs = std::max<int64_t>(0, nowMs - pStart);
+            g_srDoorPausedMs.fetch_add(spanMs, std::memory_order_relaxed);
             g_srPausedMs.fetch_add(spanMs, std::memory_order_relaxed);
-            // The game's own gameOption (Rno0 == 6, 0x8010765C) calls SetGameTime on enter and InitGameTime
-            // on exit, so raw game IGT does not advance across the pause menu; only subtract door/load pauses
-            // from game_igt so shown IGT never jumps backward when closing the pause menu.
             const uint32_t rawDelta = rawIgt >= s_pauseStartRawIgt ? (rawIgt - s_pauseStartRawIgt) : 0u;
-            if ((s_pauseReason & kPauseReasonDoor) != 0u) {
-                const int64_t maxIgtAdd = static_cast<int64_t>(rawDelta) * 1000 + 999;
-                s_igtPausedMs += std::min(spanMs, maxIgtAdd);
-            }
-            if (s_pauseReason & kPauseReasonDoor) {
-                RT_LOGF(RT_TAG_RUNTIME,
-                        "speedrun: pause end (door r%03X -> r%03X, paused %.2f s, game_igt %u -> %u)\n",
-                        s_pauseFromRoom, room, spanMs / 1000.0, s_pauseStartRawIgt, rawIgt);
-            } else {
-                RT_LOGF(RT_TAG_RUNTIME,
-                        "speedrun: pause end (pause menu r%03X, paused %.2f s, game_igt %u -> %u)\n",
-                        room, spanMs / 1000.0, s_pauseStartRawIgt, rawIgt);
-            }
-            s_pauseReason = 0u;
+            const int64_t maxIgtAdd = static_cast<int64_t>(rawDelta) * 1000 + 999;
+            s_igtPausedMs += std::min(spanMs, maxIgtAdd);
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "speedrun: pause end (door r%03X -> r%03X, paused %.2f s, game_igt %u -> %u)\n",
+                    s_pauseFromRoom, room, spanMs / 1000.0, s_pauseStartRawIgt, rawIgt);
         }
+        // Pause menu span (rno0 == 6)
+        if (inPauseMenu && g_srMenuPauseStartMs.load(std::memory_order_relaxed) == 0) {
+            g_srMenuPauseStartMs.store(nowMs, std::memory_order_relaxed);
+            RT_LOGF(RT_TAG_RUNTIME, "speedrun: pause start (pause menu, r%03X, game_igt %u)\n", room, rawIgt);
+        } else if (!inPauseMenu && g_srMenuPauseStartMs.load(std::memory_order_relaxed) != 0) {
+            const int64_t pStart = g_srMenuPauseStartMs.exchange(0, std::memory_order_relaxed);
+            const int64_t spanMs = std::max<int64_t>(0, nowMs - pStart);
+            g_srMenuPausedMs.fetch_add(spanMs, std::memory_order_relaxed);
+            g_srPausedMs.fetch_add(spanMs, std::memory_order_relaxed);
+            RT_LOGF(RT_TAG_RUNTIME, "speedrun: pause end (pause menu r%03X, paused %.2f s, game_igt %u)\n",
+                    room, spanMs / 1000.0, rawIgt);
+        }
+        // Track whether the primary clock is currently paused (for overlay tint/indicator).
+        const uint32_t mainPauseMask = mainClock == kSpeedrunMainIgt ? pauseIgt
+                                     : mainClock == kSpeedrunMainRta ? pauseRta
+                                                                     : pauseLrt;
+        const bool mainPausedNow = ((mainPauseMask & kSpeedrunPauseDoors) != 0u && s_inDoorLoad) ||
+                                   ((mainPauseMask & kSpeedrunPauseMenu) != 0u && inPauseMenu);
+        g_srPauseStartMs.store(mainPausedNow ? nowMs : 0, std::memory_order_relaxed);
+        s_pauseReason = (s_inDoorLoad ? kPauseReasonDoor : 0u) | (inPauseMenu ? kPauseReasonMenu : 0u);
     }
 
     s_prevRno0 = rno0;
     if (room != 0u) s_prevRoom = room;
 
-    // Outside free play (Rno0 != 3) or while paused, hold the displayed timer steady.
-    if (rno0 != 3u || s_pauseReason != 0u) {
+    const bool finished = g_srRtaEndMs.load(std::memory_order_relaxed) != 0;
+
+    // Helper: compute a game-clock-based timer (LRT or IGT) with per-clock pause rules (Doors/Menu/F10-Bg).
+    const auto computeGameClock = [&](uint32_t mask) -> uint32_t {
+        int64_t sec = rawIgt > s_igtBaseSec ? static_cast<int64_t>(rawIgt - s_igtBaseSec) : 0;
+        if ((mask & kSpeedrunPauseDoors) != 0u) {
+            sec -= s_igtPausedMs / 1000;
+            if (s_inDoorLoad && rawIgt > s_pauseStartRawIgt) {
+                sec -= static_cast<int64_t>(rawIgt - s_pauseStartRawIgt);
+            }
+        }
+        if ((mask & kSpeedrunPauseMenu) == 0u) {
+            int64_t menuMs = g_srMenuPausedMs.load(std::memory_order_relaxed);
+            const int64_t mp = g_srMenuPauseStartMs.load(std::memory_order_relaxed);
+            if (mp != 0 && nowMs > mp) menuMs += (nowMs - mp);
+            sec += menuMs / 1000;
+        }
+        if ((mask & kSpeedrunPauseHost) == 0u) {
+            const uint64_t curNs = HostSuspend::PausedNanoseconds();
+            const uint64_t baseNs = g_srHostPauseBaseNs.load(std::memory_order_relaxed);
+            if (curNs > baseNs) sec += static_cast<int64_t>((curNs - baseNs) / 1'000'000'000ull);
+        }
+        return sec > 0 ? static_cast<uint32_t>(sec) : 0u;
+    };
+
+    const auto finishRun = [&](const char* reason, uint32_t lrtVal, uint32_t igtVal) {
+        if (!s_runActive || g_srRtaEndMs.load(std::memory_order_relaxed) != 0) return;
+        const uint64_t curNs = HostSuspend::PausedNanoseconds();
+        const uint64_t baseNs = g_srHostPauseBaseNs.load(std::memory_order_relaxed);
+        g_srHostPausedAtEndMs.store(curNs > baseNs ? static_cast<int64_t>((curNs - baseNs) / 1'000'000ull) : 0,
+                                    std::memory_order_relaxed);
+        g_srRtaEndMs.store(nowMs, std::memory_order_relaxed);
+        g_srPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srIgt.store(lrtVal, std::memory_order_relaxed);
+        g_srGameIgt.store(igtVal, std::memory_order_relaxed);
+        const int64_t rtaMs = ActiveRtaMs(nowMs);
+        const uint32_t mainTotal = mainClock == kSpeedrunMainIgt ? igtVal
+                                 : mainClock == kSpeedrunMainRta ? static_cast<uint32_t>(std::max<int64_t>(0, rtaMs) / 1000)
+                                                                 : lrtVal;
+        const uint32_t finalCh = s_chapter != kNone ? std::min<uint32_t>(s_chapter, kMainChapterCount - 1u) : 18u;
+        const uint32_t finalSplitLrt = lrtVal >= s_splitIgt ? (lrtVal - s_splitIgt) : 0u;
+        const uint32_t finalSplitMain = mainTotal >= s_splitMain ? (mainTotal - s_splitMain) : 0u;
+        CsvLine("split", finalCh, lrtVal, igtVal, rtaMs, finalSplitLrt, rawIgt);
+        CsvLine("finish", finalCh, lrtVal, igtVal, rtaMs, kNone, rawIgt);
+        g_srLastSplit.store(finalSplitMain, std::memory_order_relaxed);
+        g_srLastChapter.store(finalCh, std::memory_order_relaxed);
+        RecordSplitPb(finalCh, mainTotal, finalSplitMain, true);
+        RT_LOGF(RT_TAG_RUNTIME, "speedrun: finish (%s, lrt %u, igt %u, rta %.1f s, game_igt %u)\n",
+                reason, lrtVal, igtVal, rtaMs / 1000.0, rawIgt);
+    };
+
+    // Track proven r333 jetski ending milestones (even across rno0 == 3 -> 4 at end of GameResult).
+    if (s_runActive && !finished && room == 0x333u) {
+        const bool evt0 = StatusBit(pg, 19);
+        const bool mov0 = StatusBit(pg, 3);
+        if (!s_r333EvtStarted && rno0 == 3u && evt0 && stopFlg == 0x80440100u) {
+            s_r333EvtStarted = true;
+            if (endPoint == kSpeedrunEndJetskiCutsceneStart) {
+                finishRun("jetski cutscene start", computeGameClock(pauseLrt), computeGameClock(pauseIgt));
+            }
+        }
+        if (s_r333EvtStarted && mov0) {
+            s_r333MovieSeen = true;
+        }
+        if (s_r333MovieSeen && !s_r333MovieEnded && !mov0 && evt0 && stopFlg == 0x80440100u) {
+            s_r333MovieEnded = true;
+            if (endPoint == kSpeedrunEndJetskiCutsceneEnd) {
+                finishRun("jetski cutscene end", computeGameClock(pauseLrt), computeGameClock(pauseIgt));
+            }
+        }
+        if (s_r333MovieEnded && !s_r333ResultsSeen && stopFlg == 0xFFFFFFBFu) {
+            s_r333ResultsSeen = true;
+            if (endPoint == kSpeedrunEndResultsScreen) {
+                finishRun("results screen", computeGameClock(pauseLrt), computeGameClock(pauseIgt));
+            }
+        }
+        if (s_r333ResultsSeen && (rno0 == 4u || !evt0)) {
+            if (endPoint == kSpeedrunEndResultsDone) {
+                finishRun("results done", computeGameClock(pauseLrt), computeGameClock(pauseIgt));
+            }
+        }
+    } else if (room != 0x333u && room != 0u) {
+        resetR333State();
+    }
+
+    // Keep live clocks updated during door loads / pause menu according to each clock's own pause mask.
+    const bool finishedNow = g_srRtaEndMs.load(std::memory_order_relaxed) != 0;
+    if (s_runActive && !finishedNow && !title && room != 0u) {
+        const bool lrtPaused = ((pauseLrt & kSpeedrunPauseDoors) != 0u && s_inDoorLoad) ||
+                               ((pauseLrt & kSpeedrunPauseMenu) != 0u && inPauseMenu);
+        const bool igtPaused = ((pauseIgt & kSpeedrunPauseDoors) != 0u && s_inDoorLoad) ||
+                               ((pauseIgt & kSpeedrunPauseMenu) != 0u && inPauseMenu);
+        if (!lrtPaused) g_srIgt.store(computeGameClock(pauseLrt), std::memory_order_relaxed);
+        if (!igtPaused) g_srGameIgt.store(computeGameClock(pauseIgt), std::memory_order_relaxed);
+    }
+
+    // Outside free play (Rno0 != 3), wait for gameplay before running start/split logic.
+    if (rno0 != 3u) {
         if (!s_runActive && (startMode == kSpeedrunStartManual || (startMode == kSpeedrunStartPlayerControl && s_armedControl))) {
             g_srWaiting.store(true, std::memory_order_relaxed);
             g_srIgt.store(0u, std::memory_order_relaxed);
+            g_srGameIgt.store(0u, std::memory_order_relaxed);
         }
         return;
     }
 
     // Time went back (New Game or a loaded save): end any previous run and clear pause totals.
     if (s_lastRawIgt != kNone && rawIgt + 5u < s_lastRawIgt) {
-        if (s_runActive && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
-            const uint32_t prevShown = g_srIgt.load(std::memory_order_relaxed);
-            CsvLine("reset", s_chapter != kNone ? s_chapter : 0u, prevShown != kNone ? prevShown : s_lastRawIgt,
-                    ActiveRtaMs(nowMs), kNone, s_lastRawIgt);
+        if (s_runActive && !finished) {
+            const uint32_t prevLrt = g_srIgt.load(std::memory_order_relaxed);
+            const uint32_t prevIgt = g_srGameIgt.load(std::memory_order_relaxed);
+            CsvLine("reset", s_chapter != kNone ? s_chapter : 0u, prevLrt != kNone ? prevLrt : s_lastRawIgt,
+                    prevIgt != kNone ? prevIgt : s_lastRawIgt, ActiveRtaMs(nowMs), kNone, s_lastRawIgt);
         }
         g_srRtaStartMs.store(0, std::memory_order_relaxed);
         g_srRtaEndMs.store(0, std::memory_order_relaxed);
         g_srPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPausedMs.store(0, std::memory_order_relaxed);
+        g_srMenuPausedMs.store(0, std::memory_order_relaxed);
+        g_srDoorPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srMenuPauseStartMs.store(0, std::memory_order_relaxed);
+        g_srHostPauseBaseNs.store(0, std::memory_order_relaxed);
+        g_srHostPausedAtEndMs.store(0, std::memory_order_relaxed);
         g_srPauseStartMs.store(0, std::memory_order_relaxed);
         g_srLastSplit.store(kNone, std::memory_order_relaxed);
         g_srLastChapter.store(kNone, std::memory_order_relaxed);
@@ -1510,6 +1860,13 @@ void UpdateSpeedrun() {
         s_armedControl = false;
         s_ctrlFrames = 0;
         s_runActive = false;
+        s_splitMain = 0;
+        resetR333State();
+        {
+            std::lock_guard<std::mutex> lock(g_srPbMutex);
+            g_srRunActiveFlag = false;
+            ClearRunSplitsLocked();
+        }
     }
 
     // Run start logic (only when no run is active; changing startMode mid-run applies to the next run).
@@ -1517,15 +1874,8 @@ void UpdateSpeedrun() {
         if (startMode == kSpeedrunStartNewGame) {
             g_srWaiting.store(false, std::memory_order_relaxed);
             if (s_chapter == kNone && rawIgt < 10u && chapter == 0u) {
-                g_srRtaStartMs.store(nowMs - static_cast<int64_t>(rawIgt) * 1000, std::memory_order_relaxed);
-                g_srRtaEndMs.store(0, std::memory_order_relaxed);
-                g_srPausedMs.store(0, std::memory_order_relaxed);
-                g_srPauseStartMs.store(0, std::memory_order_relaxed);
-                s_igtBaseSec = 0;
-                s_igtPausedMs = 0;
-                s_splitIgt = 0;
-                s_runActive = true;
-                CsvLine("start", 0, rawIgt, static_cast<int64_t>(rawIgt) * 1000, kNone, rawIgt);
+                startNewRun(nowMs - static_cast<int64_t>(rawIgt) * 1000, 0u, 0u, rawIgt, rawIgt, rawIgt);
+                CsvLine("start", 0, rawIgt, rawIgt, static_cast<int64_t>(rawIgt) * 1000, kNone, rawIgt);
                 RT_LOGF(RT_TAG_RUNTIME, "speedrun: run started (new game, igt %u)\n", rawIgt);
             }
         } else if (startMode == kSpeedrunStartPlayerControl) {
@@ -1543,24 +1893,14 @@ void UpdateSpeedrun() {
                     // Wait 4 consecutive retraces (~2 game frames) so the 1-frame gap between gameRoomInit
                     // and r100's opening cutscene does not fire before Leon actually gets control.
                     if (++s_ctrlFrames >= 4u) {
-                        g_srRtaStartMs.store(nowMs, std::memory_order_relaxed);
-                        g_srRtaEndMs.store(0, std::memory_order_relaxed);
-                        g_srPausedMs.store(0, std::memory_order_relaxed);
-                        g_srPauseStartMs.store(0, std::memory_order_relaxed);
-                        g_srWaiting.store(false, std::memory_order_relaxed);
-                        s_igtBaseSec = rawIgt;
-                        s_igtPausedMs = 0;
-                        s_splitIgt = 0;
-                        s_chapter = 0u;
-                        s_armedControl = false;
-                        s_ctrlFrames = 0;
-                        s_runActive = true;
-                        CsvLine("start", 0, 0u, 0, kNone, rawIgt);
+                        startNewRun(nowMs, rawIgt, 0u, 0u, 0u, rawIgt);
+                        CsvLine("start", 0, 0u, 0u, 0, kNone, rawIgt);
                         RT_LOGF(RT_TAG_RUNTIME, "speedrun: run started (player control in r100, game_igt %u)\n",
                                 rawIgt);
                     } else {
                         g_srWaiting.store(true, std::memory_order_relaxed);
                         g_srIgt.store(0u, std::memory_order_relaxed);
+                        g_srGameIgt.store(0u, std::memory_order_relaxed);
                         g_srChapter.store(chapter, std::memory_order_relaxed);
                         s_lastRawIgt = rawIgt;
                         return;
@@ -1569,6 +1909,7 @@ void UpdateSpeedrun() {
                     s_ctrlFrames = 0;
                     g_srWaiting.store(true, std::memory_order_relaxed);
                     g_srIgt.store(0u, std::memory_order_relaxed);
+                    g_srGameIgt.store(0u, std::memory_order_relaxed);
                     g_srChapter.store(chapter, std::memory_order_relaxed);
                     s_lastRawIgt = rawIgt;
                     return;
@@ -1579,46 +1920,60 @@ void UpdateSpeedrun() {
         } else { // kSpeedrunStartManual
             g_srWaiting.store(true, std::memory_order_relaxed);
             g_srIgt.store(0u, std::memory_order_relaxed);
+            g_srGameIgt.store(0u, std::memory_order_relaxed);
             g_srChapter.store(chapter, std::memory_order_relaxed);
             s_lastRawIgt = rawIgt;
             return;
         }
     }
 
-    const uint32_t igtSub = s_igtBaseSec + static_cast<uint32_t>(s_igtPausedMs / 1000);
-    const uint32_t shownIgt = rawIgt > igtSub ? (rawIgt - igtSub) : 0u;
+    const uint32_t shownLrt = computeGameClock(pauseLrt);
+    const uint32_t shownIgt = computeGameClock(pauseIgt);
+    const int64_t curRtaMs = ActiveRtaMs(nowMs);
+    const uint32_t mainTotal = mainClock == kSpeedrunMainIgt ? shownIgt
+                             : mainClock == kSpeedrunMainRta ? static_cast<uint32_t>(std::max<int64_t>(0, curRtaMs) / 1000)
+                                                             : shownLrt;
 
     if (s_chapter == kNone) {
         s_chapter = chapter;
-        if (!s_runActive) s_splitIgt = shownIgt;
+        if (!s_runActive) {
+            s_splitIgt = shownLrt;
+            s_splitMain = mainTotal;
+        }
     } else if (chapter == s_chapter + 1u) {
-        const uint32_t split = shownIgt >= s_splitIgt ? (shownIgt - s_splitIgt) : 0u;
-        const int64_t rtaMs = ActiveRtaMs(nowMs);
-        CsvLine("split", s_chapter, shownIgt, rtaMs, split, rawIgt);
+        const uint32_t splitLrt = shownLrt >= s_splitIgt ? (shownLrt - s_splitIgt) : 0u;
+        const uint32_t splitMain = mainTotal >= s_splitMain ? (mainTotal - s_splitMain) : 0u;
+        CsvLine("split", s_chapter, shownLrt, shownIgt, curRtaMs, splitLrt, rawIgt);
         char label[8];
         ChapterLabel(s_chapter, label, sizeof(label));
-        RT_LOGF(RT_TAG_RUNTIME, "speedrun: %s done in %u s (igt %u, rta %.1f s, game_igt %u)\n", label, split,
-                shownIgt, rtaMs / 1000.0, rawIgt);
-        g_srLastSplit.store(split, std::memory_order_relaxed);
+        RT_LOGF(RT_TAG_RUNTIME, "speedrun: %s done in %u s (lrt %u, igt %u, rta %.1f s, game_igt %u)\n", label,
+                splitLrt, shownLrt, shownIgt, curRtaMs / 1000.0, rawIgt);
+        g_srLastSplit.store(splitMain, std::memory_order_relaxed);
         g_srLastChapter.store(s_chapter, std::memory_order_relaxed);
-        s_splitIgt = shownIgt;
+        if (s_runActive) RecordSplitPb(s_chapter, mainTotal, splitMain, false);
+        s_splitIgt = shownLrt;
+        s_splitMain = mainTotal;
         s_chapter = chapter;
-        if (chapter >= kMainChapterCount && s_runActive && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
-            g_srRtaEndMs.store(nowMs, std::memory_order_relaxed);
-            CsvLine("finish", chapter, shownIgt, rtaMs, kNone, rawIgt);
+        if (chapter >= 18u && endPoint == kSpeedrunEndChapter18 && s_runActive &&
+            g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
+            finishRun("chapter 5-4 end", shownLrt, shownIgt);
         }
     } else if (chapter != s_chapter) {
         s_chapter = chapter;  // a loaded save
-        s_splitIgt = shownIgt;
+        s_splitIgt = shownLrt;
+        s_splitMain = mainTotal;
     }
     s_lastRawIgt = rawIgt;
-    g_srIgt.store(shownIgt, std::memory_order_relaxed);
+    if (!finishedNow && g_srRtaEndMs.load(std::memory_order_relaxed) == 0) {
+        g_srIgt.store(shownLrt, std::memory_order_relaxed);
+        g_srGameIgt.store(shownIgt, std::memory_order_relaxed);
+    }
     g_srChapter.store(chapter, std::memory_order_relaxed);
     // Every minute: the raw fields, to check the offsets against the game's own clock.
     if (++s_logCount % 3600u == 1u) {
         RT_LOGF(RT_TAG_RUNTIME,
-                "speedrun: igt %u (game_igt %u, play_time %u, game_start_time %u, now %u, paused %.1f s), chapter %u\n",
-                shownIgt, rawIgt, played, start, nowSec,
+                "speedrun: lrt %u, igt %u (game_igt %u, play_time %u, game_start_time %u, now %u, paused %.1f s), chapter %u\n",
+                shownLrt, shownIgt, rawIgt, played, start, nowSec,
                 g_srPausedMs.load(std::memory_order_relaxed) / 1000.0, chapter);
     }
 }
@@ -1921,14 +2276,92 @@ bool ClearSpeedrunSplits() {
     return !ec;
 }
 
+bool ResetSpeedrunPb() {
+    std::error_code ec;
+    std::filesystem::remove(PbJsonPath(), ec);
+    {
+        std::lock_guard<std::mutex> lock(g_srPbMutex);
+        g_srPbLoaded = true;
+        g_srPbTotalSec = 0;
+        for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+            g_srPbSplits[i] = kNone;
+            g_srBestSegs[i] = kNone;
+        }
+        g_srPrevSegDeltaSec = 0;
+        g_srPrevSegHasDelta = false;
+        g_srPrevSegGold = false;
+    }
+    RT_LOGF(RT_TAG_RUNTIME, "speedrun: speedrun-pb.json cleared%s\n", ec ? " (failed)" : "");
+    return !ec;
+}
+
+void SpeedrunChapterLabel(uint32_t chapter, char* out, size_t size) {
+    ChapterLabel(chapter, out, size);
+}
+
+bool GetSpeedrunSnapshot(SpeedrunSnapshot& out) {
+    if (!g_speedrun.load(std::memory_order_relaxed)) {
+        out.active = false;
+        return false;
+    }
+    out.active = true;
+    out.waiting = g_srWaiting.load(std::memory_order_relaxed);
+    out.paused = g_srPauseStartMs.load(std::memory_order_relaxed) != 0;
+    out.finished = g_srRtaEndMs.load(std::memory_order_relaxed) != 0;
+    out.lrtSec = g_srIgt.load(std::memory_order_relaxed);
+    out.igtSec = g_srGameIgt.load(std::memory_order_relaxed);
+    out.rtaMs = ActiveRtaMs(SteadyMs());
+    out.chapter = g_srChapter.load(std::memory_order_relaxed);
+    out.lastSplitSec = g_srLastSplit.load(std::memory_order_relaxed);
+    out.lastSplitChapter = g_srLastChapter.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_srPbMutex);
+    LoadPbLocked();
+    out.runActive = g_srRunActiveFlag;
+    out.prevSegDeltaSec = g_srPrevSegDeltaSec;
+    out.prevSegHasDelta = g_srPrevSegHasDelta;
+    out.prevSegGold = g_srPrevSegGold;
+    out.pbTotalSec = g_srPbTotalSec;
+    uint32_t sob = 0;
+    bool anyBest = false;
+    for (uint32_t i = 0; i < kMainChapterCount; ++i) {
+        out.runSplits[i] = g_srRunSplits[i];
+        out.runSegs[i] = g_srRunSegs[i];
+        out.pbSplits[i] = g_srPbSplits[i];
+        out.bestSegs[i] = g_srBestSegs[i];
+        if (g_srBestSegs[i] != kNone) {
+            sob += g_srBestSegs[i];
+            anyBest = true;
+        }
+    }
+    out.sumOfBestSec = sob;
+    out.hasSumOfBest = anyBest;
+    return true;
+}
+
 void SetSpeedrunOverlay(const SpeedrunOverlay& overlay) {
     g_srCorner.store(std::clamp(overlay.corner, 0, 3), std::memory_order_relaxed);
     g_srSize.store(std::clamp(overlay.sizePercent, 50, 300), std::memory_order_relaxed);
     g_srOpacity.store(std::clamp(overlay.opacityPercent, 0, 100), std::memory_order_relaxed);
-    g_srShows.store(overlay.shows & kSpeedrunShowDefault, std::memory_order_relaxed);
+    g_srShows.store(overlay.shows & 63u, std::memory_order_relaxed);
     g_srPauses.store(overlay.pauses & kSpeedrunPauseDefault, std::memory_order_relaxed);
+    g_srPausesIgt.store(overlay.pausesIgt & kSpeedrunPauseDefault, std::memory_order_relaxed);
+    g_srPausesRta.store(overlay.pausesRta & kSpeedrunPauseDefault, std::memory_order_relaxed);
     g_srStartMode.store(std::clamp(overlay.startMode, kSpeedrunStartNewGame, kSpeedrunStartManual),
                         std::memory_order_relaxed);
+    g_srEndPoint.store(std::clamp(overlay.endPoint, kSpeedrunEndJetskiCutsceneEnd, kSpeedrunEndChapter18),
+                       std::memory_order_relaxed);
+    g_srLayout.store(std::clamp(overlay.layout, kSpeedrunLayoutCompact, kSpeedrunLayoutLiveSplit),
+                     std::memory_order_relaxed);
+    g_srMainClock.store(std::clamp(overlay.mainClock, kSpeedrunMainLrt, kSpeedrunMainRta),
+                        std::memory_order_relaxed);
+    g_srComponents.store(overlay.components & kSpeedrunCompDefault, std::memory_order_relaxed);
+    g_srSplitRows.store(std::clamp(overlay.splitRows, 3, static_cast<int>(kMainChapterCount)),
+                        std::memory_order_relaxed);
+    g_srColorPreset.store(std::clamp(overlay.colorPreset, kSpeedrunColorClassic, kSpeedrunColorContrast),
+                          std::memory_order_relaxed);
+    g_srOffsetX.store(std::clamp(overlay.offsetX, -200, 200), std::memory_order_relaxed);
+    g_srOffsetY.store(std::clamp(overlay.offsetY, -200, 200), std::memory_order_relaxed);
+    g_srMargin.store(std::clamp(overlay.margin, 0, 40), std::memory_order_relaxed);
 }
 
 SpeedrunOverlay SpeedrunOverlaySettings() {
@@ -1938,7 +2371,18 @@ SpeedrunOverlay SpeedrunOverlaySettings() {
     overlay.opacityPercent = g_srOpacity.load(std::memory_order_relaxed);
     overlay.shows = g_srShows.load(std::memory_order_relaxed);
     overlay.pauses = g_srPauses.load(std::memory_order_relaxed);
+    overlay.pausesIgt = g_srPausesIgt.load(std::memory_order_relaxed);
+    overlay.pausesRta = g_srPausesRta.load(std::memory_order_relaxed);
     overlay.startMode = g_srStartMode.load(std::memory_order_relaxed);
+    overlay.endPoint = g_srEndPoint.load(std::memory_order_relaxed);
+    overlay.layout = g_srLayout.load(std::memory_order_relaxed);
+    overlay.mainClock = g_srMainClock.load(std::memory_order_relaxed);
+    overlay.components = g_srComponents.load(std::memory_order_relaxed);
+    overlay.splitRows = g_srSplitRows.load(std::memory_order_relaxed);
+    overlay.colorPreset = g_srColorPreset.load(std::memory_order_relaxed);
+    overlay.offsetX = g_srOffsetX.load(std::memory_order_relaxed);
+    overlay.offsetY = g_srOffsetY.load(std::memory_order_relaxed);
+    overlay.margin = g_srMargin.load(std::memory_order_relaxed);
     return overlay;
 }
 
@@ -1968,24 +2412,34 @@ bool SpeedrunTimerPaused() {
     return g_srPauseStartMs.load(std::memory_order_relaxed) != 0;
 }
 
-// The top line holds the clocks (IGT, RTA), the bottom one the chapter and the last split, each part only when
-// Settings > Speedrun shows it. An empty line stays empty.
+// The top line holds the clocks (LRT, IGT, optional RTA), the bottom one the chapter and the last split,
+// each part only when Settings > Speedrun shows it. An empty line stays empty.
 bool SpeedrunLines(char* top, size_t topSize, char* bottom, size_t bottomSize) {
     if (!g_speedrun.load(std::memory_order_relaxed)) return false;
     const uint32_t shows = g_srShows.load(std::memory_order_relaxed);
-    const uint32_t igt = g_srIgt.load(std::memory_order_relaxed);
+    const uint32_t lrt = g_srIgt.load(std::memory_order_relaxed);
+    const uint32_t igt = g_srGameIgt.load(std::memory_order_relaxed);
     const uint32_t chapter = g_srChapter.load(std::memory_order_relaxed);
     const bool waiting = g_srWaiting.load(std::memory_order_relaxed);
     const int64_t rtaMs = ActiveRtaMs(SteadyMs());
-    char igtText[16] = "--:--", rtaText[16] = "--:--";
+    char lrtText[16] = "--:--", igtText[16] = "--:--", rtaText[16] = "--:--";
+    if (lrt != kNone) FormatTime(lrt, lrtText, sizeof(lrtText));
     if (igt != kNone) FormatTime(igt, igtText, sizeof(igtText));
     if (rtaMs >= 0) FormatTime(static_cast<uint32_t>(rtaMs / 1000), rtaText, sizeof(rtaText));
     else if (waiting) std::snprintf(rtaText, sizeof(rtaText), "0:00");
-    const bool showIgt = (shows & kSpeedrunShowIgt) != 0, showRta = (shows & kSpeedrunShowRta) != 0;
-    if (showIgt && showRta) std::snprintf(top, topSize, "IGT %s  RTA %s", igtText, rtaText);
-    else if (showIgt) std::snprintf(top, topSize, "IGT %s", igtText);
-    else if (showRta) std::snprintf(top, topSize, "RTA %s", rtaText);
-    else if (topSize > 0) top[0] = '\0';
+    const bool showLrt = (shows & kSpeedrunShowLrt) != 0;
+    const bool showIgt = (shows & kSpeedrunShowIgt) != 0;
+    const bool showRta = (shows & kSpeedrunShowRta) != 0;
+    if (topSize > 0) top[0] = '\0';
+    size_t pos = 0;
+    const auto appendClock = [&](const char* name, const char* val) {
+        if (topSize == 0 || pos >= topSize - 1) return;
+        const int n = std::snprintf(top + pos, topSize - pos, "%s%s %s", pos > 0 ? "  " : "", name, val);
+        if (n > 0) pos = std::min(topSize - 1, pos + static_cast<size_t>(n));
+    };
+    if (showLrt) appendClock("LRT", lrtText);
+    if (showIgt) appendClock("IGT", igtText);
+    if (showRta) appendClock("RTA", rtaText);
     char chapterText[16] = "";
     if ((shows & kSpeedrunShowChapter) != 0) {
         char label[8] = "--";

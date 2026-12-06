@@ -69,7 +69,18 @@ final class F10Options {
         add("speedrun_opacity", AppSettings::speedrunOpacity, (s, v) -> s.setSpeedrunOpacity(asInt(v)));
         add("speedrun_shows", AppSettings::speedrunShows, (s, v) -> s.setSpeedrunShows(asInt(v)));
         add("speedrun_pauses", AppSettings::speedrunPauses, (s, v) -> s.setSpeedrunPauses(asInt(v)));
+        add("speedrun_pause_igt", AppSettings::speedrunPauseIgt, (s, v) -> s.setSpeedrunPauseIgt(asInt(v)));
+        add("speedrun_pause_rta", AppSettings::speedrunPauseRta, (s, v) -> s.setSpeedrunPauseRta(asInt(v)));
         add("speedrun_start", AppSettings::speedrunStart, (s, v) -> s.setSpeedrunStart(asInt(v)));
+        add("speedrun_end", AppSettings::speedrunEnd, (s, v) -> s.setSpeedrunEnd(asInt(v)));
+        add("speedrun_layout", AppSettings::speedrunLayout, (s, v) -> s.setSpeedrunLayout(asInt(v)));
+        add("speedrun_main_clock", AppSettings::speedrunMainClock, (s, v) -> s.setSpeedrunMainClock(asInt(v)));
+        add("speedrun_components", AppSettings::speedrunComponents, (s, v) -> s.setSpeedrunComponents(asInt(v)));
+        add("speedrun_split_rows", AppSettings::speedrunSplitRows, (s, v) -> s.setSpeedrunSplitRows(asInt(v)));
+        add("speedrun_color", AppSettings::speedrunColor, (s, v) -> s.setSpeedrunColor(asInt(v)));
+        add("speedrun_offset_x", AppSettings::speedrunOffsetX, (s, v) -> s.setSpeedrunOffsetX(asInt(v)));
+        add("speedrun_offset_y", AppSettings::speedrunOffsetY, (s, v) -> s.setSpeedrunOffsetY(asInt(v)));
+        add("speedrun_margin", AppSettings::speedrunMargin, (s, v) -> s.setSpeedrunMargin(asInt(v)));
 
         // Minimap
         add("minimap", s -> s.minimap() ? 1 : 0, (s, v) -> s.setMinimap(asBool(v)));
@@ -84,6 +95,7 @@ final class F10Options {
         add("texture_filter", AppSettings::textureFilter, (s, v) -> s.setTextureFilter(asInt(v)));
         add("frameskip", AppSettings::frameskip, (s, v) -> s.setFrameskip(asInt(v)));
         add("picture_hold", s -> s.pictureHold() ? 1 : 0, (s, v) -> s.setPictureHold(asBool(v)));
+        add("present_every_refresh", s -> s.presentEveryRefresh() ? 1 : 0, (s, v) -> s.setPresentEveryRefresh(asBool(v)));
         add("fog_level", AppSettings::fogLevel, (s, v) -> s.setFogLevel(asInt(v)));
         add("draw_distance", AppSettings::drawDistance, (s, v) -> s.setDrawDistance(asInt(v)));
 

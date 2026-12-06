@@ -1131,3 +1131,63 @@ Touch layout editor: the right stick used for scope and binoculars zoom can now 
 Play As: Leon-only room items now appear for stand-in characters in the main story.	Main Sebagai: item ruangan khusus Leon kini tetap muncul untuk karakter pengganti di cerita utama.
 Play As Ada: she no longer hangs in the air after a fall (Water Hall balcony).	Main Sebagai Ada: Ada tidak lagi tergantung di udara setelah jatuh (balkon Water Hall).
 Cheats > Item Stack now stops at 999: the case shows three digits, so a stack past 999 read 0.	Cheat > Tumpukan Item kini berhenti di 999: tas hanya menampilkan tiga digit, jadi tumpukan di atas 999 terbaca 0.
+
+A timer with Loadless Time (LRT), In-Game Time (IGT), optional RTA and chapter splits, also saved to speedrun.csv. Cheats and Stage Select are off while it is on.	Timer dengan Loadless Time (LRT), In-Game Time (IGT), RTA opsional, dan split bab, juga disimpan ke speedrun.csv. Cheat dan Pilih Stage dimatikan selama aktif.
+Timer Layout	Tata Letak Timer
+Compact	Ringkas
+Compact shows two lines; LiveSplit adds a split list, delta vs personal best, previous segment and sum of best.	Ringkas menampilkan dua baris; LiveSplit menambah daftar split, selisih terhadap rekor pribadi, segmen sebelumnya, dan jumlah terbaik.
+Clocks Shown	Jam yang Ditampilkan
+LRT pauses during doors and room loads; IGT is the game's play clock (counts doors, pauses in the pause menu); RTA is real time.	LRT berhenti saat pintu dan muat ruangan; IGT adalah jam main game (menghitung pintu, berhenti di menu jeda); RTA adalah waktu nyata.
+Chapter Splits	Split Bab
+Shows the current chapter and the time of the chapter just finished in Compact layout.	Menampilkan bab saat ini dan waktu bab yang baru selesai di tata letak Ringkas.
+Main Timer	Timer Utama
+Which clock is shown large and used for splits, personal best and best segments.	Jam mana yang ditampilkan besar dan dipakai untuk split, rekor pribadi, dan segmen terbaik.
+LiveSplit Parts	Bagian LiveSplit
+Turn individual LiveSplit panel components on or off.	Nyalakan atau matikan masing-masing komponen panel LiveSplit.
+Splits	Split
+Other Clocks	Jam Lain
+Prev Seg	Seg Sebelumnya
+Sum of Best	Jumlah Terbaik
+Split Rows	Baris Split
+How many chapters are visible at once in the LiveSplit split list.	Berapa banyak bab yang tampil sekaligus di daftar split LiveSplit.
+Timer Colors	Warna Timer
+Color theme for the timer and LiveSplit panel.	Tema warna untuk timer dan panel LiveSplit.
+Classic	Klasik
+Crimson	Merah Tua
+Cyan	Sian
+Contrast	Kontras
+Placed inside the game picture (4:3 / 16:9 area); full-screen stretch uses the screen edge.	Ditempatkan di dalam gambar game (area 4:3 / 16:9); mode layar penuh memakai tepi layar.
+Timer X Offset	Geser X Timer
+Fine horizontal offset inside the game picture.	Geseran halus mendatar di dalam gambar game.
+Timer Y Offset	Geser Y Timer
+Fine vertical offset inside the game picture.	Geseran halus tegak di dalam gambar game.
+Timer Margin	Margin Timer
+Space between the timer and the edge of the game picture.	Jarak antara timer dan tepi gambar game.
+Doors / Loads	Pintu / Muat
+F10 / Bg	F10 / Latar
+LRT Pauses On	LRT Berhenti Saat
+Default: Doors / Loads, Pause Menu, and F10 / Background.	Bawaan: Pintu / Muat, Menu Jeda, dan F10 / Latar.
+IGT Pauses On	IGT Berhenti Saat
+Default: Pause Menu and F10 / Background (door loads keep counting, like Steam).	Bawaan: Menu Jeda dan F10 / Latar (muat pintu tetap dihitung, seperti Steam).
+RTA Pauses On	RTA Berhenti Saat
+Default: none (real time runs continuously).	Bawaan: tidak ada (waktu nyata berjalan terus).
+Timer End	Akhir Timer
+When the run finishes and stops all clocks. Jetski End (default) stops on the black frame right after the final jetski escape cutscene (Steam rule).	Kapan run selesai dan semua jam berhenti. Akhir Jetski (bawaan) berhenti di frame hitam tepat setelah cutscene kabur jetski (aturan Steam).
+Jetski End	Akhir Jetski
+Jetski Cutscene	Cutscene Jetski
+Results	Hasil
+After Results	Setelah Hasil
+Ch 5-4	Bab 5-4
+Reset Personal Best	Reset Rekor Pribadi
+Deletes your saved personal best and best segments (speedrun-pb.json).	Menghapus rekor pribadi dan segmen terbaik tersimpan (speedrun-pb.json).
+Reset Personal Best?	Reset Rekor Pribadi?
+This deletes your saved personal best and best segments (speedrun-pb.json).	Ini akan menghapus rekor pribadi dan segmen terbaik tersimpan (speedrun-pb.json).
+Personal best reset.	Rekor pribadi direset.
+Could not delete speedrun-pb.json.	Tidak bisa menghapus speedrun-pb.json.
+Present Every Refresh (recording / streaming)	Tampilkan Tiap Refresh (rekam / streaming)
+Re-presents the last frame on display refreshes with no new game picture, keeping a steady 60 Hz stream for screen recorders and live streams. Uses slightly more GPU and battery; off by default.	Menampilkan ulang frame terakhir pada refresh layar yang tidak memiliki gambar game baru agar rekaman layar dan siaran langsung tetap stabil 60 Hz. Sedikit menambah beban GPU dan baterai; mati secara bawaan.
+Speedrun Mode: shows Loadless Time (LRT), In-Game Time (IGT, keeps running through door loads and pauses in the pause menu like Steam), and optional RTA; stops automatically on the black frame right after the final jetski escape cutscene (with selectable end points).	Mode Speedrun: menampilkan Loadless Time (LRT), In-Game Time (IGT, tetap berjalan saat buka pintu dan berhenti di menu jeda seperti Steam), serta RTA opsional; berhenti otomatis di frame hitam tepat setelah cutscene kabur jetski (dengan pilihan titik akhir).
+Speedrun LiveSplit layout: full panel with split list, green/red delta vs personal best, gold best segments, previous segment, sum of best (saved to speedrun-pb.json), per-clock pause rules, color themes, and placement inside the 4:3 / 16:9 game picture.	Tata letak LiveSplit Speedrun: panel lengkap berisi daftar split, selisih hijau/merah terhadap rekor pribadi, segmen terbaik emas, segmen sebelumnya, jumlah terbaik (disimpan di speedrun-pb.json), aturan jeda per jam, tema warna, dan penempatan di dalam gambar game 4:3 / 16:9.
+Present Every Refresh (recording / streaming) in Settings > Performance and F10: re-presents the last frame on idle display refreshes so screen recordings and live streams stay smooth (off by default).	Tampilkan Tiap Refresh (rekam / streaming) di Pengaturan > Performa dan F10: menampilkan ulang frame terakhir pada refresh kosong agar rekaman layar dan live streaming tetap mulus (mati secara bawaan).
+Keyboard & Mouse on Android: right-click aiming on combo keyboard+mouse dongles no longer triggers a stray Enter / OK press.	Keyboard & Mouse di Android: membidik klik kanan pada dongle kombo keyboard+mouse tidak lagi memicu tekanan Enter / OK nyasar.
+Keyboard & Mouse: aiming with the mouse inside a rifle scope or binoculars is now smooth instead of jumping in coarse steps.	Keyboard & Mouse: membidik dengan mouse di dalam scope senapan atau teropong kini mulus tanpa melompat kasar.

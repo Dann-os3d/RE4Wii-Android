@@ -1178,6 +1178,13 @@ final class SettingsMenu {
                     }
                     confirmPictureHold();
                 }, false);
+        toggleRow(Tr.t("Present Every Refresh (recording / streaming)"),
+                Tr.t("Re-presents the last frame on display refreshes with no new game picture, keeping a steady 60 Hz "
+                        + "stream for screen recorders and live streams. Uses slightly more GPU and battery; off by default."),
+                settings.presentEveryRefresh(), true, on -> {
+                    settings.setPresentEveryRefresh(on);
+                    changed();
+                });
 
         group(Tr.t("Resolution and Heat"));
         heldToggle("dynamic_resolution", Tr.t("Dynamic Resolution"), Tr.t("Lowers the render resolution while the GPU holds the game back "
@@ -1360,23 +1367,74 @@ final class SettingsMenu {
     /** Speedrun: the mode itself and how its timer looks (game_tweaks.cpp, settings_overlay.cpp). */
     private void showSpeedrun() {
         final boolean on = settings.speedrunMode();
-        toggleRow(Tr.t("Speedrun Mode"), Tr.t("A timer with the game's own play time (IGT), real time since New Game "
-                        + "(RTA) and the time of each chapter, also saved to speedrun.csv. Cheats and Stage Select "
-                        + "are off while it is on."),
+        toggleRow(Tr.t("Speedrun Mode"), Tr.t("A timer with Loadless Time (LRT), In-Game Time (IGT), optional RTA "
+                        + "and chapter splits, also saved to speedrun.csv. Cheats and Stage Select are off while it is on."),
                 on, value -> {
                     settings.setSpeedrunMode(value);
                     changed();
                 });
-        final String[] parts = {"IGT", "RTA", Tr.t("Chapter"), Tr.t("Last split")};
+        choiceRow(Tr.t("Timer Layout"), Tr.t("Compact shows two lines; LiveSplit adds a split list, delta vs personal "
+                        + "best, previous segment and sum of best."),
+                new String[] {Tr.t("Compact"), "LiveSplit"},
+                settings.speedrunLayout(), on, which -> {
+                    settings.setSpeedrunLayout(which);
+                    changed();
+                });
         final int bits = settings.speedrunShows();
-        final boolean[] lit = new boolean[parts.length];
-        for (int i = 0; i < parts.length; ++i) lit[i] = (bits & (1 << i)) != 0;
-        multiRow(Tr.t("Timer Shows"), Tr.t("Tap to show or hide each part. IGT is the game's play clock, RTA the real "
-                        + "time since New Game; the last split is the time of the chapter just finished."),
-                parts, lit, on, which -> settings.setSpeedrunShows(settings.speedrunShows() ^ (1 << which)));
-        choiceRow(Tr.t("Timer Corner"), Tr.t("Where on the screen it sits."),
+        multiRow(Tr.t("Clocks Shown"), Tr.t("LRT pauses during doors and room loads; IGT is the game's play clock "
+                        + "(counts doors, pauses in the pause menu); RTA is real time."),
+                new String[] {"LRT", "IGT", "RTA"},
+                new boolean[] {(bits & 1) != 0, (bits & 2) != 0, (bits & 32) != 0}, on, which -> {
+                    final int bit = which == 2 ? 32 : (1 << which);
+                    settings.setSpeedrunShows(settings.speedrunShows() ^ bit);
+                });
+        multiRow(Tr.t("Chapter Splits"), Tr.t("Shows the current chapter and the time of the chapter just finished in Compact layout."),
+                new String[] {Tr.t("Chapter"), Tr.t("Last split")},
+                new boolean[] {(bits & 4) != 0, (bits & 8) != 0}, on,
+                which -> settings.setSpeedrunShows(settings.speedrunShows() ^ (4 << which)));
+        if (settings.speedrunLayout() == 1) {
+            choiceRow(Tr.t("Main Timer"), Tr.t("Which clock is shown large and used for splits, personal best and best segments."),
+                    new String[] {"LRT", "IGT", "RTA"},
+                    settings.speedrunMainClock(), on, which -> settings.setSpeedrunMainClock(which));
+            final int comps = settings.speedrunComponents();
+            multiRow(Tr.t("LiveSplit Parts"), Tr.t("Turn individual LiveSplit panel components on or off."),
+                    new String[] {Tr.t("Splits"), Tr.t("Main Timer"), Tr.t("Other Clocks"), Tr.t("Prev Seg"), Tr.t("Sum of Best")},
+                    new boolean[] {(comps & 1) != 0, (comps & 2) != 0, (comps & 4) != 0, (comps & 8) != 0, (comps & 16) != 0},
+                    on, which -> settings.setSpeedrunComponents(settings.speedrunComponents() ^ (1 << which)));
+            final int[] rowVals = {3, 5, 7, 10, 19};
+            final String[] rowLabels = {"3", "5", "7", "10", Tr.t("All")};
+            int rowAt = 1;
+            for (int i = 0; i < rowVals.length; ++i) {
+                if (rowVals[i] == settings.speedrunSplitRows()) rowAt = i;
+            }
+            sliderRow(Tr.t("Split Rows"), Tr.t("How many chapters are visible at once in the LiveSplit split list."),
+                    rowLabels, rowAt, on, which -> settings.setSpeedrunSplitRows(rowVals[which]));
+        }
+        choiceRow(Tr.t("Timer Colors"), Tr.t("Color theme for the timer and LiveSplit panel."),
+                new String[] {Tr.t("Classic"), Tr.t("Crimson"), Tr.t("Cyan"), Tr.t("Contrast")},
+                settings.speedrunColor(), on, which -> settings.setSpeedrunColor(which));
+        choiceRow(Tr.t("Timer Corner"), Tr.t("Placed inside the game picture (4:3 / 16:9 area); full-screen stretch uses the screen edge."),
                 new String[] {Tr.t("Top left"), Tr.t("Top right"), Tr.t("Bottom left"), Tr.t("Bottom right")},
                 settings.speedrunCorner(), on, which -> settings.setSpeedrunCorner(which));
+        final int[] offsets = {-200, -120, -60, -20, 0, 20, 60, 120, 200};
+        final String[] offLabels = {"-200", "-120", "-60", "-20", "0", "+20", "+60", "+120", "+200"};
+        int oxAt = 4, oyAt = 4;
+        for (int i = 0; i < offsets.length; ++i) {
+            if (offsets[i] == settings.speedrunOffsetX()) oxAt = i;
+            if (offsets[i] == settings.speedrunOffsetY()) oyAt = i;
+        }
+        sliderRow(Tr.t("Timer X Offset"), Tr.t("Fine horizontal offset inside the game picture."), offLabels, oxAt, on,
+                which -> settings.setSpeedrunOffsetX(offsets[which]));
+        sliderRow(Tr.t("Timer Y Offset"), Tr.t("Fine vertical offset inside the game picture."), offLabels, oyAt, on,
+                which -> settings.setSpeedrunOffsetY(offsets[which]));
+        final int[] margins = {0, 4, 6, 12, 20, 32};
+        final String[] marginLabels = {"0", "4", "6", "12", "20", "32"};
+        int mAt = 2;
+        for (int i = 0; i < margins.length; ++i) {
+            if (margins[i] == settings.speedrunMargin()) mAt = i;
+        }
+        sliderRow(Tr.t("Timer Margin"), Tr.t("Space between the timer and the edge of the game picture."), marginLabels, mAt, on,
+                which -> settings.setSpeedrunMargin(margins[which]));
         final int[] sizes = {50, 75, 100, 125, 150, 200, 250};
         final String[] sizeLabels = new String[sizes.length];
         int sizeAt = 2;
@@ -1395,16 +1453,27 @@ final class SettingsMenu {
         }
         sliderRow(Tr.t("Timer Background"), Tr.t("How dark the box behind the timer is; 0% leaves the text alone."),
                 opacityLabels, opacityAt, on, which -> settings.setSpeedrunOpacity(opacities[which]));
-        final String[] pauseParts = {Tr.t("Doors / Room Loads"), Tr.t("Pause Menu")};
-        final int pauseBits = settings.speedrunPauses();
-        final boolean[] pauseLit = {(pauseBits & 1) != 0, (pauseBits & 2) != 0};
-        multiRow(Tr.t("Timer Pauses"), Tr.t("Stops the timer during doors and room loads or while the game's pause "
-                        + "menu is open. The attache case, map and files keep the timer running."),
-                pauseParts, pauseLit, on, which -> settings.setSpeedrunPauses(settings.speedrunPauses() ^ (1 << which)));
+        final String[] pauseParts = {Tr.t("Doors / Loads"), Tr.t("Pause Menu"), Tr.t("F10 / Bg")};
+        final int pLrt = settings.speedrunPauses();
+        multiRow(Tr.t("LRT Pauses On"), Tr.t("Default: Doors / Loads, Pause Menu, and F10 / Background."),
+                pauseParts, new boolean[] {(pLrt & 1) != 0, (pLrt & 2) != 0, (pLrt & 4) != 0}, on,
+                which -> settings.setSpeedrunPauses(settings.speedrunPauses() ^ (1 << which)));
+        final int pIgt = settings.speedrunPauseIgt();
+        multiRow(Tr.t("IGT Pauses On"), Tr.t("Default: Pause Menu and F10 / Background (door loads keep counting, like Steam)."),
+                pauseParts, new boolean[] {(pIgt & 1) != 0, (pIgt & 2) != 0, (pIgt & 4) != 0}, on,
+                which -> settings.setSpeedrunPauseIgt(settings.speedrunPauseIgt() ^ (1 << which)));
+        final int pRta = settings.speedrunPauseRta();
+        multiRow(Tr.t("RTA Pauses On"), Tr.t("Default: none (real time runs continuously)."),
+                pauseParts, new boolean[] {(pRta & 1) != 0, (pRta & 2) != 0, (pRta & 4) != 0}, on,
+                which -> settings.setSpeedrunPauseRta(settings.speedrunPauseRta() ^ (1 << which)));
         choiceRow(Tr.t("Timer Start"), Tr.t("When the timer begins: at New Game, on the first frame Leon can move in "
                         + "1-1, or only when you press Start Timer in F10. Changing it applies to the next run."),
                 new String[] {Tr.t("New Game"), Tr.t("Player Control"), Tr.t("Manual")},
                 settings.speedrunStart(), on, which -> settings.setSpeedrunStart(which));
+        choiceRow(Tr.t("Timer End"), Tr.t("When the run finishes and stops all clocks. Jetski End (default) stops on "
+                        + "the black frame right after the final jetski escape cutscene (Steam rule)."),
+                new String[] {Tr.t("Jetski End"), Tr.t("Jetski Cutscene"), Tr.t("Results"), Tr.t("After Results"), Tr.t("Ch 5-4")},
+                settings.speedrunEnd(), on, which -> settings.setSpeedrunEnd(which));
         toggleRow(Tr.t("Save Splits"), Tr.t("Each run's start, chapter splits and finish also go to speedrun.csv in "
                         + "the RE4Wii folder (and into shared logs)."),
                 (settings.speedrunShows() & 16) != 0, on, value -> settings.setSpeedrunShows(
@@ -1416,6 +1485,17 @@ final class SettingsMenu {
                     android.widget.Toast.makeText(activity, gone ? Tr.t("Splits cleared.")
                             : Tr.t("Could not delete speedrun.csv."), android.widget.Toast.LENGTH_SHORT).show();
                 });
+        actionRow(Tr.t("Reset Personal Best"), Tr.t("Deletes your saved personal best and best segments (speedrun-pb.json)."),
+                Tr.t("Reset"), () -> new Sheet(activity, Tr.t("Reset Personal Best?"),
+                        Tr.t("This deletes your saved personal best and best segments (speedrun-pb.json)."))
+                        .action(Tr.t("Reset"), null, true, false, () -> {
+                            final java.io.File pb = new java.io.File(AppFiles.dataDir(activity), "speedrun-pb.json");
+                            final boolean gone = !pb.exists() || pb.delete();
+                            android.widget.Toast.makeText(activity, gone ? Tr.t("Personal best reset.")
+                                    : Tr.t("Could not delete speedrun-pb.json."), android.widget.Toast.LENGTH_SHORT).show();
+                        })
+                        .action(Tr.t("Cancel"), null, false, false, null)
+                        .show());
     }
 
     /** Only opened in a build with cheats (BuildConfig.CHEATS); applied at once in the game. */

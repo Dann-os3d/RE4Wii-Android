@@ -123,6 +123,60 @@ bool picture_hold_enabled() noexcept {
   }();
   return envOn;
 }
+// aurora_set_present_every_refresh (Settings > Display > Present Every Refresh): re-presents the last
+// finished frame on refreshes with no new picture so screen recorders / live streams receive a steady
+// swapchain stream. Off by default (adds one fullscreen blit per duplicate refresh).
+// -1: not set via API yet (lazily reads AURORA_PRESENT_EVERY_REFRESH after main.cpp applies env.txt).
+std::atomic<int> g_presentEveryRefresh{-1};
+bool present_every_refresh_enabled() noexcept {
+  const int state = g_presentEveryRefresh.load(std::memory_order_relaxed);
+  if (state >= 0) return state != 0;
+  static const bool envOn = [] {
+    const char* v = std::getenv("AURORA_PRESENT_EVERY_REFRESH");
+    return v != nullptr && v[0] == '1';
+  }();
+  return envOn;
+}
+void record_refresh_present_telemetry(bool duplicate) noexcept {
+  static PresentClock::time_point lastPresent{};
+  static PresentClock::time_point windowStart{};
+  static uint32_t totalPresents = 0;
+  static uint32_t dupPresents = 0;
+  static uint32_t over25ms = 0;
+  static double maxGapMs = 0.0;
+  static double sumGapMs = 0.0;
+  static const bool envLog = [] {
+    const char* v = std::getenv("AURORA_PRESENT_LOG");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  const auto now = PresentClock::now();
+  if (windowStart == PresentClock::time_point{}) {
+    windowStart = now;
+    lastPresent = now;
+    return;
+  }
+  const double gapMs = std::chrono::duration<double, std::milli>(now - lastPresent).count();
+  lastPresent = now;
+  ++totalPresents;
+  if (duplicate) ++dupPresents;
+  sumGapMs += gapMs;
+  if (gapMs > maxGapMs) maxGapMs = gapMs;
+  if (gapMs > 25.0) ++over25ms;
+  if (now - windowStart >= std::chrono::seconds(10)) {
+    if (envLog || present_every_refresh_enabled()) {
+      const double secs = std::chrono::duration<double>(now - windowStart).count();
+      const double avgMs = totalPresents > 0 ? (sumGapMs / totalPresents) : 0.0;
+      Log.info("present stream 10 s: {} presents ({:.1f}/s, {} dup), gap avg {:.2f} ms, max {:.2f} ms, >25ms: {}",
+               totalPresents, secs > 0.0 ? totalPresents / secs : 0.0, dupPresents, avgMs, maxGapMs, over25ms);
+    }
+    windowStart = now;
+    totalPresents = 0;
+    dupPresents = 0;
+    over25ms = 0;
+    maxGapMs = 0.0;
+    sumGapMs = 0.0;
+  }
+}
 // 30 FPS picture slack (AURORA_PICTURE_SLACK: 1 = on, 0 = off, default on in 30 FPS mode).
 // When explicitly set to 0, still runs measure-only pacing telemetry for phone/Windows A/B.
 // Read lazily on first use: runtime/src/main.cpp applies env.txt with setenv() in SDL_main,
@@ -1591,12 +1645,13 @@ bool present_presentation_job(const PresentationJob& job) {
                 webgpu::g_graphicsConfig.surfaceConfiguration.width,
                 webgpu::g_graphicsConfig.surfaceConfiguration.height)) {
           // 30 FPS picture slack (default on in 30 FPS mode with V-Sync) or Even Frame Pacing hold.
+          // Duplicate refresh re-presents skip the 30 FPS beat hold so they present on the odd refresh.
           g_presenterStep.store(kPresenterHold, std::memory_order_relaxed);
           const bool vsync = webgpu::vsync_enabled();
-          const bool mode30 = !job.interpolated && !aurora_frame_generation_active();
+          const bool mode30 = !job.interpolated && !job.duplicated && !aurora_frame_generation_active();
           const PictureSlackMode slackMode = picture_slack_mode();
           const bool slack = vsync && mode30 && slackMode != PictureSlackMode::ForcedOff;
-          const bool hold = picture_hold_enabled();
+          const bool hold = !job.duplicated && picture_hold_enabled();
           const bool measureOnly = vsync && mode30 && slackMode == PictureSlackMode::ForcedOff;
           const auto holdStarted = PresentClock::now();
           const int64_t shownVsync =
@@ -1616,9 +1671,12 @@ bool present_presentation_job(const PresentationJob& job) {
           // dropped frames, so the picture judders at half rate while the game never slows down.
           if (presentStatus == wgpu::Status::Success) {
             presented = true;
-            picture_rhythm_shown(shownVsync);
-            record_input_age(job);
-            record_sixty_diag_present(job);
+            record_refresh_present_telemetry(job.duplicated);
+            if (!job.duplicated) {
+              picture_rhythm_shown(shownVsync);
+              record_input_age(job);
+              record_sixty_diag_present(job);
+            }
             record_successful_present(
                 job.interpolated, job.logicalFrame, acquireDuration, encodeDuration,
                 finishDuration, submitDuration, presentDuration,
@@ -1733,36 +1791,77 @@ void presenter_main() noexcept {
   if (!SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
     Log.warn("Could not raise the asynchronous presenter thread priority: {}", SDL_GetError());
   }
+  PresentationJob lastJob;
+  PresentClock::time_point lastPresentAt{};
   for (;;) {
     PresentationJob job;
+    bool isDupRefresh = false;
     {
       std::unique_lock lock(g_presenter.mutex);
-      g_presenter.cv.wait(lock, [] { return g_presenter.stop || !g_presenter.jobs.empty(); });
+      const bool repeatRefresh = present_every_refresh_enabled() && lastJob.image != nullptr &&
+                                 !aurora_frame_generation_active() &&
+                                 !g_surfaceReconfigurePending.load(std::memory_order_acquire) &&
+                                 window::is_presentable();
+      if (repeatRefresh && g_presenter.jobs.empty() && !g_presenter.stop) {
+        // Target steady 60 Hz refresh cadence (or display period if slower than 60 Hz).
+        const int64_t dispNs = g_displayPeriodNs.load(std::memory_order_relaxed);
+        constexpr int64_t kSixtyHzNs = 16'666'667ll;
+        const auto period = std::chrono::nanoseconds(dispNs > kSixtyHzNs ? dispNs : kSixtyHzNs);
+        const auto nextAt = lastPresentAt != PresentClock::time_point{} ? (lastPresentAt + period) : PresentClock::now() + period;
+        g_presenter.cv.wait_until(lock, nextAt, [] { return g_presenter.stop || !g_presenter.jobs.empty(); });
+      } else {
+        g_presenter.cv.wait(lock, [] { return g_presenter.stop || !g_presenter.jobs.empty(); });
+      }
       if (g_presenter.stop && g_presenter.jobs.empty()) {
+        lastJob = {};
         break;
       }
-      job = std::move(g_presenter.jobs.front());
-      g_presenter.jobs.pop_front();
-      // V-Sync only, never for an inserted (interpolated) slot: drop this frame when the swapchain
-      // is backed up, or when it is already late and a newer one waits. A slow scene with no
-      // backlog presents every frame, late or not.
-      if (webgpu::vsync_enabled() && !job.interpolated && job.presentAt != PresentClock::time_point{}) {
-        constexpr auto kBacklog = std::chrono::milliseconds(8);
-        const bool backedUp = g_lastAcquireNanos.exchange(0, std::memory_order_relaxed) >
-                              std::chrono::duration_cast<std::chrono::nanoseconds>(kBacklog).count();
-        const bool lateWithNewer = !g_presenter.jobs.empty() && PresentClock::now() - job.presentAt > kBacklog;
-        if (backedUp || lateWithNewer) {
-          g_diagDroppedBacklog.fetch_add(1, std::memory_order_relaxed);
-          lock.unlock();
-          g_presenter.cv.notify_all();  // wait_for_presenter_idle may be waiting for the queue to empty
+      if (g_presenter.jobs.empty()) {
+        if (!present_every_refresh_enabled() || lastJob.image == nullptr ||
+            g_surfaceReconfigurePending.load(std::memory_order_acquire) || !window::is_presentable()) {
+          lastJob = {};
           continue;
+        }
+        job = lastJob;
+        job.duplicated = true;
+        job.interpolated = false;
+        job.presentAt = {};
+        job.readyAt = PresentClock::now();
+        isDupRefresh = true;
+      } else {
+        job = std::move(g_presenter.jobs.front());
+        g_presenter.jobs.pop_front();
+        // V-Sync only, never for an inserted (interpolated) slot: drop this frame when the swapchain
+        // is backed up, or when it is already late and a newer one waits. A slow scene with no
+        // backlog presents every frame, late or not.
+        if (webgpu::vsync_enabled() && !job.interpolated && job.presentAt != PresentClock::time_point{}) {
+          constexpr auto kBacklog = std::chrono::milliseconds(8);
+          const bool backedUp = g_lastAcquireNanos.exchange(0, std::memory_order_relaxed) >
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(kBacklog).count();
+          const bool lateWithNewer = !g_presenter.jobs.empty() && PresentClock::now() - job.presentAt > kBacklog;
+          if (backedUp || lateWithNewer) {
+            g_diagDroppedBacklog.fetch_add(1, std::memory_order_relaxed);
+            lock.unlock();
+            g_presenter.cv.notify_all();  // wait_for_presenter_idle may be waiting for the queue to empty
+            continue;
+          }
         }
       }
       g_presenter.presenting = true;
     }
     g_presenter.cv.notify_all();
 
-    present_presentation_job(job);
+    const bool ok = present_presentation_job(job);
+    lastPresentAt = PresentClock::now();
+    if (!isDupRefresh) {
+      if (ok && present_every_refresh_enabled() && job.image != nullptr) {
+        lastJob = job;
+      } else if (!present_every_refresh_enabled() || g_surfaceReconfigurePending.load(std::memory_order_acquire)) {
+        lastJob = {};
+      }
+    } else if (!ok || g_surfaceReconfigurePending.load(std::memory_order_acquire)) {
+      lastJob = {};
+    }
     g_presenterStep.store(kPresenterIdle, std::memory_order_relaxed);
     // The job above holds SDL's activity mutex (window::SurfaceLock) from acquire to Present, and
     // SDLActivity's input callbacks (onNativeMouse/Touch/Key) take the same mutex on the Java UI
@@ -3265,6 +3364,15 @@ void aurora_set_picture_hold(bool on) {
   }
 }
 bool aurora_get_picture_hold() { return aurora::picture_hold_enabled(); }
+void aurora_set_present_every_refresh(bool on) {
+  const bool prev = aurora::present_every_refresh_enabled();
+  aurora::g_presentEveryRefresh.store(on ? 1 : 0, std::memory_order_relaxed);
+  if (prev != on) {
+    aurora::Log.info("present every refresh: {}", on ? "on" : "off");
+    aurora::g_presenter.cv.notify_all();
+  }
+}
+bool aurora_get_present_every_refresh() { return aurora::present_every_refresh_enabled(); }
 extern "C" int AuroraFrameWorkerTid() { return aurora::g_workerTid.load(std::memory_order_relaxed); }
 extern "C" int AuroraPresenterTid() { return aurora::g_presenterTid.load(std::memory_order_relaxed); }
 // One line for the stall watchdog: the frame worker's and the presenter's steps and flags, and how far

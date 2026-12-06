@@ -392,17 +392,48 @@ final class AppSettings {
     int speedrunOpacity() { return Math.max(0, Math.min(100, prefs.getInt("speedrun_opacity", 40))); }
     void setSpeedrunOpacity(int percent) { edit().putInt("speedrun_opacity", percent).commit(); }
     /**
-     * Settings > Speedrun > Timer Shows: bit 0 IGT, 1 RTA, 2 chapter, 3 last split; bit 4 Save Splits
-     * (speedrun.csv). game_tweaks.h kSpeedrunShow*.
+     * Settings > Speedrun > Clocks / Chapter Splits: bit 0 LRT, 1 IGT, 2 chapter, 3 last split,
+     * bit 4 Save Splits (speedrun.csv), bit 5 RTA (off by default). game_tweaks.h kSpeedrunShow*.
      */
-    int speedrunShows() { return prefs.getInt("speedrun_shows", 31) & 31; }
-    void setSpeedrunShows(int bits) { edit().putInt("speedrun_shows", bits & 31).commit(); }
-    /** Settings > Speedrun > Timer Pauses: bit 0 Doors / Room Loads, bit 1 Pause Menu (default both on). */
-    int speedrunPauses() { return prefs.getInt("speedrun_pauses", 3) & 3; }
-    void setSpeedrunPauses(int bits) { edit().putInt("speedrun_pauses", bits & 3).commit(); }
+    int speedrunShows() { return prefs.getInt("speedrun_shows", 31) & 63; }
+    void setSpeedrunShows(int bits) { edit().putInt("speedrun_shows", bits & 63).commit(); }
+    /** Settings > Speedrun > LRT Pauses On: bit 0 Doors / Loads, bit 1 Pause Menu, bit 2 F10 / Bg (default 7). */
+    int speedrunPauses() { return prefs.getInt("speedrun_pauses", 7) & 7; }
+    void setSpeedrunPauses(int bits) { edit().putInt("speedrun_pauses", bits & 7).commit(); }
+    /** Settings > Speedrun > IGT Pauses On: bit 0 Doors / Loads, bit 1 Pause Menu, bit 2 F10 / Bg (default 6). */
+    int speedrunPauseIgt() { return prefs.getInt("speedrun_pause_igt", 6) & 7; }
+    void setSpeedrunPauseIgt(int bits) { edit().putInt("speedrun_pause_igt", bits & 7).commit(); }
+    /** Settings > Speedrun > RTA Pauses On: bit 0 Doors / Loads, bit 1 Pause Menu, bit 2 F10 / Bg (default 0). */
+    int speedrunPauseRta() { return prefs.getInt("speedrun_pause_rta", 0) & 7; }
+    void setSpeedrunPauseRta(int bits) { edit().putInt("speedrun_pause_rta", bits & 7).commit(); }
     /** Settings > Speedrun > Timer Start: 0 New Game, 1 Player Control, 2 Manual. */
     int speedrunStart() { return Math.max(0, Math.min(2, prefs.getInt("speedrun_start", 0))); }
     void setSpeedrunStart(int mode) { edit().putInt("speedrun_start", Math.max(0, Math.min(2, mode))).commit(); }
+    /** Settings > Speedrun > Timer End: 0 Jetski End, 1 Jetski Cutscene, 2 Results, 3 After Results, 4 Ch 5-4. */
+    int speedrunEnd() { return Math.max(0, Math.min(4, prefs.getInt("speedrun_end", 0))); }
+    void setSpeedrunEnd(int mode) { edit().putInt("speedrun_end", Math.max(0, Math.min(4, mode))).commit(); }
+    /** Settings > Speedrun > Timer Layout: 0 Compact, 1 LiveSplit. */
+    int speedrunLayout() { return Math.max(0, Math.min(1, prefs.getInt("speedrun_layout", 0))); }
+    void setSpeedrunLayout(int layout) { edit().putInt("speedrun_layout", Math.max(0, Math.min(1, layout))).commit(); }
+    /** Settings > Speedrun > Main Timer (LiveSplit): 0 LRT, 1 IGT, 2 RTA. */
+    int speedrunMainClock() { return Math.max(0, Math.min(2, prefs.getInt("speedrun_main_clock", 0))); }
+    void setSpeedrunMainClock(int which) { edit().putInt("speedrun_main_clock", Math.max(0, Math.min(2, which))).commit(); }
+    /** Settings > Speedrun > LiveSplit Parts: bit 0 Splits, 1 Main Timer, 2 Other Clocks, 3 Prev Seg, 4 Sum of Best. */
+    int speedrunComponents() { return prefs.getInt("speedrun_components", 31) & 31; }
+    void setSpeedrunComponents(int bits) { edit().putInt("speedrun_components", bits & 31).commit(); }
+    /** Settings > Speedrun > Split Rows (LiveSplit): 3..19. */
+    int speedrunSplitRows() { return Math.max(3, Math.min(19, prefs.getInt("speedrun_split_rows", 5))); }
+    void setSpeedrunSplitRows(int rows) { edit().putInt("speedrun_split_rows", Math.max(3, Math.min(19, rows))).commit(); }
+    /** Settings > Speedrun > Timer Colors: 0 Classic, 1 Crimson, 2 Cyan, 3 Contrast. */
+    int speedrunColor() { return Math.max(0, Math.min(3, prefs.getInt("speedrun_color", 0))); }
+    void setSpeedrunColor(int preset) { edit().putInt("speedrun_color", Math.max(0, Math.min(3, preset))).commit(); }
+    /** Settings > Speedrun > Timer X/Y Offset (-200..200) and Margin (0..40). */
+    int speedrunOffsetX() { return Math.max(-200, Math.min(200, prefs.getInt("speedrun_offset_x", 0))); }
+    void setSpeedrunOffsetX(int px) { edit().putInt("speedrun_offset_x", Math.max(-200, Math.min(200, px))).commit(); }
+    int speedrunOffsetY() { return Math.max(-200, Math.min(200, prefs.getInt("speedrun_offset_y", 0))); }
+    void setSpeedrunOffsetY(int px) { edit().putInt("speedrun_offset_y", Math.max(-200, Math.min(200, px))).commit(); }
+    int speedrunMargin() { return Math.max(0, Math.min(40, prefs.getInt("speedrun_margin", 6))); }
+    void setSpeedrunMargin(int px) { edit().putInt("speedrun_margin", Math.max(0, Math.min(40, px))).commit(); }
     /** 3 was Fill Screen + Bars (removed in 2.0): it reads as Fill Screen. */
     int aspectMode() {
         final int mode = prefs.getInt("aspect_mode", ASPECT_FILL);
@@ -493,6 +524,9 @@ final class AppSettings {
     /** Even Frame Pacing: the presenter's picture hold (aurora_set_picture_hold). Off by default. */
     boolean pictureHold() { return prefs.getBoolean("picture_hold", false); }
     void setPictureHold(boolean on) { edit().putBoolean("picture_hold", on).commit(); }
+    /** Present Every Refresh (recording / streaming): re-presents the last frame on idle refreshes. Off by default. */
+    boolean presentEveryRefresh() { return prefs.getBoolean("present_every_refresh", false); }
+    void setPresentEveryRefresh(boolean on) { edit().putBoolean("present_every_refresh", on).commit(); }
 
     boolean touchControls() { return prefs.getBoolean("touch_controls", true); }
     void setTouchControls(boolean on) { edit().putBoolean("touch_controls", on).commit(); }

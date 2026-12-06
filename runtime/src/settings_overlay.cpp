@@ -1769,41 +1769,240 @@ void DrawFpsOverlay() {
     ImGui::PopStyleVar(3);
 }
 
-// Speedrun Mode (game_tweaks.cpp): IGT / RTA and the chapter with the last split, in the top right.
+// Speedrun Mode (game_tweaks.cpp): Compact or LiveSplit-style panel positioned inside the game's
+// presented picture rect (aurora_get_picture_map), with zero per-frame heap allocations.
 void DrawSpeedrunTimer() {
-    char top[64], bottom[64];
-    if (!GameTweaks::SpeedrunLines(top, sizeof(top), bottom, sizeof(bottom))) {
+    GameTweaks::SpeedrunSnapshot snap;
+    if (!GameTweaks::GetSpeedrunSnapshot(snap)) {
         return;
     }
     const GameTweaks::SpeedrunOverlay look = GameTweaks::SpeedrunOverlaySettings();
-    if (top[0] == '\0' && bottom[0] == '\0') {
-        return;
-    }
     const ImGuiIO& io = ImGui::GetIO();
     const float ui = std::clamp(io.DisplaySize.y * 0.03f / 13.0f, 1.0f, 3.0f) * (look.sizePercent / 100.0f);
-    constexpr float kMargin = 6.0f;
+
+    // Presented game image rect in ImGui coordinates (accounts for 4:3 / 16:9 letterbox & pillarbox).
+    float rectX = 0.0f, rectY = 0.0f, rectW = io.DisplaySize.x, rectH = io.DisplaySize.y;
+    float map[10]{};
+    aurora_get_picture_map(map);
+    if (map[8] > 0.0f && map[9] > 0.0f && map[6] > 0.0f && map[7] > 0.0f) {
+        const float sx = io.DisplaySize.x / map[8];
+        const float sy = io.DisplaySize.y / map[9];
+        rectX = map[4] * sx;
+        rectY = map[5] * sy;
+        rectW = map[6] * sx;
+        rectH = map[7] * sy;
+    }
+
+    const float margin = static_cast<float>(look.margin) * ui;
     const bool right = (look.corner & 1) != 0, lower = (look.corner & 2) != 0;
-    const float x = right ? io.DisplaySize.x - kMargin * ui : kMargin * ui;
-    const float y = lower ? io.DisplaySize.y - kMargin * ui
-                          : (g_topBarVisible ? ImGui::GetFrameHeight() + kMargin : kMargin);
+    const float topPad = g_topBarVisible ? (ImGui::GetFrameHeight() + margin) : margin;
+    const float x = (right ? (rectX + rectW - margin) : (rectX + margin)) + static_cast<float>(look.offsetX);
+    const float y = (lower ? (rectY + rectH - margin) : (rectY + topPad)) + static_cast<float>(look.offsetY);
     ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, lower ? 1.0f : 0.0f));
     ImGui::SetNextWindowBgAlpha(look.opacityPercent / 100.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * ui, 3.0f * ui));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * ui);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * ui, 4.0f * ui));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, (look.layout == GameTweaks::kSpeedrunLayoutLiveSplit ? 6.0f : 10.0f) * ui);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
                                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoInputs |
                                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |
                                         ImGuiWindowFlags_NoSavedSettings;
+
+    const auto fmtSec = [](uint32_t s, char* out, size_t sz) {
+        if (s == GameTweaks::SpeedrunSnapshot::kNone) {
+            std::snprintf(out, sz, "--:--");
+        } else if (s >= 3600u) {
+            std::snprintf(out, sz, "%u:%02u:%02u", s / 3600u, (s / 60u) % 60u, s % 60u);
+        } else {
+            std::snprintf(out, sz, "%u:%02u", s / 60u, s % 60u);
+        }
+    };
+    const auto fmtDelta = [](int32_t d, char* out, size_t sz) {
+        const char sign = d < 0 ? '-' : '+';
+        const uint32_t a = static_cast<uint32_t>(d < 0 ? -d : d);
+        if (a >= 60u) std::snprintf(out, sz, "%c%u:%02u", sign, a / 60u, a % 60u);
+        else std::snprintf(out, sz, "%c%u", sign, a);
+    };
+
+    // Theme colors: {mainTimer, accent/ahead, behind, gold, muted}
+    ImVec4 colMain(0.32f, 0.90f, 0.45f, 1.0f);
+    ImVec4 colAhead(0.30f, 0.88f, 0.44f, 1.0f);
+    ImVec4 colBehind(0.95f, 0.34f, 0.34f, 1.0f);
+    ImVec4 colGold(1.0f, 0.84f, 0.25f, 1.0f);
+    ImVec4 colText(0.95f, 0.96f, 0.98f, 1.0f);
+    ImVec4 colMuted(0.72f, 0.75f, 0.80f, 1.0f);
+    if (look.colorPreset == GameTweaks::kSpeedrunColorCrimson) {
+        colMain = ImVec4(0.98f, 0.32f, 0.32f, 1.0f);
+    } else if (look.colorPreset == GameTweaks::kSpeedrunColorCyan) {
+        colMain = ImVec4(0.28f, 0.86f, 0.98f, 1.0f);
+    } else if (look.colorPreset == GameTweaks::kSpeedrunColorContrast) {
+        colMain = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        colMuted = ImVec4(0.88f, 0.88f, 0.88f, 1.0f);
+    }
+    if (snap.finished) colMain = colGold;
+    else if (snap.paused || snap.waiting) colMain = colMuted;
+
+    if (look.layout == GameTweaks::kSpeedrunLayoutCompact) {
+        char top[96], bottom[64];
+        if (!GameTweaks::SpeedrunLines(top, sizeof(top), bottom, sizeof(bottom)) ||
+            (top[0] == '\0' && bottom[0] == '\0')) {
+            ImGui::PopStyleVar(3);
+            return;
+        }
+        if (ImGui::Begin("Speedrun Timer", nullptr, kFlags)) {
+            if (top[0] != '\0') {
+                UseOverlayFont(OverlayTextFont(), 13.0f * ui);
+                BoldText(look.colorPreset == GameTweaks::kSpeedrunColorClassic ? colText : colMain, top);
+                PopOverlayFonts();
+            }
+            if (bottom[0] != '\0') {
+                UseOverlayFont(OverlayTextFont(), 13.0f * ui * 0.85f);
+                BoldText(colGold, bottom);
+                PopOverlayFonts();
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+        return;
+    }
+
+    // LiveSplit-style panel.
+    const uint32_t comps = look.components;
+    if (comps == 0u) {
+        ImGui::PopStyleVar(3);
+        return;
+    }
     if (ImGui::Begin("Speedrun Timer", nullptr, kFlags)) {
-        if (top[0] != '\0') {
-            UseOverlayFont(OverlayTextFont(), 13.0f * ui);
-            BoldText(ImVec4(0.95f, 0.96f, 0.98f, 1.0f), top);
+        const float panelW = 190.0f * ui;
+        // 1. Split list
+        if ((comps & GameTweaks::kSpeedrunCompSplits) != 0u) {
+            const int rows = std::clamp(look.splitRows, 3, static_cast<int>(GameTweaks::kSpeedrunChapterCount));
+            const int totalCh = static_cast<int>(GameTweaks::kSpeedrunChapterCount);
+            const int curCh = snap.chapter < GameTweaks::kSpeedrunChapterCount ? static_cast<int>(snap.chapter) : 0;
+            int first = std::clamp(curCh - rows + 2, 0, std::max(0, totalCh - rows));
+            UseOverlayFont(OverlayTextFont(), 11.0f * ui);
+            for (int r = 0; r < rows && (first + r) < totalCh; ++r) {
+                const uint32_t ch = static_cast<uint32_t>(first + r);
+                char chLabel[12], timeStr[16], deltaStr[16] = "";
+                GameTweaks::SpeedrunChapterLabel(ch, chLabel, sizeof(chLabel));
+                const uint32_t runT = snap.runSplits[ch];
+                const uint32_t pbT = snap.pbSplits[ch];
+                const uint32_t bestS = snap.bestSegs[ch];
+                const uint32_t runS = snap.runSegs[ch];
+                ImVec4 deltaCol = colMuted;
+                if (runT != GameTweaks::SpeedrunSnapshot::kNone) {
+                    fmtSec(runT, timeStr, sizeof(timeStr));
+                    if (pbT != GameTweaks::SpeedrunSnapshot::kNone) {
+                        const int32_t d = static_cast<int32_t>(runT) - static_cast<int32_t>(pbT);
+                        fmtDelta(d, deltaStr, sizeof(deltaStr));
+                        deltaCol = (runS != GameTweaks::SpeedrunSnapshot::kNone &&
+                                    bestS != GameTweaks::SpeedrunSnapshot::kNone && runS <= bestS)
+                                       ? colGold
+                                       : (d <= 0 ? colAhead : colBehind);
+                    }
+                } else if (pbT != GameTweaks::SpeedrunSnapshot::kNone) {
+                    fmtSec(pbT, timeStr, sizeof(timeStr));
+                } else {
+                    std::snprintf(timeStr, sizeof(timeStr), "-");
+                }
+                const bool isCurrent = (ch == snap.chapter && !snap.finished);
+                ImGui::TextColored(isCurrent ? colGold : colText, "%s", chLabel);
+                if (deltaStr[0] != '\0') {
+                    ImGui::SameLine(panelW * 0.42f);
+                    ImGui::TextColored(deltaCol, "%s", deltaStr);
+                }
+                const float tw = ImGui::CalcTextSize(timeStr).x;
+                ImGui::SameLine(std::max(panelW * 0.68f, panelW - tw));
+                ImGui::TextColored(runT != GameTweaks::SpeedrunSnapshot::kNone ? colText : colMuted, "%s", timeStr);
+            }
+            PopOverlayFonts();
+            ImGui::Separator();
+        }
+        // 2. Big main timer
+        if ((comps & GameTweaks::kSpeedrunCompMainTimer) != 0u) {
+            char mainStr[24] = "--:--";
+            const char* mainTag = "LRT";
+            if (look.mainClock == GameTweaks::kSpeedrunMainIgt) {
+                mainTag = "IGT";
+                fmtSec(snap.igtSec, mainStr, sizeof(mainStr));
+            } else if (look.mainClock == GameTweaks::kSpeedrunMainRta) {
+                mainTag = "RTA";
+                if (snap.rtaMs >= 0) {
+                    const uint32_t s = static_cast<uint32_t>(snap.rtaMs / 1000);
+                    const uint32_t tenth = static_cast<uint32_t>((snap.rtaMs / 100) % 10);
+                    if (s >= 3600u) std::snprintf(mainStr, sizeof(mainStr), "%u:%02u:%02u.%u", s / 3600u, (s / 60u) % 60u, s % 60u, tenth);
+                    else std::snprintf(mainStr, sizeof(mainStr), "%u:%02u.%u", s / 60u, s % 60u, tenth);
+                } else if (snap.waiting) {
+                    std::snprintf(mainStr, sizeof(mainStr), "0:00.0");
+                }
+            } else {
+                fmtSec(snap.lrtSec, mainStr, sizeof(mainStr));
+            }
+            UseOverlayFont(OverlayTextFont(), 10.5f * ui);
+            ImGui::TextColored(colMuted, "%s", mainTag);
+            PopOverlayFonts();
+            UseOverlayFont(OverlayTextFont(), 20.0f * ui);
+            const float mw = ImGui::CalcTextSize(mainStr).x;
+            ImGui::SameLine(std::max(44.0f * ui, panelW - mw));
+            BoldText(colMain, mainStr);
             PopOverlayFonts();
         }
-        if (bottom[0] != '\0') {
-            UseOverlayFont(OverlayTextFont(), 13.0f * ui * 0.85f);
-            BoldText(ImVec4(1.0f, 0.82f, 0.38f, 1.0f), bottom);
+        // 3. Secondary clocks (other clocks toggled on in Timer Shows)
+        if ((comps & GameTweaks::kSpeedrunCompSubClocks) != 0u) {
+            UseOverlayFont(OverlayTextFont(), 11.0f * ui);
+            char sub[96] = "";
+            size_t pos = 0;
+            const auto addSub = [&](const char* label, const char* val) {
+                if (pos >= sizeof(sub) - 1) return;
+                const int n = std::snprintf(sub + pos, sizeof(sub) - pos, "%s%s %s", pos > 0 ? "  " : "", label, val);
+                if (n > 0) pos = std::min(sizeof(sub) - 1, pos + static_cast<size_t>(n));
+            };
+            char buf[20];
+            if ((look.shows & GameTweaks::kSpeedrunShowLrt) != 0u && look.mainClock != GameTweaks::kSpeedrunMainLrt) {
+                fmtSec(snap.lrtSec, buf, sizeof(buf));
+                addSub("LRT", buf);
+            }
+            if ((look.shows & GameTweaks::kSpeedrunShowIgt) != 0u && look.mainClock != GameTweaks::kSpeedrunMainIgt) {
+                fmtSec(snap.igtSec, buf, sizeof(buf));
+                addSub("IGT", buf);
+            }
+            if ((look.shows & GameTweaks::kSpeedrunShowRta) != 0u && look.mainClock != GameTweaks::kSpeedrunMainRta) {
+                if (snap.rtaMs >= 0) fmtSec(static_cast<uint32_t>(snap.rtaMs / 1000), buf, sizeof(buf));
+                else std::snprintf(buf, sizeof(buf), snap.waiting ? "0:00" : "--:--");
+                addSub("RTA", buf);
+            }
+            if (sub[0] != '\0') ImGui::TextColored(colMuted, "%s", sub);
+            PopOverlayFonts();
+        }
+        // 4. Previous segment
+        if ((comps & GameTweaks::kSpeedrunCompPrevSeg) != 0u) {
+            UseOverlayFont(OverlayTextFont(), 10.5f * ui);
+            ImGui::TextColored(colMuted, "Prev Seg");
+            char pStr[24] = "-";
+            ImVec4 pCol = colMuted;
+            if (snap.lastSplitSec != GameTweaks::SpeedrunSnapshot::kNone) {
+                if (snap.prevSegHasDelta) {
+                    fmtDelta(snap.prevSegDeltaSec, pStr, sizeof(pStr));
+                    pCol = snap.prevSegGold ? colGold : (snap.prevSegDeltaSec <= 0 ? colAhead : colBehind);
+                } else {
+                    fmtSec(snap.lastSplitSec, pStr, sizeof(pStr));
+                    pCol = snap.prevSegGold ? colGold : colText;
+                }
+            }
+            const float pw = ImGui::CalcTextSize(pStr).x;
+            ImGui::SameLine(std::max(panelW * 0.6f, panelW - pw));
+            ImGui::TextColored(pCol, "%s", pStr);
+            PopOverlayFonts();
+        }
+        // 5. Sum of best
+        if ((comps & GameTweaks::kSpeedrunCompSumOfBest) != 0u) {
+            UseOverlayFont(OverlayTextFont(), 10.5f * ui);
+            ImGui::TextColored(colMuted, "Sum of Best");
+            char sobStr[20] = "-";
+            if (snap.hasSumOfBest) fmtSec(snap.sumOfBestSec, sobStr, sizeof(sobStr));
+            const float sw = ImGui::CalcTextSize(sobStr).x;
+            ImGui::SameLine(std::max(panelW * 0.6f, panelW - sw));
+            ImGui::TextColored(snap.hasSumOfBest ? colText : colMuted, "%s", sobStr);
             PopOverlayFonts();
         }
     }
@@ -2031,11 +2230,14 @@ constexpr GameOptionDefault kGameOptionDefaults[] = {
     {"real_widescreen", 0},   {"laser_color", 0},       {"crosshair", 0},           {"crosshair_size", 100},  {"camera_distance", 0},
     {"remake_features", 1},   {"quick_slots", 0},         {"gecko_asm", 0},         {"macro_buttons", 0},
     {"speedrun_mode", 0},     {"speedrun_corner", 1},     {"speedrun_size", 100},   {"speedrun_opacity", 40},
-    {"speedrun_shows", 31},   {"speedrun_pauses", 3},     {"speedrun_start", 0},
+    {"speedrun_shows", 31},   {"speedrun_pauses", 7},     {"speedrun_pause_igt", 6}, {"speedrun_pause_rta", 0},
+    {"speedrun_start", 0},    {"speedrun_end", 0},        {"speedrun_layout", 0},   {"speedrun_main_clock", 0},
+    {"speedrun_components", 31}, {"speedrun_split_rows", 5}, {"speedrun_color", 0},
+    {"speedrun_offset_x", 0}, {"speedrun_offset_y", 0},   {"speedrun_margin", 6},
     {"brightness", 0},        {"minimap", 0},             {"minimap_markers", 11},
     {"minimap_orientation", 0}, {"minimap_corner", 1},    {"minimap_zoom", 1},      {"minimap_size", 30},
     {"minimap_opacity", 80},  {"fog_level", 0},           {"draw_distance", 0},     {"frameskip", 0},
-    {"picture_hold", 0},      {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
+    {"picture_hold", 0},      {"present_every_refresh", 0}, {"texture_filter", 0},      {"auto_run", 0},          {"toggle_aim", 0},
     {"toggle_run", 0},        {"tap_qte", 1},             {"alt_controls", 0},        {"game_vibration", 0},    {"stick_dead_zone", 0},
     {"stick_range", 100},
     {"gamepad_camera_sensitivity", 1}, {"gamepad_aim_sensitivity", 1}, {"gamepad_invert_aim_y", 0}, {"gamepad_camera_locked", 0},
@@ -2153,8 +2355,23 @@ void ApplyGameOptions(std::string_view changed = {}) {
         overlay.opacityPercent = OptI("speedrun_opacity");
         overlay.shows = static_cast<uint32_t>(OptI("speedrun_shows"));
         overlay.pauses = static_cast<uint32_t>(OptI("speedrun_pauses")) & GameTweaks::kSpeedrunPauseDefault;
+        overlay.pausesIgt = static_cast<uint32_t>(OptI("speedrun_pause_igt")) & GameTweaks::kSpeedrunPauseDefault;
+        overlay.pausesRta = static_cast<uint32_t>(OptI("speedrun_pause_rta")) & GameTweaks::kSpeedrunPauseDefault;
         overlay.startMode = std::clamp(OptI("speedrun_start"), GameTweaks::kSpeedrunStartNewGame,
                                        GameTweaks::kSpeedrunStartManual);
+        overlay.endPoint = std::clamp(OptI("speedrun_end"), GameTweaks::kSpeedrunEndJetskiCutsceneEnd,
+                                      GameTweaks::kSpeedrunEndChapter18);
+        overlay.layout = std::clamp(OptI("speedrun_layout"), GameTweaks::kSpeedrunLayoutCompact,
+                                    GameTweaks::kSpeedrunLayoutLiveSplit);
+        overlay.mainClock = std::clamp(OptI("speedrun_main_clock"), GameTweaks::kSpeedrunMainLrt,
+                                       GameTweaks::kSpeedrunMainRta);
+        overlay.components = static_cast<uint32_t>(OptI("speedrun_components")) & GameTweaks::kSpeedrunCompDefault;
+        overlay.splitRows = std::clamp(OptI("speedrun_split_rows"), 3, static_cast<int>(GameTweaks::kSpeedrunChapterCount));
+        overlay.colorPreset = std::clamp(OptI("speedrun_color"), GameTweaks::kSpeedrunColorClassic,
+                                         GameTweaks::kSpeedrunColorContrast);
+        overlay.offsetX = std::clamp(OptI("speedrun_offset_x"), -200, 200);
+        overlay.offsetY = std::clamp(OptI("speedrun_offset_y"), -200, 200);
+        overlay.margin = std::clamp(OptI("speedrun_margin"), 0, 40);
         GameTweaks::SetSpeedrunOverlay(overlay);
     }
     if (want("brightness")) GameTweaks::SetBrightness(OptI("brightness"));
@@ -2177,6 +2394,7 @@ void ApplyGameOptions(std::string_view changed = {}) {
     }
     if (want("frameskip")) aurora_set_frameskip(std::clamp(OptI("frameskip"), 0, 2));
     if (want("picture_hold")) aurora_set_picture_hold(OptB("picture_hold"));
+    if (want("present_every_refresh")) aurora_set_present_every_refresh(OptB("present_every_refresh"));
     if (want("auto_run")) GameTweaks::SetAutoRun(OptB("auto_run"));
     if (want("toggle_aim")) GameTweaks::SetToggleAim(OptB("toggle_aim"));
     if (want("toggle_run")) VirtualRemote::SetToggleRun(OptB("toggle_run"));
@@ -2597,20 +2815,60 @@ void GameplayRows() {
 
 void SpeedrunRows() {
     OptSwitch("Speedrun Mode", "speedrun_mode",
-              "A timer with the game's own play time (IGT), real time since New Game (RTA) and the time of each "
-              "chapter, also saved to speedrun.csv. Cheats and Stage Select are off while it is on.");
+              "A timer with Loadless Time (LRT), In-Game Time (IGT), optional RTA and chapter splits, "
+              "also saved to speedrun.csv. Cheats and Stage Select are off while it is on.");
     ImGui::BeginDisabled(!OptB("speedrun_mode"));
+    static constexpr const char* kLayouts[] = {"Compact", "LiveSplit"};
+    OptSegments("Timer Layout", "speedrun_layout", kLayouts, 2,
+                "Compact shows two lines; LiveSplit adds a split list, delta vs personal best, previous segment and sum of best.");
     {
-        static constexpr const char* kShows[] = {"IGT", "RTA", "Chapter", "Last split"};
+        static constexpr const char* kClocks[] = {"LRT", "IGT", "RTA"};
         const int all = OptI("speedrun_shows");
-        int bits = all & 15;
-        const float width = RowBegin("Timer Shows");
-        if (Flags(kShows, 4, bits, width)) SetOpt("speedrun_shows", bits | (all & 16));
-        RowEnd("Tap to show or hide each part. IGT is the game's play clock, RTA the real time since New Game; "
-               "the last split is the time of the chapter just finished.");
+        int bits = (all & 3) | ((all & 32) ? 4 : 0);
+        const float width = RowBegin("Clocks Shown");
+        if (Flags(kClocks, 3, bits, width)) {
+            SetOpt("speedrun_shows", (all & ~35) | (bits & 3) | ((bits & 4) ? 32 : 0));
+        }
+        RowEnd("LRT pauses during doors and room loads; IGT is the game's play clock (counts doors, pauses in the pause menu); RTA is real time.");
     }
+    {
+        static constexpr const char* kSplits[] = {"Chapter", "Last split"};
+        const int all = OptI("speedrun_shows");
+        int bits = (all >> 2) & 3;
+        const float width = RowBegin("Chapter Splits");
+        if (Flags(kSplits, 2, bits, width)) {
+            SetOpt("speedrun_shows", (all & ~12) | ((bits & 3) << 2));
+        }
+        RowEnd("Shows the current chapter and the time of the chapter just finished in Compact layout.");
+    }
+    if (OptI("speedrun_layout") == GameTweaks::kSpeedrunLayoutLiveSplit) {
+        static constexpr const char* kMainClocks[] = {"LRT", "IGT", "RTA"};
+        OptSegments("Main Timer", "speedrun_main_clock", kMainClocks, 3,
+                    "Which clock is shown large and used for splits, personal best and best segments.");
+        {
+            static constexpr const char* kComps[] = {"Splits", "Main Timer", "Other Clocks", "Prev Seg", "Sum of Best"};
+            int bits = OptI("speedrun_components") & 31;
+            const float width = RowBegin("LiveSplit Parts");
+            if (Flags(kComps, 5, bits, width)) SetOpt("speedrun_components", bits);
+            RowEnd("Turn individual LiveSplit panel components on or off.");
+        }
+        static constexpr std::array<int, 5> kSplitRowVals{3, 5, 7, 10, 19};
+        static constexpr const char* kSplitRowLabels[] = {"3", "5", "7", "10", "All"};
+        OptSteps("Split Rows", "speedrun_split_rows", kSplitRowVals, kSplitRowLabels,
+                 "How many chapters are visible at once in the LiveSplit split list.");
+    }
+    static constexpr const char* kColors[] = {"Classic", "Crimson", "Cyan", "Contrast"};
+    OptSegments("Timer Colors", "speedrun_color", kColors, 4);
     static constexpr const char* kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
-    OptSegments("Timer Corner", "speedrun_corner", kCorners, 4);
+    OptSegments("Timer Corner", "speedrun_corner", kCorners, 4,
+                "Placed inside the game picture (4:3 / 16:9 area); full-screen stretch uses the screen edge.");
+    static constexpr std::array<int, 9> kOffsets{-200, -120, -60, -20, 0, 20, 60, 120, 200};
+    static constexpr const char* kOffsetLabels[] = {"-200", "-120", "-60", "-20", "0", "+20", "+60", "+120", "+200"};
+    OptSteps("Timer X Offset", "speedrun_offset_x", kOffsets, kOffsetLabels);
+    OptSteps("Timer Y Offset", "speedrun_offset_y", kOffsets, kOffsetLabels);
+    static constexpr std::array<int, 6> kMargins{0, 4, 6, 12, 20, 32};
+    static constexpr const char* kMarginLabels[] = {"0", "4", "6", "12", "20", "32"};
+    OptSteps("Timer Margin", "speedrun_margin", kMargins, kMarginLabels);
     static constexpr std::array<int, 7> kSizes{50, 75, 100, 125, 150, 200, 250};
     static constexpr const char* kSizeLabels[] = {"50%", "75%", "100%", "125%", "150%", "200%", "250%"};
     OptSteps("Timer Size", "speedrun_size", kSizes, kSizeLabels, "How big the timer's text is.");
@@ -2618,18 +2876,33 @@ void SpeedrunRows() {
     static constexpr const char* kOpacityLabels[] = {"0%", "20%", "40%", "60%", "80%", "100%"};
     OptSteps("Timer Background", "speedrun_opacity", kOpacities, kOpacityLabels,
              "How dark the box behind the timer is; 0% leaves the text alone.");
+    static constexpr const char* kPauseFlags[] = {"Doors / Loads", "Pause Menu", "F10 / Bg"};
     {
-        static constexpr const char* kPauses[] = {"Doors / Room Loads", "Pause Menu"};
-        int bits = OptI("speedrun_pauses") & 3;
-        const float width = RowBegin("Timer Pauses");
-        if (Flags(kPauses, 2, bits, width)) SetOpt("speedrun_pauses", bits);
-        RowEnd("Stops the timer during doors and room loads or while the game's pause menu is open. The attache "
-               "case, map and files keep the timer running.");
+        int bits = OptI("speedrun_pauses") & 7;
+        const float width = RowBegin("LRT Pauses On");
+        if (Flags(kPauseFlags, 3, bits, width)) SetOpt("speedrun_pauses", bits);
+        RowEnd("Default: Doors / Loads, Pause Menu, and F10 / Background.");
+    }
+    {
+        int bits = OptI("speedrun_pause_igt") & 7;
+        const float width = RowBegin("IGT Pauses On");
+        if (Flags(kPauseFlags, 3, bits, width)) SetOpt("speedrun_pause_igt", bits);
+        RowEnd("Default: Pause Menu and F10 / Background (door loads keep counting, like Steam).");
+    }
+    {
+        int bits = OptI("speedrun_pause_rta") & 7;
+        const float width = RowBegin("RTA Pauses On");
+        if (Flags(kPauseFlags, 3, bits, width)) SetOpt("speedrun_pause_rta", bits);
+        RowEnd("Default: none (real time runs continuously).");
     }
     static constexpr const char* kStarts[] = {"New Game", "Player Control", "Manual"};
     OptSegments("Timer Start", "speedrun_start", kStarts, 3,
                 "When the timer begins: at New Game, on the first frame Leon can move in 1-1, or only when you "
                 "press Start Timer (F9 on PC). Changing it applies to the next run.");
+    static constexpr const char* kEnds[] = {"Jetski End", "Jetski Cutscene", "Results", "After Results", "Ch 5-4"};
+    OptSegments("Timer End", "speedrun_end", kEnds, 5,
+                "When the run finishes and stops all clocks. Jetski End (default) stops on the black frame right after "
+                "the final jetski escape cutscene (Steam rule).");
     {
         static double s_startedAt = -10.0, s_resetAt = -10.0;
         const float width = RowBegin("Timer Controls");
@@ -2661,13 +2934,26 @@ void SpeedrunRows() {
     }
     ImGui::EndDisabled();
     {
-        static double s_clearedAt = -10.0;
-        RowBegin("Clear Splits");
+        static double s_clearedAt = -10.0, s_pbConfirmAt = -10.0, s_pbClearedAt = -10.0;
+        const float width = RowBegin("Splits & PB");
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float btnW = (width - gap) * 0.5f;
         const bool recent = ImGui::GetTime() - s_clearedAt < 3.0;
-        if (ImGui::Button(recent ? "Cleared" : "Clear speedrun.csv")) {
+        if (ImGui::Button(recent ? "CSV Cleared" : "Clear speedrun.csv", ImVec2(btnW, 0.0f))) {
             if (GameTweaks::ClearSpeedrunSplits()) s_clearedAt = ImGui::GetTime();
         }
-        RowEnd("Deletes the saved splits. The timer on screen keeps running.");
+        ImGui::SameLine();
+        const bool confirming = ImGui::GetTime() - s_pbConfirmAt < 4.0;
+        const bool pbCleared = ImGui::GetTime() - s_pbClearedAt < 3.0;
+        if (ImGui::Button(pbCleared ? "PB Reset!" : (confirming ? "Confirm Reset PB" : "Reset PB"), ImVec2(btnW, 0.0f))) {
+            if (confirming) {
+                if (GameTweaks::ResetSpeedrunPb()) s_pbClearedAt = ImGui::GetTime();
+                s_pbConfirmAt = -10.0;
+            } else {
+                s_pbConfirmAt = ImGui::GetTime();
+            }
+        }
+        RowEnd("Deletes speedrun.csv or resets your saved personal best and best segments (speedrun-pb.json). Tap Reset PB twice to confirm.");
     }
 }
 
@@ -2851,6 +3137,9 @@ void PerformanceRows() {
               "With V-Sync, a picture that is ready early waits one refresh so every picture stays on screen as "
               "long. Turn it on for live streams and screen recordings: viewers see smooth motion instead of "
               "stutter. Up to one refresh more input delay, felt most on weak hardware.");
+    OptSwitch("Present Every Refresh (recording / streaming)", "present_every_refresh",
+              "Re-presents the last frame on display refreshes with no new game picture, keeping a steady 60 Hz "
+              "stream for screen recorders and live streams. Uses slightly more GPU and battery; off by default.");
 #if !defined(__ANDROID__)
     {
         const float width = RowBegin("V-Sync", kTagPc);
@@ -4249,46 +4538,50 @@ void ImportKeyboardMouse(const KeyboardMouseImport& values) noexcept {
 
 void SetAppOptions(const std::string& entries) noexcept {
 #if defined(__ANDROID__)
-    std::lock_guard<std::mutex> lock(g_appOptionsMutex);
-    size_t pos = 0;
-    while (pos < entries.size()) {
-        size_t end = entries.find('|', pos);
-        if (end == std::string::npos) end = entries.size();
-        const size_t eq = entries.find('=', pos);
-        if (eq != std::string::npos && eq > pos && eq < end) {
-            const std::string key = entries.substr(pos, eq - pos);
-            const std::string raw = entries.substr(eq + 1, end - eq - 1);
-            char* parsedEnd = nullptr;
-            const double value = std::strtod(raw.c_str(), &parsedEnd);
-            if (parsedEnd != raw.c_str() && std::isfinite(value)) {
-                if (!g_startTextureFilterSet && key == "texture_filter") {
-                    g_startTextureFilter = static_cast<int>(std::lround(value));
-                    g_startTextureFilterSet = true;
-                }
-                if (!g_startRemakeFeaturesSet && key == "remake_features") {
-                    const int v = std::clamp(static_cast<int>(std::lround(value)), Remake::kSettingLegacyAuto,
-                                             Remake::kSettingOn);
-                    g_startRemakeFeatures = (v == Remake::kSettingLegacyAuto) ? Remake::Setting() : v;
-                    g_startRemakeFeaturesSet = true;
-                }
-                if (!g_startQuickSlotsSet && key == "quick_slots") {
-                    g_startQuickSlots = std::lround(value) != 0 ? 1 : 0;
-                    g_startQuickSlotsSet = true;
-                }
-                if (!g_startSixtyFpsModeSet && key == "sixty_fps_mode") {
-                    g_startSixtyFpsMode = static_cast<int>(std::lround(value));
-                    g_startSixtyFpsModeSet = true;
-                }
-                if (key == "cheats_enabled") {
-                    CustomCheats::SetBuildCheatsEnabled(std::lround(value) != 0);
-                }
-                if (g_pendingAppOptions.count(key) == 0) {
-                    g_appOptions[key] = value;
+    {
+        std::lock_guard<std::mutex> lock(g_appOptionsMutex);
+        size_t pos = 0;
+        while (pos < entries.size()) {
+            size_t end = entries.find('|', pos);
+            if (end == std::string::npos) end = entries.size();
+            const size_t eq = entries.find('=', pos);
+            if (eq != std::string::npos && eq > pos && eq < end) {
+                const std::string key = entries.substr(pos, eq - pos);
+                const std::string raw = entries.substr(eq + 1, end - eq - 1);
+                char* parsedEnd = nullptr;
+                const double value = std::strtod(raw.c_str(), &parsedEnd);
+                if (parsedEnd != raw.c_str() && std::isfinite(value)) {
+                    if (!g_startTextureFilterSet && key == "texture_filter") {
+                        g_startTextureFilter = static_cast<int>(std::lround(value));
+                        g_startTextureFilterSet = true;
+                    }
+                    if (!g_startRemakeFeaturesSet && key == "remake_features") {
+                        const int v = std::clamp(static_cast<int>(std::lround(value)), Remake::kSettingLegacyAuto,
+                                                 Remake::kSettingOn);
+                        g_startRemakeFeatures = (v == Remake::kSettingLegacyAuto) ? Remake::Setting() : v;
+                        g_startRemakeFeaturesSet = true;
+                    }
+                    if (!g_startQuickSlotsSet && key == "quick_slots") {
+                        g_startQuickSlots = std::lround(value) != 0 ? 1 : 0;
+                        g_startQuickSlotsSet = true;
+                    }
+                    if (!g_startSixtyFpsModeSet && key == "sixty_fps_mode") {
+                        g_startSixtyFpsMode = static_cast<int>(std::lround(value));
+                        g_startSixtyFpsModeSet = true;
+                    }
+                    if (key == "cheats_enabled") {
+                        CustomCheats::SetBuildCheatsEnabled(std::lround(value) != 0);
+                    }
+                    if (g_pendingAppOptions.count(key) == 0) {
+                        g_appOptions[key] = value;
+                    }
                 }
             }
+            pos = end + 1;
         }
-        pos = end + 1;
     }
+    ApplyGameOptions("speedrun");
+    ApplyGameOptions("present_every_refresh");
 #else
     (void)entries;
 #endif

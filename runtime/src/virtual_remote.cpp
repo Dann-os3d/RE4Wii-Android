@@ -1039,11 +1039,36 @@ Intent MouseButtonsLocked() {
 // up / down tilts the camera (GameTweaks::TouchLook, the touch camera's Locked mode).
 void ApplyMouseMotionLocked(Intent& intent) {
     g_mouseAiming.store(g_mouse.captured && (intent.cl & (kClL | kClR)) != 0, std::memory_order_relaxed);
-    if (!g_mouse.captured) return;
+    static const struct TestMouseDelta {
+        bool on = false;
+        float dx = 0.0f;
+        float dy = 0.0f;
+    } s_testDelta = [] {
+        TestMouseDelta td;
+        if (const char* e = std::getenv("RE4_TEST_MOUSE_DELTA"); e != nullptr && *e != '\0') {
+            if (std::sscanf(e, "%f,%f", &td.dx, &td.dy) == 2) td.on = true;
+        }
+        return td;
+    }();
+    static const bool s_scopeSmooth = [] {
+        const char* e = std::getenv("RE4_MOUSE_SCOPE_SMOOTH");
+        return e == nullptr || e[0] != '0';
+    }();
+    static const bool s_scopeLog = [] {
+        const char* e = std::getenv("RE4_MOUSE_SCOPE_LOG");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!g_mouse.captured && !s_testDelta.on) return;
     float dx = 0.0f, dy = 0.0f;
-    SDL_GetRelativeMouseState(&dx, &dy);
+    if (g_mouse.captured) SDL_GetRelativeMouseState(&dx, &dy);
+    if (s_testDelta.on && (intent.cl & (kClL | kClR)) != 0) {
+        dx = s_testDelta.dx;
+        dy = s_testDelta.dy;
+    }
     const uint64_t now = SDL_GetTicksNS();
-    const float dt = std::clamp(static_cast<float>(now - g_mouse.lastNs) * 1e-9f, 0.001f, 0.1f);
+    const bool inScope = GameTweaks::LookThroughView() || GameTweaks::BinocularView();
+    const float rawDt = static_cast<float>(now - g_mouse.lastNs) * 1e-9f;
+    const float dt = std::clamp(rawDt, (inScope && s_scopeSmooth) ? 0.016f : 0.001f, 0.1f);
     g_mouse.lastNs = now;
     const bool moved = dx != 0.0f || dy != 0.0f;
     if (moved) g_mouse.movedNs = now;
@@ -1055,9 +1080,17 @@ void ApplyMouseMotionLocked(Intent& intent) {
             g_mouse.lookUp = 0.0f;
         }
         if (moved) {
-            // 1500 px/s at sensitivity 1 tilts fully; past the game's small dead zone at once.
-            const auto axis = [aimSens](float v) {
+            // CameraScope / CameraBinocular have zero stick deadzone (Joy.stickX != 0, int8 -72..72),
+            // unlike normal laser aim (~15% deadzone). Jumping to 0.15 in a scope makes every 1-px
+            // mouse move leap by 11/72 units; use a linear curve down to 1/72 in scopes instead.
+            const bool linearScope = inScope && s_scopeSmooth;
+            const auto axis = [aimSens, linearScope](float v) {
                 const float a = std::min(1.0f, std::fabs(v) * aimSens / 1500.0f);
+                if (linearScope) {
+                    if (a < 0.001f) return 0.0f;
+                    const float out = std::max(1.0f / 72.0f, a);
+                    return v < 0.0f ? -out : out;
+                }
                 if (a < 0.005f) return 0.0f;
                 const float out = 0.15f + 0.85f * a;
                 return v < 0.0f ? -out : out;
@@ -1073,6 +1106,16 @@ void ApplyMouseMotionLocked(Intent& intent) {
         if (g_mouse.stick[0] != 0.0f || g_mouse.stick[1] != 0.0f) {
             intent.lStick[0] = g_mouse.stick[0];
             intent.lStick[1] = g_mouse.stick[1];
+        }
+        if (s_scopeLog) {
+            static uint32_t s_logN = 0;
+            if (++s_logN <= 20u || s_logN % 15u == 0u) {
+                RT_LOGF(RT_TAG_RUNTIME,
+                        "[mouse-scope] n=%u scope=%d smooth=%d dx=%.1f dy=%.1f dt=%.4f ls=(%.4f,%.4f) joy=(%d,%d)\n",
+                        s_logN, inScope ? 1 : 0, s_scopeSmooth ? 1 : 0, dx, dy, dt, intent.lStick[0], intent.lStick[1],
+                        static_cast<int>(std::lround(intent.lStick[0] * 72.0f)),
+                        static_cast<int>(std::lround(intent.lStick[1] * 72.0f)));
+            }
         }
         return;
     }

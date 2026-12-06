@@ -1050,8 +1050,33 @@ public final class GameActivity extends SDLActivity
                 || tool == android.view.MotionEvent.TOOL_TYPE_STYLUS;
     }
 
+    private int lastMouseBtnDeviceId = -1;
+    private int lastMouseBtnState = 0;
+    private long lastMouseBtnTimeMs = 0L;
+    private int suppressedMouseKeyCode = 0;
+    private int suppressedMouseKeyDeviceId = -1;
+    private final java.util.HashSet<Long> loggedMouseClickKeys = new java.util.HashSet<>();
+
+    private void noteMouseButtonEvent(android.view.MotionEvent event) {
+        final int action = event.getActionMasked();
+        final int state = event.getButtonState();
+        final int devId = event.getDeviceId();
+        final boolean btnAction = action == android.view.MotionEvent.ACTION_DOWN
+                || action == android.view.MotionEvent.ACTION_UP
+                || action == android.view.MotionEvent.ACTION_BUTTON_PRESS
+                || action == android.view.MotionEvent.ACTION_BUTTON_RELEASE;
+        if (btnAction || (devId == lastMouseBtnDeviceId && state != lastMouseBtnState)) {
+            lastMouseBtnDeviceId = devId;
+            lastMouseBtnState = state;
+            lastMouseBtnTimeMs = event.getEventTime();
+        }
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (isRealMouseEvent(event)) {
+            noteMouseButtonEvent(event);
+        }
         if (!menuOpen && (layoutEditor == null || !layoutEditor.isOpen())) {
             if (isRealMouseEvent(event)) {
                 enterKbmMode();
@@ -1069,10 +1094,11 @@ public final class GameActivity extends SDLActivity
     }
 
     /**
-     * Some Bluetooth mice send Enter beside their left button (BT5.2 Mouse 1235:aa22, 1.1 and 1.2 reports:
-     * every click logged "pressed by keyboard: Return" next to "mouse buttons: 0x1", and Return is the
-     * Start key, so a click opened the pause menu). The click already arrives as a mouse button; SDL drops
-     * the mouse's Back/Forward keys the same way. A keyboard with a touchpad (alphabetic) keeps its Enter.
+     * Some Bluetooth mice and keyboard+mouse combo receivers send Enter / DPAD_CENTER beside mouse clicks
+     * (BT5.2 Mouse 1235:aa22 and Instant USB Keyboard 30fa:2031: right-click aim sent Return, pressing OK /
+     * firing). Drop those synthetic click keys when the event is from a mouse, from a non-alphabetic mouse
+     * device, or arrives within 120 ms of a mouse button change on the same combo deviceId. Real keyboard
+     * Enter presses without a concurrent mouse button change pass through normally.
      */
     private boolean mouseClickKey(android.view.KeyEvent event) {
         final int key = event.getKeyCode();
@@ -1080,10 +1106,38 @@ public final class GameActivity extends SDLActivity
                 && key != android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
             return false;
         }
-        if (event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) return true;
+        final int devId = event.getDeviceId();
         final android.view.InputDevice device = event.getDevice();
-        return device != null && device.supportsSource(android.view.InputDevice.SOURCE_MOUSE)
+        final boolean fromMouseSrc = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE);
+        final boolean supportsMouse = device != null && device.supportsSource(android.view.InputDevice.SOURCE_MOUSE);
+        final boolean nonAlphaMouse = supportsMouse
                 && device.getKeyboardType() != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+        final long deltaMs = (devId == lastMouseBtnDeviceId && lastMouseBtnTimeMs != 0L)
+                ? Math.abs(event.getEventTime() - lastMouseBtnTimeMs) : -1L;
+        final boolean nearMouseBtn = supportsMouse && deltaMs >= 0L && deltaMs <= 120L;
+        final boolean matchingUp = event.getAction() == android.view.KeyEvent.ACTION_UP
+                && key == suppressedMouseKeyCode && devId == suppressedMouseKeyDeviceId;
+        final boolean drop = fromMouseSrc || nonAlphaMouse || nearMouseBtn || matchingUp;
+        if (drop && event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+            suppressedMouseKeyCode = key;
+            suppressedMouseKeyDeviceId = devId;
+        } else if (matchingUp) {
+            suppressedMouseKeyCode = 0;
+            suppressedMouseKeyDeviceId = -1;
+        }
+        if ((fromMouseSrc || supportsMouse) && event.getAction() == android.view.KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0) {
+            final long tag = ((long) devId << 32) ^ (key & 0xFFFFFFFFL);
+            if (loggedMouseClickKeys.add(tag)) {
+                logNative("[input] mouseClickKey " + android.view.KeyEvent.keyCodeToString(key)
+                        + " (" + key + ") dev=\"" + (device == null ? "?" : device.getName())
+                        + "\" src=0x" + Integer.toHexString(event.getSource())
+                        + " devSrc=0x" + Integer.toHexString(device == null ? 0 : device.getSources())
+                        + " kbType=" + (device == null ? -1 : device.getKeyboardType())
+                        + " btnDeltaMs=" + deltaMs + " drop=" + (drop ? 1 : 0));
+            }
+        }
+        return drop;
     }
 
     /**
@@ -1139,6 +1193,9 @@ public final class GameActivity extends SDLActivity
     /** Touch Controls Auto: any controller stick, trigger or hat move hides them too. */
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (isRealMouseEvent(event)) {
+            noteMouseButtonEvent(event);
+        }
         if (!menuOpen && (layoutEditor == null || !layoutEditor.isOpen()) && isRealMouseEvent(event)) {
             enterKbmMode();
         }

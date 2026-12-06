@@ -37,7 +37,10 @@ final class ReleaseNotes {
     private static final Entry[] ALL = {
         new Entry("2.1", "Fixes from the 2.0 reports", "2026-12-05",
                 new String[] {
-                    "Custom Codes: paste a whole Dolphin cheat file ([Gecko] / $Name) at once, reorder codes with up/down arrows, and edit a code's name or lines."},
+                    "Custom Codes: paste a whole Dolphin cheat file ([Gecko] / $Name) at once, reorder codes with up/down arrows, and edit a code's name or lines.",
+                    "Speedrun Mode: shows Loadless Time (LRT), In-Game Time (IGT, keeps running through door loads and pauses in the pause menu like Steam), and optional RTA; stops automatically on the black frame right after the final jetski escape cutscene (with selectable end points).",
+                    "Speedrun LiveSplit layout: full panel with split list, green/red delta vs personal best, gold best segments, previous segment, sum of best (saved to speedrun-pb.json), per-clock pause rules, color themes, and placement inside the 4:3 / 16:9 game picture.",
+                    "Present Every Refresh (recording / streaming) in Settings > Performance and F10: re-presents the last frame on idle display refreshes so screen recordings and live streams stay smooth (off by default)."},
                 new String[] {
                     "Infinite Health keeps Ashley alive when Leon's shotgun or rifle hits her or an explosion catches her: she falls and gets back up instead of dying.",
                     "A crash some time after loading a save with a large Leon mod (for example Leon RE4R) while Leon wears Special Costume 2.",
@@ -48,7 +51,9 @@ final class ReleaseNotes {
                     "Touch layout editor: the right stick used for scope and binoculars zoom can now be moved even while Camera by Touch is on.",
                     "Play As: Leon-only room items now appear for stand-in characters in the main story.",
                     "Play As Ada: she no longer hangs in the air after a fall (Water Hall balcony).",
-                    "Cheats > Item Stack now stops at 999: the case shows three digits, so a stack past 999 read 0."},
+                    "Cheats > Item Stack now stops at 999: the case shows three digits, so a stack past 999 read 0.",
+                    "Keyboard & Mouse on Android: right-click aiming on combo keyboard+mouse dongles no longer triggers a stray Enter / OK press.",
+                    "Keyboard & Mouse: aiming with the mouse inside a rifle scope or binoculars is now smooth instead of jumping in coarse steps."},
                 new String[] {
                     "Separate Ways boulder chase: Easy QTE and Auto QTE may still not be enough on some phones. Being looked into.",
                     "Play As: in the rope cut scene after Del Lago, the character's face can look see-through. Being looked into.",

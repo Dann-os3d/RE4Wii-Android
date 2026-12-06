@@ -56,7 +56,7 @@ int LaserColor();
 // farther back behind the player at normal FOV (RE4_CAMERA_DISTANCE_FOV=1 for legacy FOV mode). Any thread.
 void SetCameraDistance(float distance);
 float CameraDistance();
-// Settings > Speedrun > Speedrun Mode: the game's play clock (IGT), real time since New Game (RTA) and
+// Settings > Speedrun > Speedrun Mode: Loadless Time (LRT), In-Game Time (IGT), optional RTA and
 // chapter splits on screen and in speedrun.csv; cheats and Stage Select stay off. Any thread.
 void SetSpeedrunMode(bool on);
 bool SpeedrunMode();
@@ -64,17 +64,63 @@ bool SpeedrunMode();
 // background opacity in percent, what it shows (kSpeedrunShow* bits), whether splits go to speedrun.csv
 // (kSpeedrunSaveSplits), what pauses the timer (kSpeedrunPause* bits) and when a run starts (kSpeedrunStart*).
 // Any thread.
-constexpr uint32_t kSpeedrunShowIgt = 1u, kSpeedrunShowRta = 2u, kSpeedrunShowChapter = 4u,
-                   kSpeedrunShowSplit = 8u, kSpeedrunSaveSplits = 16u, kSpeedrunShowDefault = 31u;
-constexpr uint32_t kSpeedrunPauseDoors = 1u, kSpeedrunPauseMenu = 2u, kSpeedrunPauseDefault = 3u;
+constexpr uint32_t kSpeedrunShowLrt = 1u, kSpeedrunShowIgt = 2u, kSpeedrunShowChapter = 4u,
+                   kSpeedrunShowSplit = 8u, kSpeedrunSaveSplits = 16u, kSpeedrunShowRta = 32u,
+                   kSpeedrunShowDefault = 31u;
+constexpr uint32_t kSpeedrunPauseDoors = 1u, kSpeedrunPauseMenu = 2u, kSpeedrunPauseHost = 4u,
+                   kSpeedrunPauseDefault = 7u, kSpeedrunPauseIgtDefault = 6u, kSpeedrunPauseRtaDefault = 0u;
 constexpr int kSpeedrunStartNewGame = 0, kSpeedrunStartPlayerControl = 1, kSpeedrunStartManual = 2;
+constexpr int kSpeedrunEndJetskiCutsceneEnd = 0, kSpeedrunEndJetskiCutsceneStart = 1,
+              kSpeedrunEndResultsScreen = 2, kSpeedrunEndResultsDone = 3, kSpeedrunEndChapter18 = 4;
+constexpr int kSpeedrunLayoutCompact = 0, kSpeedrunLayoutLiveSplit = 1;
+constexpr int kSpeedrunMainLrt = 0, kSpeedrunMainIgt = 1, kSpeedrunMainRta = 2;
+constexpr uint32_t kSpeedrunCompSplits = 1u, kSpeedrunCompMainTimer = 2u, kSpeedrunCompSubClocks = 4u,
+                   kSpeedrunCompPrevSeg = 8u, kSpeedrunCompSumOfBest = 16u, kSpeedrunCompDefault = 31u;
+constexpr int kSpeedrunColorClassic = 0, kSpeedrunColorCrimson = 1, kSpeedrunColorCyan = 2,
+              kSpeedrunColorContrast = 3;
+constexpr uint32_t kSpeedrunChapterCount = 19u; // 1-1..5-4 (0..17) + Final Chapter (18)
 struct SpeedrunOverlay {
     int corner = 1;
     int sizePercent = 100;
     int opacityPercent = 40;
     uint32_t shows = kSpeedrunShowDefault;
-    uint32_t pauses = kSpeedrunPauseDefault;
+    uint32_t pauses = kSpeedrunPauseDefault;         // LRT pause bits (Doors | Menu | F10/Bg)
+    uint32_t pausesIgt = kSpeedrunPauseIgtDefault;   // IGT pause bits (Menu | F10/Bg)
+    uint32_t pausesRta = kSpeedrunPauseRtaDefault;   // RTA pause bits (none)
     int startMode = kSpeedrunStartNewGame;
+    int endPoint = kSpeedrunEndJetskiCutsceneEnd;
+    int layout = kSpeedrunLayoutCompact;
+    int mainClock = kSpeedrunMainLrt;
+    uint32_t components = kSpeedrunCompDefault;
+    int splitRows = 5;
+    int colorPreset = kSpeedrunColorClassic;
+    int offsetX = 0;
+    int offsetY = 0;
+    int margin = 6;
+};
+struct SpeedrunSnapshot {
+    static constexpr uint32_t kNone = 0xFFFFFFFFu;
+    bool active = false;
+    bool runActive = false;
+    bool finished = false;
+    bool waiting = false;
+    bool paused = false;
+    uint32_t lrtSec = kNone;
+    uint32_t igtSec = kNone;
+    int64_t rtaMs = -1;
+    uint32_t chapter = kNone;
+    uint32_t lastSplitSec = kNone;
+    uint32_t lastSplitChapter = kNone;
+    int32_t prevSegDeltaSec = 0;
+    bool prevSegHasDelta = false;
+    bool prevSegGold = false;
+    uint32_t sumOfBestSec = 0;
+    bool hasSumOfBest = false;
+    uint32_t pbTotalSec = 0;
+    uint32_t runSplits[kSpeedrunChapterCount]{};
+    uint32_t runSegs[kSpeedrunChapterCount]{};
+    uint32_t pbSplits[kSpeedrunChapterCount]{};
+    uint32_t bestSegs[kSpeedrunChapterCount]{};
 };
 void SetSpeedrunOverlay(const SpeedrunOverlay& overlay);
 SpeedrunOverlay SpeedrunOverlaySettings();
@@ -87,6 +133,11 @@ bool SpeedrunTimerRunning();
 bool SpeedrunTimerPaused();
 // Settings > Speedrun > Clear Splits: deletes speedrun.csv. False when it could not be removed.
 bool ClearSpeedrunSplits();
+// Settings > Speedrun > Reset PB: deletes speedrun-pb.json and clears in-memory personal best / best segments.
+bool ResetSpeedrunPb();
+// Fixed-size snapshot for the overlay (Compact and LiveSplit layouts); zero heap allocations. Any thread.
+bool GetSpeedrunSnapshot(SpeedrunSnapshot& out);
+void SpeedrunChapterLabel(uint32_t chapter, char* out, size_t size);
 // Settings > Controls > Auto Run: the input holds B (run) for the player while the stick points forward,
 // and a held B walks. Any thread.
 void SetAutoRun(bool on);
@@ -110,7 +161,7 @@ void SetAimSensitivity(float scale);
 float AimStickScale();
 // True while the player is aiming a weapon or the knife (pPL routine 0, r_no_1 6). Any thread.
 bool PlayerAiming();
-// The overlay's two lines ("IGT 1:02:03  RTA 1:05:00", "Ch 2-1   1-3 12:34"); false when the mode is off.
+// The overlay's two lines ("LRT 1:02:03  IGT 1:05:00", "Ch 2-1   1-3 12:34"); false when the mode is off.
 // Any thread.
 bool SpeedrunLines(char* top, size_t topSize, char* bottom, size_t bottomSize);
 // Once a retrace on the guest thread.
