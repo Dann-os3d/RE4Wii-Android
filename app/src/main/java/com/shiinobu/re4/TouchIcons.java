@@ -1,5 +1,6 @@
 package com.shiinobu.re4;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -87,6 +88,10 @@ final class TouchIcons {
     private static final float WELL = 38f, KNOB = 0.18f * 2f * WELL;
     /** Item Liquid physical gamepad thumbstick cap radius (fuller than minimal knob). */
     private static final float STICK_KNOB = 0.23f * 2f * WELL;
+    /** Modern's picture knob: the stick picture's centre circle, at the well picture's scale. */
+    static final float IMAGE_KNOB = 20f;
+    /** Modern's pictures: a button's (256 px) and a knob's (144 px) half size in the box. */
+    private static final float IMAGE_HALF = 31.5f, IMAGE_KNOB_HALF = WELL * 72f / 128f;
     /** Classic pills: width over height. */
     static final float PILL_RATIO = 1.62f;
 
@@ -120,6 +125,7 @@ final class TouchIcons {
     private final Typeface fontCondensed = Typeface.create("sans-serif-condensed", Typeface.BOLD);
     private final Typeface fontLiquid = Typeface.create("sans-serif", Typeface.BOLD);
     private final Path tri = new Path();
+    private final Paint picture = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final RectF cell = new RectF();
     private final RectF rect = new RectF();
     private float opacity = 0.6f;
@@ -436,17 +442,69 @@ final class TouchIcons {
     }
 
     static float[] knobAt(float cx, float cy, float r, float vx, float vy, boolean stickCap) {
-        final float k = stickCap ? STICK_KNOB : KNOB;
-        final float travel = (WELL - k) * r / WELL;
+        return knobAt(cx, cy, r, vx, vy, stickCap ? STICK_KNOB : KNOB);
+    }
+
+    /** The same for a knob of radius `knob` in the box (IMAGE_KNOB for the pictures). */
+    static float[] knobAt(float cx, float cy, float r, float vx, float vy, float knob) {
+        final float travel = (WELL - knob) * r / WELL;
         return new float[] {cx + vx * travel, cy + vy * travel};
     }
 
     /** Half the size of a stick's knob on screen, its outline included. */
     static float knobHalf(float r) { return knobHalf(r, false); }
 
-    static float knobHalf(float r, boolean stickCap) {
-        final float k = stickCap ? STICK_KNOB : KNOB;
-        return (k + 2.5f) * r / WELL;
+    static float knobHalf(float r, boolean stickCap) { return knobHalf(r, stickCap ? STICK_KNOB : KNOB); }
+
+    static float knobHalf(float r, float knob) { return (knob + 2.5f) * r / WELL; }
+
+    // --- Modern pictures (res/drawable-nodpi/touch_*.png): white line art on clear, each with its own ring,
+    // drawn as they are (no backing disc). A press shrinks the control a little and draws it at full strength.
+
+    /** A round button showing `img` (its ring sits where the vector button's rim does). */
+    void imageButton(Canvas c, Bitmap img, float cx, float cy, float r, boolean down, boolean hot) {
+        enter(c, cx, cy, r / R, down);
+        picture(c, img, 40f, 40f, IMAGE_HALF, down ? 1f : 0.9f, down);
+        c.restore();
+    }
+
+    /** A stick's well: the stick picture without its centre circle (that is the knob). */
+    void imageWell(Canvas c, Bitmap img, float cx, float cy, float r, boolean active) {
+        enter(c, cx, cy, r / WELL, false);
+        picture(c, img, 40f, 40f, WELL, active ? 1f : 0.9f, active);
+        c.restore();
+    }
+
+    /** A stick's knob centred on cx, cy: the picture's centre circle (the camera inside it on the right stick). */
+    void imageKnob(Canvas c, Bitmap img, float cx, float cy, float r, boolean active) {
+        c.save();
+        c.translate(cx, cy);
+        c.scale(r / WELL, r / WELL);
+        picture(c, img, 0f, 0f, IMAGE_KNOB_HALF, active ? 1f : 0.9f, active);
+        c.restore();
+    }
+
+    /**
+     * The D-pad from four pictures (up, down, left, right, as in pad()), each a small round button with its
+     * arrow, laid out like the vector pad; a held one is drawn a little smaller at full strength.
+     */
+    void imagePad(Canvas c, Bitmap[] img, float cx, float cy, float r, int heldBits) {
+        enter(c, cx, cy, r / R, false);
+        final float dist = 24.5f, ring = 13f, half = ring * 64f / 60f;  // 128 px pictures, ring at 60 px
+        final int[] bits = {TouchControlsView.UP, TouchControlsView.DOWN, TouchControlsView.LEFT, TouchControlsView.RIGHT};
+        final float[][] dirs = {{0f, -1f}, {0f, 1f}, {-1f, 0f}, {1f, 0f}};
+        for (int i = 0; i < 4; i++) {
+            final boolean lit = (heldBits & bits[i]) != 0;
+            picture(c, img[i], 40f + dirs[i][0] * dist, 40f + dirs[i][1] * dist, lit ? 0.94f * half : half,
+                    lit ? 1f : 0.9f, lit);
+        }
+        c.restore();
+    }
+
+    private void picture(Canvas c, Bitmap img, float x, float y, float half, float alpha, boolean held) {
+        picture.setAlpha(Math.round(255 * Math.max(0f, Math.min(1f, alpha * level(held)))));
+        cell.set(x - half, y - half, x + half, y + half);
+        c.drawBitmap(img, null, cell, picture);
     }
 
     void stickWell(Canvas c, float cx, float cy, float r, boolean active) {
