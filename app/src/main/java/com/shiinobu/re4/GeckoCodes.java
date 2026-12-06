@@ -69,6 +69,19 @@ final class GeckoCodes {
             }
             return sb.toString();
         }
+
+        String editText() {
+            final StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < rawLines.size(); ++i) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(rawLines.get(i));
+            }
+            for (int i = 0; i < noteLines.size(); ++i) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append('*').append(noteLines.get(i));
+            }
+            return sb.toString();
+        }
     }
 
     private static final class Document {
@@ -116,60 +129,263 @@ final class GeckoCodes {
         return writeDocument(iniFile(context), doc);
     }
 
-    /**
-     * Adds a new code to RB4E08.ini. Accepts either bare {@code XXXXXXXX YYYYYYYY} lines or a full
-     * Dolphin block starting with {@code $Name} and optional {@code *} notes.
-     *
-     * @return null on success, or an English error key (for Tr.t) on validation / IO failure.
-     */
-    static String add(Context context, String rawName, String rawCodeText) {
-        String name = rawName == null ? "" : rawName.trim();
-        if (name.startsWith("$")) name = name.substring(1).trim();
+    static final class ImportResult {
+        int added;
+        final List<String> addedNames = new ArrayList<>();
+        final List<String> errors = new ArrayList<>();
+        String ioError;
+    }
 
+    static final class ParsedBlock {
+        final String name;
         final List<String> codeLines = new ArrayList<>();
-        final List<String> notes = new ArrayList<>();
+        final List<String> noteLines = new ArrayList<>();
+        String error;
+
+        ParsedBlock(String name) {
+            this.name = name;
+        }
+    }
+
+    /**
+     * Parses a pasted single code or full Dolphin cheat file ({@code [Gecko]} / {@code [Gecko_Enabled]} /
+     * multiple {@code $Name} blocks). Pure parser (no Context required).
+     */
+    static List<ParsedBlock> parseImportBlocks(String rawName, String rawCodeText) {
+        String overrideName = rawName == null ? "" : rawName.trim();
+        if (overrideName.startsWith("$")) overrideName = overrideName.substring(1).trim();
+
+        final List<ParsedBlock> blocks = new ArrayList<>();
         final String[] lines = (rawCodeText == null ? "" : rawCodeText).split("\\r?\\n");
-        for (String raw : lines) {
+        String section = "Gecko";
+        ParsedBlock current = null;
+        boolean sawDollarHeader = false;
+
+        for (int i = 0; i < lines.length; ++i) {
+            final int lineNo = i + 1;
+            String raw = lines[i];
+            if (i == 0 && raw.startsWith("\uFEFF")) raw = raw.substring(1);
             final String line = raw.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
-            if (line.startsWith("$")) {
-                if (name.isEmpty()) name = line.substring(1).trim();
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length() - 1).trim();
+                current = null;
                 continue;
             }
+            if (!section.equalsIgnoreCase("Gecko")) {
+                // Skip [Gecko_Enabled] and any other Dolphin INI sections.
+                continue;
+            }
+            if (line.startsWith("$")) {
+                sawDollarHeader = true;
+                final String blockName = line.substring(1).trim();
+                current = new ParsedBlock(blockName);
+                blocks.add(current);
+                continue;
+            }
+            if (current == null) {
+                current = new ParsedBlock(overrideName);
+                blocks.add(current);
+            }
             if (line.startsWith("*")) {
-                notes.add(line.substring(1).trim());
+                current.noteLines.add(line.substring(1).trim());
                 continue;
             }
             final long[] pair = parseHexPair(line);
             if (pair == null) {
-                return "Each code line must be two 8-digit hex numbers (XXXXXXXX YYYYYYYY).";
+                if (current.error == null) {
+                    current.error = describeHexError(current.name, lineNo, line);
+                }
+                continue;
             }
-            codeLines.add(String.format(Locale.ROOT, "%08X %08X", pair[0], pair[1]));
+            current.codeLines.add(String.format(Locale.ROOT, "%08X %08X", pair[0], pair[1]));
         }
 
+        // If the user typed a custom name and pasted a single $Name block, honour the typed name.
+        if (sawDollarHeader && blocks.size() == 1 && !overrideName.isEmpty()) {
+            final ParsedBlock only = blocks.get(0);
+            final ParsedBlock renamed = new ParsedBlock(overrideName);
+            renamed.codeLines.addAll(only.codeLines);
+            renamed.noteLines.addAll(only.noteLines);
+            renamed.error = only.error;
+            blocks.set(0, renamed);
+        }
+        return blocks;
+    }
+
+    private static String describeHexError(String blockName, int lineNo, String line) {
+        final String label = (blockName == null || blockName.isEmpty()) ? "Code" : blockName;
+        final String[] parts = line.trim().split("\\s+");
+        if (parts.length == 2 && parts[0].length() == 8 && parts[1].length() == 8) {
+            for (String word : parts) {
+                final String badChars = nonHexChars(word);
+                if (!badChars.isEmpty()) {
+                    return String.format(Locale.ROOT,
+                            "%s, line %d: \"%s\" is not hex. Replace %s with the value from the note.",
+                            label, lineNo, word, badChars);
+                }
+            }
+        }
+        return String.format(Locale.ROOT,
+                "%s, line %d: \"%s\" is not two 8-digit hex numbers (XXXXXXXX YYYYYYYY).",
+                label, lineNo, line);
+    }
+
+    private static String nonHexChars(String s) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); ++i) {
+            final char c = s.charAt(i);
+            final boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex && sb.indexOf(String.valueOf(c)) < 0) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Imports one or many codes into RB4E08.ini. Accepts bare {@code XXXXXXXX YYYYYYYY} lines, a
+     * single {@code $Name} block, or a whole Dolphin cheat file ({@code [Gecko]} / {@code [Gecko_Enabled]}).
+     * Good codes are added even when another code in the same paste fails.
+     */
+    static ImportResult importText(Context context, String rawName, String rawCodeText) {
+        final ImportResult result = new ImportResult();
+        final List<ParsedBlock> blocks = parseImportBlocks(rawName, rawCodeText);
+        if (blocks.isEmpty()) {
+            result.errors.add("Paste at least one Gecko code line (XXXXXXXX YYYYYYYY).");
+            return result;
+        }
+
+        final Document doc = parse(context, iniFile(context));
+        final Set<String> existingNames = new LinkedHashSet<>();
+        for (Code existing : doc.codes) {
+            existingNames.add(existing.name);
+        }
+        final long[][] textRanges = loadTextRanges(context);
+        final boolean asmOn = new AppSettings(context).geckoAsmOn();
+
+        for (ParsedBlock block : blocks) {
+            final String name = block.name == null ? "" : block.name.trim();
+            if (name.isEmpty()) {
+                result.errors.add("Enter a name for the code.");
+                continue;
+            }
+            if (name.indexOf('\n') >= 0 || name.indexOf('\r') >= 0) {
+                result.errors.add(name + ": code name must be a single line.");
+                continue;
+            }
+            if (block.error != null) {
+                result.errors.add(block.error);
+                continue;
+            }
+            if (block.codeLines.isEmpty()) {
+                result.errors.add(name + ": no Gecko code lines found.");
+                continue;
+            }
+            if (existingNames.contains(name)) {
+                result.errors.add(name + ": already exists (skipped).");
+                continue;
+            }
+            final Code entry = new Code(name);
+            entry.rawLines.addAll(block.codeLines);
+            entry.noteLines.addAll(block.noteLines);
+            classify(entry, textRanges, asmOn);
+            entry.enabled = false;
+            doc.codes.add(entry);
+            existingNames.add(name);
+            result.added++;
+            result.addedNames.add(name);
+        }
+
+        if (result.added > 0 && !writeDocument(iniFile(context), doc)) {
+            result.ioError = "Could not save GeckoCodes/RB4E08.ini.";
+            result.added = 0;
+            result.addedNames.clear();
+        }
+        return result;
+    }
+
+    /**
+     * Adds a new code to RB4E08.ini. Accepts either bare {@code XXXXXXXX YYYYYYYY} lines or a full
+     * Dolphin block starting with {@code $Name} and optional {@code *} notes.
+     *
+     * @return null on success, or an error string on validation / IO failure.
+     */
+    static String add(Context context, String rawName, String rawCodeText) {
+        final ImportResult res = importText(context, rawName, rawCodeText);
+        if (res.ioError != null) return res.ioError;
+        if (!res.errors.isEmpty()) return res.errors.get(0);
+        return null;
+    }
+
+    /** Moves the named code by {@code delta} (-1 up, +1 down) in RB4E08.ini. */
+    static boolean move(Context context, String name, int delta) {
+        if (name == null || delta == 0) return false;
+        final Document doc = parse(context, iniFile(context));
+        int idx = -1;
+        for (int i = 0; i < doc.codes.size(); ++i) {
+            if (doc.codes.get(i).name.equals(name)) {
+                idx = i;
+                break;
+            }
+        }
+        final int target = idx + delta;
+        if (idx < 0 || target < 0 || target >= doc.codes.size()) return false;
+        final Code item = doc.codes.remove(idx);
+        doc.codes.add(target, item);
+        return writeDocument(iniFile(context), doc);
+    }
+
+    /**
+     * Updates an existing code's name and body in place, keeping its list position and enabled state
+     * (if still supported after re-classification).
+     *
+     * @return null on success, or an error string on validation / IO failure.
+     */
+    static String update(Context context, String oldName, String newName, String rawCodeText) {
+        final List<ParsedBlock> blocks = parseImportBlocks(newName, rawCodeText);
+        if (blocks.isEmpty()) {
+            return "Paste at least one Gecko code line (XXXXXXXX YYYYYYYY).";
+        }
+        if (blocks.size() > 1) {
+            return "Edit one code at a time.";
+        }
+        final ParsedBlock block = blocks.get(0);
+        final String name = block.name == null ? "" : block.name.trim();
         if (name.isEmpty()) {
             return "Enter a name for the code.";
         }
         if (name.indexOf('\n') >= 0 || name.indexOf('\r') >= 0) {
             return "The code name must be a single line.";
         }
-        if (codeLines.isEmpty()) {
+        if (block.error != null) {
+            return block.error;
+        }
+        if (block.codeLines.isEmpty()) {
             return "Paste at least one Gecko code line (XXXXXXXX YYYYYYYY).";
         }
 
         final Document doc = parse(context, iniFile(context));
-        for (Code existing : doc.codes) {
-            if (existing.name.equals(name)) {
+        int idx = -1;
+        for (int i = 0; i < doc.codes.size(); ++i) {
+            final String existingName = doc.codes.get(i).name;
+            if (existingName.equals(oldName) && idx < 0) {
+                idx = i;
+            } else if (existingName.equals(name)) {
                 return "A code with this name already exists.";
             }
         }
+        if (idx < 0) {
+            return "Code not found.";
+        }
 
-        final Code entry = new Code(name);
-        entry.rawLines.addAll(codeLines);
-        entry.noteLines.addAll(notes);
-        classify(entry, loadTextRanges(context), new AppSettings(context).geckoAsmOn());
-        entry.enabled = false;
-        doc.codes.add(entry);
+        final boolean wasEnabled = doc.codes.get(idx).enabled;
+        final Code updated = new Code(name);
+        updated.rawLines.addAll(block.codeLines);
+        updated.noteLines.addAll(block.noteLines);
+        classify(updated, loadTextRanges(context), new AppSettings(context).geckoAsmOn());
+        updated.enabled = wasEnabled && updated.supported;
+        doc.codes.set(idx, updated);
 
         if (!writeDocument(iniFile(context), doc)) {
             return "Could not save GeckoCodes/RB4E08.ini.";

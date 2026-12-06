@@ -49,6 +49,9 @@ public:
         uint32_t xruns = 0;  // device underruns (AAudio output only)
     };
     Stats TakeStats();
+    // Checks AAudio underruns and grows the device buffer if needed (safe to call periodically
+    // outside fps logging; never blocks on contention).
+    void PollUnderruns();
 
 private:
     AudioBackend() = default;
@@ -76,6 +79,7 @@ private:
     bool OpenAAudioLocked();
     bool TryOpenAAudioLocked(aaudio_performance_mode_t mode);
     void CloseAAudioLocked();
+    void PollUnderrunsLocked();
     static aaudio_data_callback_result_t AAudioData(AAudioStream* stream, void* userdata, void* audioData,
                                                     int32_t numFrames);
     static void AAudioError(AAudioStream* stream, void* userdata, aaudio_result_t error);
@@ -83,6 +87,7 @@ private:
     aaudio_performance_mode_t m_aaudioMode = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
     std::atomic<bool> m_aaudioLost{false};
     int32_t m_lastXruns = 0;
+    uint32_t m_pendingXruns = 0;
 #endif
     bool m_useAAudio = false;
     bool m_background = false;

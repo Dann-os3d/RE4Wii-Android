@@ -626,12 +626,13 @@ void Apply() {
 
 } // namespace Cheats
 
-// Item stacks up to 31,999 (the Gecko code "$31,999 max for any item in the inventory"). ItemInfo
+// Item stacks up to 999 (the Gecko code "$31,999 max for any item in the inventory" gave 31,999, but the
+// case shows three digits: a stack past 999 read 0 there, 2026-12-06 Discord report). ItemInfo
 // (0x8003376C: item id r3, ITEM_INFO* r4 = {u16 id, u8 type +2, u8 num +3, u16 max +4}) fills the
 // item's table row; two of its callers read the stack limit from it:
 // - getMaxNum (0x80036CC0, returns to 0x80036CD4), used when two stacks are combined in the case;
 // - the pickup add (0x8013FCC8, returns to 0x8013FD08), which fills existing stacks up to the limit.
-// Both get 31,999. cItemMgr::combine (0x800350C8, r4/r5 the two cItems) asks getType (0x80036BE8)
+// Both get 999. cItemMgr::combine (0x800350C8, r4/r5 the two cItems) asks getType (0x80036BE8)
 // from 0x80035410 whether the item stacks (type 3); two of the same item answer 3 there, so herbs,
 // sprays, eggs and grenades stack too (two green herbs stack instead of mixing).
 // The translated functions stay; these are registered over them (REGISTER_NATIVE_FUNCTION_AS: callers
@@ -655,7 +656,7 @@ extern "C" void func_80036BE8(CpuContext* ctx);
 extern "C" void func_800350C8(CpuContext* ctx);
 
 namespace {
-constexpr uint16_t kItemStackMax = 31999;
+constexpr uint16_t kItemStackMax = 999;
 bool g_combineSameItem = false;  // guest thread only
 } // namespace
 
@@ -692,7 +693,7 @@ extern "C" void ItemStack_ItemInfo_8003376C(CpuContext* ctx) {
     const bool pickup = owner == 0x8013FCC8u;
     if (!s_logged[pickup]) {
         s_logged[pickup] = true;
-        RT_LOGF(RT_TAG_OS, "cheats: item stack limit 31999 (%s, item %04X, was %u)\n",
+        RT_LOGF(RT_TAG_OS, "cheats: item stack limit %u (%s, item %04X, was %u)\n", kItemStackMax,
                 pickup ? "pickup" : "stack limit", id, max);
     }
 }
@@ -3541,6 +3542,55 @@ extern "C" void PlayAs_AreaHitCheck_8001B4EC(CpuContext* ctx) {
 }
 REGISTER_NATIVE_FUNCTION_AS(0x8001B4EC, PlayAs_AreaHitCheck_8001B4EC, "PlayAs_AreaHitCheck_8001B4EC");
 
+// Play As room items: sceAtSetItem (0x8014B6BC) computes mask = (pG->pl_type == 0) ? 1 : 2 and disables
+// room items where (it->player_type & mask) == 0 && it->player_type != 0 (Leon-only items, player_type 1). Stand-ins playing Leon's story (StandInPlaying()
+// != 0; false in Ashley's segment, Separate Ways, Assignment Ada, and Mercenaries) see Leon (pl_type 0).
+extern "C" void func_8014B6BC(CpuContext* ctx);
+extern "C" void PlayAs_SceAtSetItem_8014B6BC(CpuContext* ctx) {
+    static const bool fixEnabled = []() {
+        const char* v = std::getenv("RE4_PLAY_AS_ITEM_MASK");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    static const bool logItems = std::getenv("RE4_PLAY_AS_ITEM_LOG") != nullptr;
+
+    uint32_t pG = 0, word = 0;
+    if (StandInPlaying() == 0 || !Memory::TryRead32(Cheats::kPGAddress, pG) ||
+        !Memory::TryRead32(pG + Cheats::kPlTypeOffset, word)) {
+        func_8014B6BC(ctx);
+        return;
+    }
+    if (logItems) {
+        const uint32_t w = ctx->gpr[3];
+        uint8_t playerType = 0;
+        uint16_t itemId = 0, roomId = 0;
+        if (Cheats::GuestPointer(w) && Memory::TryRead8(w + 0x5Cu + 0x26u, playerType) &&
+            Memory::TryRead16(w + 0x5Cu + 0x1Cu, itemId)) {
+            Memory::TryRead16(pG + 0x4FACu, roomId);
+            static int s_sample = 0;
+            if ((playerType != 0 && (playerType & 2u) == 0) || s_sample < 10) {
+                ++s_sample;
+                RT_LOGF(RT_TAG_OS, "cheats: play as: sceAtSetItem room %03x item 0x%04x player_type %u (%s)\n",
+                        roomId, itemId, playerType,
+                        (playerType != 0 && (playerType & 2u) == 0)
+                            ? (fixEnabled ? "unmasked -> Leon" : "disabled by mask")
+                            : "pass");
+            }
+        }
+    }
+    if (!fixEnabled) {
+        func_8014B6BC(ctx);
+        return;
+    }
+    const PlTypeSwapScope plTypeSwap;
+    Memory::TryWrite32(pG + Cheats::kPlTypeOffset, word & 0x00FFFFFFu);
+    func_8014B6BC(ctx);
+    uint32_t now = 0;
+    if (Memory::TryRead32(pG + Cheats::kPlTypeOffset, now)) {
+        Memory::TryWrite32(pG + Cheats::kPlTypeOffset, (now & 0x00FFFFFFu) | (word & 0xFF000000u));
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8014B6BC, PlayAs_SceAtSetItem_8014B6BC, "PlayAs_SceAtSetItem_8014B6BC");
+
 // Ada's slide before each aim with Leon's handgun (weapon 2): the handgun routine's ready step (Leon's
 // wep02 0x96E14188 and 0x96E14F74; Ada's wep38 has the same pair) turns on the gun object's character
 // collision ("Oba", cAtariInfo flag 0x200 at Wep(+0x7AC)->m_pWep(+0x34)->atari(+0x2B4)+0x1A) for weapon
@@ -4486,6 +4536,57 @@ extern "C" void PlayAs_JumpOver_80074D6C(CpuContext* ctx) {
     WithLeonMotions(ctx, func_80074D6C, kSet, 4, s_logged, "jumps over");
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80074D6C, PlayAs_JumpOver_80074D6C, "PlayAs_JumpOver_80074D6C");
+
+// Play As Ada falling: pl_R1_Fall (Wii 0x80075CD4) plays the fall motion from player archive entries
+// 0x2D/0x2E (FCV/SEQ) and the landing from 0x2F/0x30, and for Ada (pl_type 2) waits until the motion
+// passes frame 30 before it checks for the ground. Ada's Mercenaries archive pl02 has one extra entry
+// before them: 0x2D is a 25-frame motion and her own fall/land set (47 and 32 frames, the same as
+// Separate Ways pl0b 0x2D..0x30) sits at 0x2E..0x31. The fall never passed frame 30, so Ada hung in the
+// air for good (Water Hall r226 balcony, 2026-12 Discord report). For the call, 0x2D..0x30 point at
+// 0x2E..0x31 when the archive has that shifted layout (0x2E an FCV, not a SEQ); they go back after it.
+extern "C" void func_80075CD4(CpuContext* ctx);
+extern "C" void PlayAs_Fall_80075CD4(CpuContext* ctx) {
+    constexpr uint32_t kFirst = 0x2Du, kN = 4u;
+    uint32_t pG = 0, arc = 0, count = 0;
+    if (StandInPlaying() == 0 || !Memory::TryRead32(Cheats::kPGAddress, pG) || !Cheats::GuestPointer(pG) ||
+        !Memory::TryRead32(pG + kPlayerArcOffset, arc) || !Cheats::GuestPointer(arc) || arc == kLeonArcAddr ||
+        !Memory::TryRead32(arc, count) || kFirst + kN + 1u > count) {
+        func_80075CD4(ctx);
+        return;
+    }
+    // Motion header: frames in the top 16 bits, bone count in bits 8..15 (0 for a SEQ).
+    uint32_t entry[kN + 1] = {}, head[kN + 1] = {};
+    for (uint32_t i = 0; i <= kN; ++i) {
+        if (!Memory::TryRead32(arc + (kFirst + i) * 4u, entry[i]) || entry[i] == 0 ||
+            !Memory::TryRead32(arc + entry[i], head[i])) {
+            func_80075CD4(ctx);
+            return;
+        }
+    }
+    const auto frames = [](uint32_t h) { return h >> 16; };
+    const auto isFcv = [](uint32_t h) { return ((h >> 8) & 0xFFu) != 0; };
+    const bool shifted = isFcv(head[1]) && !isFcv(head[2]) && frames(head[1]) == frames(head[2]) &&
+                         isFcv(head[3]) && !isFcv(head[4]) && frames(head[3]) == frames(head[4]);
+    if (!shifted) {
+        func_80075CD4(ctx);
+        return;
+    }
+    static bool s_logged = false;
+    if (!s_logged) {
+        s_logged = true;
+        RT_LOGF(RT_TAG_OS, "cheats: play as: character %d falls with its archive's own fall set (0x2E..0x31)\n",
+                StandInPlaying());
+    }
+    for (uint32_t i = 0; i < kN; ++i) Memory::TryWrite32(arc + (kFirst + i) * 4u, entry[i + 1]);
+    func_80075CD4(ctx);
+    for (uint32_t i = 0; i < kN; ++i) {
+        uint32_t now = 0;
+        if (Memory::TryRead32(arc + (kFirst + i) * 4u, now) && now == entry[i + 1]) {
+            Memory::TryWrite32(arc + (kFirst + i) * 4u, entry[i]);
+        }
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80075CD4, PlayAs_Fall_80075CD4, "PlayAs_Fall_80075CD4");
 
 
 // Play As finishers on story Ganados: the stand-ins' finishers take their motions from the Ganado's archive

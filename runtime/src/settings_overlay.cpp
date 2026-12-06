@@ -2270,8 +2270,8 @@ void Chip(const char* text, ImU32 color, bool filled) {
 }
 
 // The name and its tags on the left; the cursor ends at the control column, whose width it returns.
-float RowBegin(const char* name, unsigned tags = 0) {
-    ImGui::PushID(name);
+float RowBegin(const char* name, unsigned tags = 0, const char* id = nullptr) {
+    ImGui::PushID(id != nullptr ? id : name);
     g_row.id = ImGui::GetID("##row");
     g_row.x0 = ImGui::GetCursorPosX();
     g_row.width = ImGui::GetContentRegionAvail().x;
@@ -2449,7 +2449,7 @@ void Value(const char* text, float width) {
 
 // Rows bound to a Config.toml [game] option.
 void OptSwitch(const char* name, const char* key, const char* help = nullptr, unsigned tags = 0) {
-    const float width = RowBegin(name, tags);
+    const float width = RowBegin(name, tags, key);
     bool on = OptB(key);
     if (Switch(on, width)) SetOpt(key, on ? 1 : 0);
     RowEnd(help);
@@ -2457,7 +2457,7 @@ void OptSwitch(const char* name, const char* key, const char* help = nullptr, un
 
 void OptSegments(const char* name, const char* key, const char* const* labels, int count, const char* help = nullptr,
                  unsigned tags = 0) {
-    const float width = RowBegin(name, tags);
+    const float width = RowBegin(name, tags, key);
     int value = std::clamp(OptI(key), 0, count - 1);
     if (Segments(labels, count, value, width)) SetOpt(key, value);
     RowEnd(help);
@@ -2467,7 +2467,7 @@ void OptSegments(const char* name, const char* key, const char* const* labels, i
 template <typename T, size_t N>
 void OptSteps(const char* name, const char* key, const std::array<T, N>& values, const char* const* labels,
               const char* help = nullptr, unsigned tags = 0) {
-    const float width = RowBegin(name, tags);
+    const float width = RowBegin(name, tags, key);
     const double current = Opt(key);
     int index = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -2874,6 +2874,7 @@ void KeyboardAimRows();
 void MouseAimRows();
 
 void AimRows() {
+    ImGui::PushID("gamepad");
     Group("Gamepad");
     OptSteps("Camera Sensitivity", "gamepad_camera_sensitivity", kSensitivities, kSensitivityLabels,
              "How fast the right stick turns the camera.");
@@ -2886,20 +2887,24 @@ void AimRows() {
     OptSwitch("Invert Camera Y", "invert_right_y", "Pushing the right stick up looks down.");
     OptSwitch("Invert Aim Y", "gamepad_invert_aim_y", "Pushing the stick up moves the sight down while aiming.");
     OptSwitch("Swap Sticks", "swap_sticks", "The right stick moves Leon and the left stick turns the camera.");
+    ImGui::PopID();
     KeyboardAimRows();
     MouseAimRows();
 }
 
 void KeyboardAimRows() {
+    ImGui::PushID("keyboard");
     Group("Keyboard");
     OptSteps("Camera Sensitivity", "keyboard_camera_sensitivity", kSensitivities, kSensitivityLabels,
              "How fast the camera keys turn the camera.");
     OptSteps("Aim Sensitivity", "keyboard_aim_sensitivity", kSensitivities, kSensitivityLabels,
              "How fast the movement keys move the sight while aiming.");
     OptSwitch("Invert Camera Y", "keyboard_invert_camera_y", "The camera up key looks down.");
+    ImGui::PopID();
 }
 
 void MouseAimRows() {
+    ImGui::PushID("mouse");
     Group("Mouse");
     ImGui::BeginDisabled(!OptB("mouse_aim"));
     static constexpr const char* kMouseCameras[] = {"Free", "Locked"};
@@ -2913,6 +2918,7 @@ void MouseAimRows() {
     OptSwitch("Invert Camera Y", "mouse_invert_camera_y", "Moving the mouse up looks down.");
     OptSwitch("Invert Aim Y", "mouse_invert_aim_y", "Moving the mouse up moves the sight down while aiming.");
     ImGui::EndDisabled();
+    ImGui::PopID();
 }
 
 void ComfortRows() {
@@ -3099,7 +3105,7 @@ void PlayerRows() {
 
 void WeaponRows() {
     CheatRow("Infinite Ammo", "cheat_infinite_ammo", "The readied weapon's magazine stays full.");
-    CheatRow("Item Stack 31,999", "cheat_item_stack", "Every item in the case stacks up to 31,999.");
+    CheatRow("Item Stack 999", "cheat_item_stack", "Every item in the case stacks up to 999.");
     CheatRow("Largest Attache Case", "cheat_biggest_case", "Your case becomes the XL one at the next room.");
 }
 

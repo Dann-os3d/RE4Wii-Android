@@ -354,6 +354,8 @@ final class TouchControlsView extends View {
     private boolean rightStickShown() { return !touchCamera; }
     /** In scope / binoculars (gameplay only): show the right stick for zoom even with Touch camera on or rstick hidden. */
     private boolean rightStickForZoom() { return zoomView && !editing && !legacyScopeZoom; }
+    /** In the layout editor: show and allow dragging the right stick whenever Touch Camera is off or auto scope zoom is on. */
+    private boolean rightStickEditable() { return rightStickShown() || !legacyScopeZoom; }
 
     void setTouchShowMode(int mode) {
         final boolean wasShown = showsControls();
@@ -790,6 +792,7 @@ final class TouchControlsView extends View {
     String nameOfElement(String key) {
         final MacroBtn mb = macroByKey(key);
         if (mb != null) return mb.name;
+        if (key.equals("rstick") && touchCamera) return Tr.t("Right Stick (Zoom)");
         return nameOf(key);
     }
 
@@ -854,7 +857,7 @@ final class TouchControlsView extends View {
         String best = null;
         float bestDistance = Float.MAX_VALUE;
         for (String key : allElementKeys()) {
-            if (key.equals("rstick") && !rightStickShown()) continue;
+            if (key.equals("rstick") && !rightStickEditable()) continue;
             final float[] b = bounds(key);
             final float reach = Math.max(b[2] * 1.15f, 0.06f * getHeight());  // small ones stay easy to grab
             final float d = (float) Math.hypot(x - b[0], y - b[1]);
@@ -1493,7 +1496,7 @@ final class TouchControlsView extends View {
         if (editing) drawEditBackdrop(canvas);
         icons.setOpacity(opacity);
         if (drawsControl("lstick")) drawStick(canvas, leftStick, 0);
-        if (rightStickForZoom() || (rightStickShown() && drawsControl("rstick"))) drawStick(canvas, rightStick, 1);
+        if (rightStickForZoom() || ((editing ? rightStickEditable() : rightStickShown()) && drawsControl("rstick"))) drawStick(canvas, rightStick, 1);
         final int padBits = held & (LEFT | RIGHT | UP | DOWN);
         final boolean itemLiquid = style == STYLE_ITEM_LIQUID;
         final boolean crossPad = style == STYLE_CLASSIC || itemLiquid;
@@ -1640,7 +1643,7 @@ final class TouchControlsView extends View {
         stroke.setStrokeWidth(1.2f * density);
         stroke.setColor(Color.argb(90, 255, 255, 255));
         for (String key : allElementKeys()) {
-            if (key.equals(selected) || (key.equals("rstick") && !rightStickShown())) continue;
+            if (key.equals(selected) || (key.equals("rstick") && !rightStickEditable())) continue;
             final float[] b = bounds(key);
             canvas.drawCircle(b[0], b[1], b[2] * 1.12f, stroke);
         }

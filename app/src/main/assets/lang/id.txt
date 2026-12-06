@@ -478,8 +478,8 @@ Auto picks one for this phone (the Vulkan renderer on most). Vulkan: the game ta
 Infinite Health	Darah Tak Terbatas
 Leon's health (and Ashley's) is refilled as soon as it drops. Instant deaths, such as a chainsaw or a fall, still end the game.	Darah Leon (dan Ashley) langsung terisi lagi begitu berkurang. Mati instan, seperti gergaji mesin atau jatuh, tetap mengakhiri game.
 Infinite Ammo	Amunisi Tak Terbatas
-Item Stack 31,999	Tumpukan Item 31.999
-Every item in the case stacks up to 31,999: ammo, herbs, sprays and grenades. Pick up or combine two of the same item to stack them; two green herbs stack instead of mixing. Stacks stay in your save after you turn this off.	Semua item di tas bisa ditumpuk sampai 31.999: amunisi, herb, spray, dan granat. Ambil atau gabungkan dua item yang sama untuk menumpuknya; dua green herb jadi tumpukan, tidak dicampur. Tumpukan tetap tersimpan di save setelah opsi ini dimatikan.
+Item Stack 999	Tumpukan Item 999
+Every item in the case stacks up to 999: ammo, herbs, sprays and grenades. Pick up or combine two of the same item to stack them; two green herbs stack instead of mixing. Stacks stay in your save after you turn this off.	Semua item di tas bisa ditumpuk sampai 999: amunisi, herb, spray, dan granat. Ambil atau gabungkan dua item yang sama untuk menumpuknya; dua green herb jadi tumpukan, tidak dicampur. Tumpukan tetap tersimpan di save setelah opsi ini dimatikan.
 Camera Sensitivity	Sensitivitas Kamera
 Aim Sensitivity	Sensitivitas Bidik
 Gyro Aim	Bidik Gyro
@@ -1114,3 +1114,20 @@ OpenGL ES renderer: no more compiling every shader again at each start; shaders 
 Separate Ways boulder chase: Easy QTE and Auto QTE may still not be enough on some phones. Being looked into.	Kejar batu di Separate Ways: Easy QTE dan Auto QTE mungkin masih belum cukup di sebagian HP. Sedang dicek.
 Play As: in the rope cut scene after Del Lago, the character's face can look see-through. Being looked into.	Play As: di cutscene potong tali setelah Del Lago, wajah karakter bisa terlihat transparan. Sedang dicek.
 Gyro Aim does not work in the shooting range minigame yet.	Gyro Aim belum berfungsi di minigame shooting range.
+
+Right Stick (Zoom)	Stik Kanan (Zoom)
+
+Paste one code or a whole Dolphin cheat file ([Gecko] / $Name). Turn on Gecko ASM Codes for C0/C2/C6/F2/F4/F6 and code patches.	Tempel satu kode atau seluruh file cheat Dolphin ([Gecko] / $Name). Nyalakan Kode ASM Gecko untuk C0/C2/C6/F2/F4/F6 dan patch kode.
+Added %d code(s). Skipped:	%d kode ditambahkan. Dilewati:
+
+Edit Custom Code	Ubah Kode Kustom
+Edit one code at a time.	Ubah satu kode dalam satu waktu.
+Code not found.	Kode tidak ditemukan.
+
+Custom Codes: paste a whole Dolphin cheat file ([Gecko] / $Name) at once, reorder codes with up/down arrows, and edit a code's name or lines.	Kode Kustom: tempel seluruh file cheat Dolphin ([Gecko] / $Name) sekaligus, urutkan kode dengan panah atas/bawah, dan ubah nama atau isi kode.
+Audio on weaker phones: the audio buffer now grows automatically after underruns in release builds, reducing crackle and gaps during heavy scenes or door loads.	Audio di HP lemah: buffer audio kini otomatis membesar saat terjadi underrun di build rilis, mengurangi suara kresek dan putus-putus saat adegan berat atau buka pintu.
+F10 menu (Controls > Aim & Camera): Gamepad, Keyboard, and Mouse sensitivity and invert buttons now work instead of colliding.	Menu F10 (Kontrol > Bidik & Kamera): tombol sensitivitas dan balik arah untuk Gamepad, Keyboard, dan Mouse kini berfungsi tanpa saling bentrok.
+Touch layout editor: the right stick used for scope and binoculars zoom can now be moved even while Camera by Touch is on.	Editor tata letak sentuh: stik kanan untuk zoom scope dan teropong kini bisa digeser meski Kamera dengan Sentuh aktif.
+Play As: Leon-only room items now appear for stand-in characters in the main story.	Main Sebagai: item ruangan khusus Leon kini tetap muncul untuk karakter pengganti di cerita utama.
+Play As Ada: she no longer hangs in the air after a fall (Water Hall balcony).	Main Sebagai Ada: Ada tidak lagi tergantung di udara setelah jatuh (balkon Water Hall).
+Cheats > Item Stack now stops at 999: the case shows three digits, so a stack past 999 read 0.	Cheat > Tumpukan Item kini berhenti di 999: tas hanya menampilkan tiga digit, jadi tumpukan di atas 999 terbaca 0.

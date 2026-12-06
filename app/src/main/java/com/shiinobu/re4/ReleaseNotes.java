@@ -36,12 +36,19 @@ final class ReleaseNotes {
 
     private static final Entry[] ALL = {
         new Entry("2.1", "Fixes from the 2.0 reports", "2026-12-05",
-                new String[] {},
+                new String[] {
+                    "Custom Codes: paste a whole Dolphin cheat file ([Gecko] / $Name) at once, reorder codes with up/down arrows, and edit a code's name or lines."},
                 new String[] {
                     "Infinite Health keeps Ashley alive when Leon's shotgun or rifle hits her or an explosion catches her: she falls and gets back up instead of dying.",
                     "A crash some time after loading a save with a large Leon mod (for example Leon RE4R) while Leon wears Special Costume 2.",
                     "Touch aiming follows the finger: a fast swipe now moves the sight as far as a slow swipe of the same length. Aim Sensitivity still applies; the scope works as before.",
-                    "OpenGL ES renderer: no more compiling every shader again at each start; shaders are built when the game first needs them."},
+                    "OpenGL ES renderer: no more compiling every shader again at each start; shaders are built when the game first needs them.",
+                    "Audio on weaker phones: the audio buffer now grows automatically after underruns in release builds, reducing crackle and gaps during heavy scenes or door loads.",
+                    "F10 menu (Controls > Aim & Camera): Gamepad, Keyboard, and Mouse sensitivity and invert buttons now work instead of colliding.",
+                    "Touch layout editor: the right stick used for scope and binoculars zoom can now be moved even while Camera by Touch is on.",
+                    "Play As: Leon-only room items now appear for stand-in characters in the main story.",
+                    "Play As Ada: she no longer hangs in the air after a fall (Water Hall balcony).",
+                    "Cheats > Item Stack now stops at 999: the case shows three digits, so a stack past 999 read 0."},
                 new String[] {
                     "Separate Ways boulder chase: Easy QTE and Auto QTE may still not be enough on some phones. Being looked into.",
                     "Play As: in the rope cut scene after Del Lago, the character's face can look see-through. Being looked into.",

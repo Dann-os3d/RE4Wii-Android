@@ -1464,7 +1464,7 @@ final class SettingsMenu {
         toggleRow(Tr.t("Infinite Ammo"), Tr.t("The readied weapon's magazine stays full, even with no spare ammo "
                         + "in the case, and grenades are not used up."),
                 settings.cheatInfiniteAmmo(), on -> settings.setCheatInfiniteAmmo(on));
-        toggleRow(Tr.t("Item Stack 31,999"), Tr.t("Every item in the case stacks up to 31,999: ammo, herbs, sprays "
+        toggleRow(Tr.t("Item Stack 999"), Tr.t("Every item in the case stacks up to 999: ammo, herbs, sprays "
                         + "and grenades. Pick up or combine two of the same item to stack them; two green herbs stack "
                         + "instead of mixing. Stacks stay in your save after you turn this off."),
                 settings.cheatItemStack(), on -> settings.setCheatItemStack(on));
@@ -1501,7 +1501,7 @@ final class SettingsMenu {
                 });
         actionRow(Tr.t("Add Custom Code"),
                 Tr.t("Paste Dolphin Gecko codes (GeckoCodes/RB4E08.ini). Turn on Gecko ASM Codes above to enable C0/C2/C6/F2/F4/F6 and code-patching codes."),
-                Tr.t("Add"), this::showAddCustomCodeDialog);
+                Tr.t("Add"), () -> showCustomCodeDialog(null));
         final java.util.List<GeckoCodes.Code> codes = GeckoCodes.load(activity);
         if (codes.isEmpty()) {
             final TextView empty = Ui.text(activity,
@@ -1513,8 +1513,8 @@ final class SettingsMenu {
         }
         subCaption(Tr.t("Codes"));
         final boolean speedrun = settings.speedrunMode();
-        for (GeckoCodes.Code code : codes) {
-            customCodeRow(code, speedrun);
+        for (int i = 0; i < codes.size(); ++i) {
+            customCodeRow(codes.get(i), i, codes.size(), speedrun);
         }
     }
 
@@ -1526,7 +1526,7 @@ final class SettingsMenu {
         return Tr.t(reason);
     }
 
-    private void customCodeRow(GeckoCodes.Code code, boolean speedrun) {
+    private void customCodeRow(GeckoCodes.Code code, int index, int count, boolean speedrun) {
         final StringBuilder about = new StringBuilder();
         if (!code.supported && !code.reason.isEmpty()) {
             about.append(Tr.t("Unsupported")).append(": ").append(translateGeckoReason(code.reason));
@@ -1565,6 +1565,28 @@ final class SettingsMenu {
             badge.setBackgroundColor(Ui.FRAME);
             control.addView(badge, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         }
+        for (int dir : new int[] {-1, 1}) {
+            final int to = index + dir;
+            final boolean can = to >= 0 && to < count;
+            final TextView arrow = Ui.chip(activity, dir < 0 ? "▲" : "▼", false, can, v -> {
+                if (GeckoCodes.move(activity, code.name, dir)) {
+                    if (inGame) GameActivity.reloadCustomCheats();
+                    show(section);
+                }
+            });
+            arrow.setPadding(0, 0, 0, 0);
+            final LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(
+                    dp(28), LinearLayout.LayoutParams.MATCH_PARENT);
+            arrowParams.leftMargin = dp(2);
+            control.addView(arrow, arrowParams);
+        }
+        final TextView edit = Ui.chip(activity, Tr.t("Edit").toUpperCase(java.util.Locale.ROOT),
+                false, true, v -> showCustomCodeDialog(code));
+        edit.setPadding(dp(6), 0, dp(6), 0);
+        final LinearLayout.LayoutParams editParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT);
+        editParams.leftMargin = dp(2);
+        control.addView(edit, editParams);
         final TextView del = Ui.chip(activity, Tr.t("Delete").toUpperCase(java.util.Locale.ROOT),
                 false, true, v -> confirmDeleteCustomCode(code.name));
         del.setPadding(dp(6), 0, dp(6), 0);
@@ -1581,7 +1603,8 @@ final class SettingsMenu {
         }
     }
 
-    private void showAddCustomCodeDialog() {
+    private void showCustomCodeDialog(GeckoCodes.Code editing) {
+        final boolean isEdit = editing != null;
         final LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
 
@@ -1597,6 +1620,7 @@ final class SettingsMenu {
         nameInput.setSingleLine(true);
         nameInput.setBackground(Ui.box(activity, Ui.FRAME, Ui.BORDER, 0));
         nameInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        if (isEdit) nameInput.setText(editing.name);
         form.addView(nameInput, Ui.matchWidth(0));
 
         final LinearLayout codeHead = new LinearLayout(activity);
@@ -1620,6 +1644,7 @@ final class SettingsMenu {
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         codeInput.setBackground(Ui.box(activity, Ui.FRAME, Ui.BORDER, 0));
         codeInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        if (isEdit) codeInput.setText(editing.editText());
 
         final TextView errorView = Ui.text(activity, "", 12, Ui.WARNING);
         errorView.setPadding(0, dp(6), 0, 0);
@@ -1645,21 +1670,52 @@ final class SettingsMenu {
         form.addView(codeInput, Ui.matchWidth(0));
         form.addView(errorView, Ui.matchWidth(0));
 
-        final Sheet sheet = new Sheet(activity, Tr.t("Add Custom Code"),
-                Tr.t("Data codes only. ASM and code-patching codes do not work in this port."))
+        final Sheet sheet = new Sheet(activity,
+                Tr.t(isEdit ? "Edit Custom Code" : "Add Custom Code"),
+                Tr.t("Paste one code or a whole Dolphin cheat file ([Gecko] / $Name). Turn on Gecko ASM Codes for C0/C2/C6/F2/F4/F6 and code patches."))
                 .view(form);
-        sheet.actionStay(Tr.t("Add"), false, btn -> {
-            final String err = GeckoCodes.add(activity,
+        sheet.actionStay(Tr.t(isEdit ? "Save" : "Add"), false, btn -> {
+            if (isEdit) {
+                final String err = GeckoCodes.update(activity, editing.name,
+                        nameInput.getText().toString(),
+                        codeInput.getText().toString());
+                if (err != null) {
+                    errorView.setText(Tr.t(err));
+                    errorView.setVisibility(View.VISIBLE);
+                    return;
+                }
+                if (inGame) GameActivity.reloadCustomCheats();
+                sheet.dismiss();
+                show(section);
+                return;
+            }
+            final GeckoCodes.ImportResult res = GeckoCodes.importText(activity,
                     nameInput.getText().toString(),
                     codeInput.getText().toString());
-            if (err != null) {
-                errorView.setText(Tr.t(err));
+            if (res.ioError != null) {
+                errorView.setText(Tr.t(res.ioError));
                 errorView.setVisibility(View.VISIBLE);
                 return;
             }
-            if (inGame) GameActivity.reloadCustomCheats();
+            if (res.added > 0) {
+                if (inGame) GameActivity.reloadCustomCheats();
+                show(section);
+            }
+            if (!res.errors.isEmpty()) {
+                final StringBuilder msg = new StringBuilder();
+                if (res.added > 0) {
+                    msg.append(String.format(java.util.Locale.ROOT, Tr.t("Added %d code(s). Skipped:"), res.added))
+                            .append('\n');
+                }
+                for (int i = 0; i < res.errors.size(); ++i) {
+                    if (i > 0) msg.append('\n');
+                    msg.append(Tr.t(res.errors.get(i)));
+                }
+                errorView.setText(msg.toString());
+                errorView.setVisibility(View.VISIBLE);
+                return;
+            }
             sheet.dismiss();
-            show(section);
         });
         sheet.action(Tr.t("Cancel"), null, false, false, null);
         sheet.show();

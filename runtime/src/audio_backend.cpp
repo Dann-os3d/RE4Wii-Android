@@ -449,6 +449,41 @@ bool AudioBackend::PushFramesLocked(const int16_t* frames, size_t frameCount) {
     return true;
 }
 
+#if defined(__ANDROID__)
+void AudioBackend::PollUnderrunsLocked() {
+    if (m_aaudio == nullptr) {
+        return;
+    }
+    const int32_t xruns = AAudioStream_getXRunCount(m_aaudio);
+    const uint32_t delta = xruns > m_lastXruns ? static_cast<uint32_t>(xruns - m_lastXruns) : 0;
+    m_lastXruns = xruns;
+    if (delta == 0) {
+        return;
+    }
+    m_pendingXruns += delta;
+    const int32_t burst = std::max(AAudioStream_getFramesPerBurst(m_aaudio), 1);
+    const int32_t size = AAudioStream_getBufferSizeInFrames(m_aaudio);
+    const int32_t capacity = AAudioStream_getBufferCapacityInFrames(m_aaudio);
+    const int32_t target = capacity > 0 ? std::min(size + burst, capacity) : (size + burst);
+    if (target > size) {
+        const int32_t grown = AAudioStream_setBufferSizeInFrames(m_aaudio, target);
+        if (grown > size) {
+            RT_LOGF(RT_TAG_AUDIO, "AAudio: %u underruns, device buffer %d -> %d frames\n", delta, size, grown);
+        }
+    }
+}
+#endif
+
+void AudioBackend::PollUnderruns() {
+#if defined(__ANDROID__)
+    std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return;
+    }
+    PollUnderrunsLocked();
+#endif
+}
+
 AudioBackend::Stats AudioBackend::TakeStats() {
     std::lock_guard<std::mutex> lock(m_mutex);
     Stats stats;
@@ -457,20 +492,9 @@ AudioBackend::Stats AudioBackend::TakeStats() {
     stats.pushes = m_statPushes;
     stats.reopens = m_statReopens;
 #if defined(__ANDROID__)
-    if (m_aaudio != nullptr) {
-        const int32_t xruns = AAudioStream_getXRunCount(m_aaudio);
-        stats.xruns = xruns > m_lastXruns ? static_cast<uint32_t>(xruns - m_lastXruns) : 0;
-        m_lastXruns = xruns;
-        if (stats.xruns > 0) {
-            const int32_t burst = AAudioStream_getFramesPerBurst(m_aaudio);
-            const int32_t size = AAudioStream_getBufferSizeInFrames(m_aaudio);
-            const int32_t grown = AAudioStream_setBufferSizeInFrames(m_aaudio, size + std::max(burst, 1));
-            if (grown > size) {
-                RT_LOGF(RT_TAG_AUDIO, "AAudio: %u underruns, device buffer %d -> %d frames\n", stats.xruns, size,
-                        grown);
-            }
-        }
-    }
+    PollUnderrunsLocked();
+    stats.xruns = m_pendingXruns;
+    m_pendingXruns = 0;
 #endif
     if (m_stretch) {
         std::lock_guard<std::mutex> stretchLock(m_stretchMutex);

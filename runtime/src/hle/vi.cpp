@@ -1947,6 +1947,14 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         }
         s_lastEnd = now;
     }
+    if (presentedXfb) {
+        static Clock::time_point s_lastAudioPoll{};
+        const Clock::time_point pollNow = Clock::now();
+        if (s_lastAudioPoll == Clock::time_point{} || ms(pollNow - s_lastAudioPoll) >= 1000.0) {
+            s_lastAudioPoll = pollNow;
+            AudioBackend::Instance().PollUnderruns();
+        }
+    }
     if (LogFpsEnabled() && presentedXfb) {
         const Clock::time_point now = Clock::now();
         if (times.lastPresentEnd != Clock::time_point{}) {
