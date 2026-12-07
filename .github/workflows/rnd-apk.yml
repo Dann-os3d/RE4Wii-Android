@@ -1,0 +1,111 @@
+name: Build RE4 Randomizer APK
+
+# Manual run: Actions tab > "Build RE4 Randomizer APK" > Run workflow.
+# It does NOT recompile the game. It takes the official APK (its native game code is reused as is),
+# adds the Randomizer on top of the app's Java code, and builds a new APK in a few minutes.
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Repo that publishes the official APK and the source"
+        default: "PotatoRecomp/RE4Wii-Android"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  UP: ${{ github.event.inputs.upstream_repo || 'PotatoRecomp/RE4Wii-Android' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the kit (rnd-kit.zip)
+        run: |
+          if [ -f rnd-kit.zip ]; then unzip -o rnd-kit.zip -d .; fi
+          test -f rnd/apply.py || { echo "rnd/apply.py missing: upload rnd-kit.zip to the repo root"; exit 1; }
+
+      - name: Project source (this repo, or the official one if this repo has none)
+        run: |
+          if [ ! -f app/build.gradle ]; then
+            TAG=$(gh release view -R "$UP" --json tagName -q .tagName)
+            echo "No project in this repo: using $UP at $TAG"
+            git clone --depth 1 --branch "$TAG" "https://github.com/$UP.git" /tmp/up
+            rm -rf /tmp/up/.git
+            cp -rn /tmp/up/. .
+          fi
+          test -f app/build.gradle
+
+      - name: Official APK (release "base" of this repo, else the latest one of $UP)
+        run: |
+          mkdir -p base
+          if gh release view base >/dev/null 2>&1 && gh release download base -p '*.apk' -D base; then
+            echo "Using the APK from this repo's release 'base'"
+          else
+            gh release download -R "$UP" -p 're4wii-*-android-arm64.apk' -D base
+          fi
+          ls -l base
+          test -n "$(ls base/*.apk 2>/dev/null)"
+
+      - name: Reuse the native game code of that APK
+        run: |
+          APK=$(ls base/*.apk | head -1)
+          rm -rf /tmp/apk && mkdir /tmp/apk
+          unzip -q "$APK" 'lib/arm64-v8a/*' 'assets/runtime/*' 'assets/native/*' -d /tmp/apk || true
+          N=generated/build/android-native
+          mkdir -p "$N/jniLibs/arm64-v8a" "$N/assets"
+          cp /tmp/apk/lib/arm64-v8a/*.so "$N/jniLibs/arm64-v8a/" 2>/dev/null || true
+          cp -r /tmp/apk/assets/runtime /tmp/apk/assets/native "$N/assets/"
+          ls -R "$N" | head -40
+          test -f "$N/assets/native/libmain.so.zst" || { echo "libmain.so.zst not found in the APK"; exit 1; }
+
+      - name: Add the Randomizer to the source
+        run: python3 rnd/apply.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Android SDK pieces
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1 || true
+
+      - name: Fixed signing key (so each APK installs over the last one)
+        run: |
+          mkdir -p ~/.android
+          cp rnd/debug.keystore ~/.android/debug.keystore
+
+      - name: Build
+        run: |
+          gradle :app:assembleRelease --no-daemon \
+            -Pre4Rnd \
+            -Pre4VersionName="rnd.${{ github.run_number }}" \
+            -Pre4VersionCode="$((1000 + ${{ github.run_number }}))"
+
+      - name: Name the APK
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "re4wii-randomizer-${{ github.run_number }}.apk"
+          ls -l re4wii-randomizer-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: re4wii-randomizer-${{ github.run_number }}
+          path: re4wii-randomizer-${{ github.run_number }}.apk
+
+      - name: Publish as a release (direct .apk download on the phone)
+        run: |
+          gh release create "rnd-${{ github.run_number }}" "re4wii-randomizer-${{ github.run_number }}.apk" \
+            --prerelease --title "Randomizer build ${{ github.run_number }}" \
+            --notes "Randomizer build ${{ github.run_number }}. Package com.shiinobu.re4.rnd."
